@@ -300,6 +300,18 @@ ctx.get = (name) => {
     return [{ name: 'office', description: 'Create Office files', provider: 'dsh-office' }]
   } }
   if (name === 'agents') return { get: (id) => agents.get(id), list: () => [...agents.values()] }
+  if (name === 'workspaceRegistry') return {
+    list: () => [
+      { id: 'w-alpha', path: 'C:/workspace-alpha', title: 'Alpha' },
+      { id: 'w-beta', path: 'C:/workspace-beta', title: 'Beta' },
+    ],
+    resolveByPath: async (path) => {
+      const key = String(path || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+      if (key === 'c:/workspace-alpha') return { id: 'w-alpha', path: 'C:/workspace-alpha', title: 'Alpha' }
+      if (key === 'c:/workspace-beta') return { id: 'w-beta', path: 'C:/workspace-beta', title: 'Beta' }
+      return undefined
+    },
+  }
   if (name === 'sessionProjections') return { snapshot: () => ({ values: { modelSelection: { pending: { provider: 'cpa', model: 'stale-default' }, lastUsed: null } } }) }
   return undefined
 }
@@ -514,6 +526,65 @@ if (!raceIdentity || raceIdentity.text !== 'You are Codex.') throw new Error('ne
 const afterRace = await call('state', { session: 'session-new' })
 if (afterRace.value.sessionProfile !== 'codex') throw new Error('step did not repin: ' + afterRace.value.sessionProfile)
 console.log('STEP RESOLVE OK')
+
+// --- workspace bindings outrank model bindings ----------------------------------
+// deepseek-flash is still bound to codex above; Alpha binds to default, so the
+// workspace must win for both the pre-send preview and the pinned auto session.
+const wsSession = { id: 'session-workspace', header: { cwd: 'C:/workspace-alpha/' }, seq: 0, surface: { nodes: [] }, eventAt: () => undefined }
+let wsModel = 'deepseek-flash'
+const wsAgent = {
+  session: wsSession,
+  model: { current: () => ({ provider: 'cpa', model: wsModel }) },
+  ctx: {
+    on(event, fn) { const list = handlers.get('agent:' + event) || []; list.push(fn); handlers.set('agent:' + event, list); return () => {} },
+    effect(fn) { fn(); return () => {} },
+    inject() { return { dispose: async () => {} } },
+  },
+}
+agents.set('session-workspace', wsAgent)
+for (const fn of handlers.get('agent/created') || []) await fn({ agent: wsAgent, source: 'startup' })
+const wsSaved = await call('apply', { workspaceBindings: [
+  { id: 'w1', path: 'C:/workspace-alpha/', profile: 'default' },
+  { id: 'w2', path: 'C:/workspace-beta', profile: 'codex' },
+] })
+if (!wsSaved.ok) throw new Error('workspace binding save failed: ' + JSON.stringify(wsSaved.error))
+const wsFile = JSON.parse(readFileSync(testHome + '/context-presets/state.json', 'utf8'))
+if (!Array.isArray(wsFile.workspaceBindings) || wsFile.workspaceBindings[0].path !== 'C:/workspace-alpha') {
+  throw new Error('workspace binding did not normalize/persist: ' + JSON.stringify(wsFile.workspaceBindings))
+}
+const wsPreview = await call('state', { session: 'session-workspace', selection: { provider: 'cpa', model: 'deepseek-flash' } })
+if (wsPreview.value.workspace !== 'C:/workspace-alpha') throw new Error('session workspace not resolved: ' + wsPreview.value.workspace)
+if (wsPreview.value.workspaceBinding !== 'default') throw new Error('workspace binding not resolved: ' + wsPreview.value.workspaceBinding)
+if (wsPreview.value.resolved !== 'default') throw new Error('workspace binding lost to model binding: ' + wsPreview.value.resolved)
+if (wsPreview.value.sessionPinned !== false) throw new Error('workspace preview pinned early')
+const wsSwitch = await call('state', { session: 'session-workspace', selection: { provider: 'cpa', model: 'gpt-6.2-sol' } })
+if (wsSwitch.value.resolved !== 'default') throw new Error('model switch overrode the workspace binding: ' + wsSwitch.value.resolved)
+wsModel = 'other-model'
+for (const fn of handlers.get('session/event') || []) fn(wsSession, { type: 'model/selection', data: { provider: 'cpa', model: 'other-model' } })
+await new Promise((resolve) => setTimeout(resolve, 40))
+const wsPreviewSwitch = await call('state', { session: 'session-workspace', selection: { provider: 'cpa', model: 'other-model' } })
+if (wsPreviewSwitch.value.resolved !== 'default' || wsPreviewSwitch.value.sessionPinned !== false) {
+  throw new Error('pre-send model switch left the workspace binding: ' + JSON.stringify({ resolved: wsPreviewSwitch.value.resolved, pinned: wsPreviewSwitch.value.sessionPinned }))
+}
+wsModel = 'deepseek-flash'
+const wsPre = (handlers.get('agent:agent/pre-step') || []).slice(-1)[0]
+const wsMessages = [{ id: 'ws-u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello workspace' }] }]
+await wsPre({ step: 1, messages: wsMessages, modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => ({ kind: 'enter', messages: wsMessages }))
+const wsAuto = await call('state', { session: 'session-workspace', selection: { provider: 'cpa', model: 'deepseek-flash' } })
+if (wsAuto.value.sessionProfile !== 'default') throw new Error('first turn ignored the workspace binding: ' + wsAuto.value.sessionProfile)
+wsModel = 'other-model'
+for (const fn of handlers.get('session/event') || []) fn(wsSession, { type: 'model/selection', data: { provider: 'cpa', model: 'other-model' } })
+await new Promise((resolve) => setTimeout(resolve, 40))
+const wsSync = await call('state', { session: 'session-workspace', selection: { provider: 'cpa', model: 'other-model' } })
+if (wsSync.value.sessionProfile !== 'default') throw new Error('model switch repinned away from the workspace: ' + wsSync.value.sessionProfile)
+const wsManual = await call('set-session', { session: 'session-workspace', profile: 'codex', selection: { provider: 'cpa', model: 'other-model' } })
+if (wsManual.value.sessionProfile !== 'codex' || wsManual.value.sessionMode !== 'manual') throw new Error('manual pick did not override the workspace binding')
+const wsBack = await call('set-session', { session: 'session-workspace', profile: 'auto', selection: { provider: 'cpa', model: 'deepseek-flash' } })
+if (wsBack.value.sessionProfile !== 'default') throw new Error('auto did not restore the workspace binding')
+await call('apply', { workspaceBindings: [{ id: 'w2', path: 'C:/workspace-beta', profile: 'codex' }] })
+const wsFallback = await call('set-session', { session: 'session-workspace', profile: 'auto', selection: { provider: 'cpa', model: 'deepseek-flash' } })
+if (wsFallback.value.sessionProfile !== 'codex') throw new Error('model binding did not apply without a workspace binding: ' + wsFallback.value.sessionProfile)
+console.log('WORKSPACE BINDING OK')
 
 // --- subagent sessions keep their own composition -------------------------------
 const subSession = { id: 'session-sub', header: { origin: 'subagent', parentSession: 'session-test' }, surface: { nodes: [] }, eventAt: () => undefined }
@@ -807,6 +878,22 @@ if (textOf(tree).includes('origin.message')) throw new Error('main page still of
 // actually receives: a profile toggle must not be called ineffective there.
 if (textOf(tree).includes('entries.badge.ineffective')) throw new Error('global capture claimed an ineffective toggle')
 
+const workspacesTab = findAll(tree, (node) => node.type === 'button' && textOf(node) === 'page.tab.workspaces')[0]
+if (!workspacesTab) throw new Error('workspace bindings tab missing')
+workspacesTab.props.onClick()
+await settle()
+tree = page.tree()
+if (!textOf(tree).includes('workspaceBindings.heading')) throw new Error('workspace bindings panel did not render')
+if (!textOf(tree).includes('workspaceBindings.hint')) throw new Error('workspace bindings hint missing')
+if (!textOf(tree).includes('Alpha') || !textOf(tree).includes('Beta')) throw new Error('known workspaces missing from the picker')
+const workspaceInputs = findAll(tree, (node) => node.type === 'input' && node.props.value === 'C:/workspace-beta')
+if (workspaceInputs.length === 0) throw new Error('workspace binding row missing')
+if (!textOf(tree).includes('page.tab.bindings')) throw new Error('model bindings tab missing')
+const backToEntries = findAll(tree, (node) => node.type === 'button' && textOf(node) === 'page.tab.entries')[0]
+backToEntries.props.onClick()
+await settle()
+tree = page.tree()
+
 const groupLabels = (value) => findAll(value, (node) => node.props && node.props.className === 'cp-group-head').map((node) => textOf(node))
 const orderBefore = groupLabels(tree)
 const firstToggle = findAll(tree, (node) => node.type === 'button' && node.props.role === 'switch')[0]
@@ -950,19 +1037,20 @@ const migratedState = await migratedHost.call('state', {})
 if (!migratedState.ok) throw new Error('v1 migration state failed')
 await new Promise((resolve) => setTimeout(resolve, 80))
 const migratedDoc = JSON.parse(readFileSync(stateFile, 'utf8'))
-if (migratedDoc.version !== 2) throw new Error('v1 state was not migrated: ' + migratedDoc.version)
+if (migratedDoc.version !== 3) throw new Error('v1 state was not migrated: ' + migratedDoc.version)
 if (migratedDoc.sessions['session-old'] && migratedDoc.sessions['session-old'].snapshot) throw new Error('v1 snapshot survived migration')
+if (!Array.isArray(migratedDoc.workspaceBindings)) throw new Error('migrated state lacks workspaceBindings')
 console.log('STATE MIGRATION OK', JSON.stringify({ version: migratedDoc.version, session: migratedDoc.sessions['session-old'] }))
 
 // --- a newer state format is never overwritten -----------------------------------
-writeFileSync(stateFile, JSON.stringify({ version: 3, defaultProfile: 'future', profiles: { future: { id: 'future', label: 'Future' } }, bindings: [], sessions: {} }))
+writeFileSync(stateFile, JSON.stringify({ version: 4, defaultProfile: 'future', profiles: { future: { id: 'future', label: 'Future' } }, bindings: [], workspaceBindings: [], sessions: {} }))
 const third = makeHostCtx()
 apply(third.ctx)
 const thirdState = await third.call('state', {})
 if (!thirdState.ok || thirdState.value.profiles.length !== 1 || thirdState.value.profiles[0].id !== 'default') throw new Error('newer state document was loaded')
 const refused = await third.call('save-profile', { profile: { id: 'nope', label: 'Nope', sections: { mode: 'all' }, contexts: { mode: 'all' }, skills: { mode: 'all' }, tools: { mode: 'all' } } })
 if (refused.ok !== false) throw new Error('newer state document was overwritten')
-if (JSON.parse(readFileSync(stateFile, 'utf8')).version !== 3) throw new Error('newer state document was replaced')
+if (JSON.parse(readFileSync(stateFile, 'utf8')).version !== 4) throw new Error('newer state document was replaced')
 console.log('STATE VERSION GUARD OK')
 
 

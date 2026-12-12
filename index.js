@@ -3,8 +3,8 @@
 // A profile is one complete recipe for a request: which sections, runtime
 // contexts and tool schemas are kept, which are removed, which texts are
 // replaced, plus an optional persona prefix/suffix. On every model step the
-// profile is resolved for the session (manual override -> provider/model
-// binding -> default) and applied in the system-prompt waterfall.
+// profile is resolved for the session (manual override -> workspace binding ->
+// model binding -> default) and applied in the system-prompt waterfall.
 //
 // Captures are diagnostic only. The waterfall stages the assembly it just
 // produced (one object, no measurement) and materializes a catalog row set only
@@ -16,18 +16,20 @@ import { dirname, join, resolve as resolvePath } from 'node:path'
 
 export const name = 'context-presets'
 export const inject = ['tools', 'systemPrompt', 'webServer']
-export const version = '0.3.0'
+export const version = '0.3.1'
 
 const RPC_PATH = '/context-presets-rpc'
 // state.json and catalog.json are the only documents that outlive the process,
 // so they are the only two that carry a format version.
-const STATE_VERSION = 2
+const STATE_VERSION = 3
 const CATALOG_VERSION = 1
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 const MAX_TEXT = 200000
 const MAX_NAMES = 200
 const MAX_REPLACE = 200
 const MAX_PROFILES = 100
+const MAX_BINDINGS = 200
+const MAX_WORKSPACE_PATH = 2000
 const MAX_SESSION_ENTRIES = 60
 const MAX_SESSION_ID = 200
 const MAX_STAGED = 8
@@ -49,6 +51,32 @@ const isObject = (value) => value !== null && typeof value === 'object' && !Arra
 const clampText = (value) => {
   const text = typeof value === 'string' ? value : ''
   return text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text
+}
+
+/**
+ * Canonical spelling used by workspace bindings. The workspace registry stores
+ * a realpath, while a session header may repeat the same directory with another
+ * separator or trailing slash; normalizing here keeps exact matching readable
+ * and lets a manually typed Windows path match the registry spelling.
+ */
+function normalizeWorkspacePath(value) {
+  if (typeof value !== 'string') return ''
+  let path = value.trim()
+  if (path.length === 0 || path.length > MAX_WORKSPACE_PATH) return ''
+  const unc = path.startsWith('//') || path.startsWith('\\\\')
+  path = path.replace(/\\/g, '/')
+  if (!unc) path = path.replace(/\/{2,}/g, '/')
+  if (path.length > 1) path = path.replace(/\/+$/, '')
+  if (path === '') path = unc ? '//' : '/'
+  if (/^[A-Za-z]:$/.test(path)) path += '/'
+  return path
+}
+
+/** Matching key: Windows-style paths are case-insensitive, POSIX paths are not. */
+function workspacePathKey(value) {
+  const path = normalizeWorkspacePath(value)
+  if (path.startsWith('//') || /^[A-Za-z]:\//.test(path)) return path.toLowerCase()
+  return path
 }
 
 const readSelection = (agent) => {
@@ -308,6 +336,30 @@ function normalizeBindings(raw, profiles) {
       model,
       profile,
     })
+    if (bindings.length >= MAX_BINDINGS) break
+  }
+  return bindings
+}
+
+function normalizeWorkspaceBindings(raw, profiles) {
+  const bindings = []
+  if (!Array.isArray(raw)) return bindings
+  const seen = new Set()
+  for (const binding of raw) {
+    if (!isObject(binding)) continue
+    const path = normalizeWorkspacePath(binding.path)
+    if (path.length === 0) continue
+    const key = workspacePathKey(path)
+    if (seen.has(key)) continue
+    const profile = typeof binding.profile === 'string' ? binding.profile.trim() : ''
+    if (profile.length === 0 || !profiles[profile]) continue
+    seen.add(key)
+    bindings.push({
+      id: typeof binding.id === 'string' && binding.id.length > 0 ? binding.id : 'w' + Math.random().toString(36).slice(2, 10),
+      path,
+      profile,
+    })
+    if (bindings.length >= MAX_BINDINGS) break
   }
   return bindings
 }
@@ -321,7 +373,7 @@ function trimSessions(state) {
 }
 
 function normalizeState(raw) {
-  const state = { version: STATE_VERSION, defaultProfile: 'default', profiles: {}, bindings: [], sessions: {} }
+  const state = { version: STATE_VERSION, defaultProfile: 'default', profiles: {}, bindings: [], workspaceBindings: [], sessions: {} }
   // Refuse a state document from a newer plugin instead of silently coercing it
   // back to this format on the next write.
   const version = isObject(raw) ? Number(raw.version) : NaN
@@ -342,6 +394,9 @@ function normalizeState(raw) {
   if (isObject(raw) && Array.isArray(raw.bindings)) {
     state.bindings = normalizeBindings(raw.bindings, state.profiles)
   }
+  if (isObject(raw) && Array.isArray(raw.workspaceBindings)) {
+    state.workspaceBindings = normalizeWorkspaceBindings(raw.workspaceBindings, state.profiles)
+  }
   if (isObject(raw) && isObject(raw.sessions)) {
     for (const [sessionId, value] of Object.entries(raw.sessions)) {
       if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > MAX_SESSION_ID) continue
@@ -358,6 +413,7 @@ function normalizeState(raw) {
   if (typeof raw?.defaultProfile === 'string' && state.profiles[raw.defaultProfile]) state.defaultProfile = raw.defaultProfile
   else state.defaultProfile = Object.keys(state.profiles)[0]
   for (const binding of state.bindings) if (!state.profiles[binding.profile]) binding.profile = state.defaultProfile
+  for (const binding of state.workspaceBindings) if (!state.profiles[binding.profile]) binding.profile = state.defaultProfile
   for (const [sessionId, value] of Object.entries(state.sessions)) {
     if (value.profile !== 'auto' && !state.profiles[value.profile]) delete state.sessions[sessionId]
   }
@@ -457,6 +513,9 @@ class Store {
     this.stamp = null
     this.futureVersion = false
     this.rev = 0
+    // A session's workspace never changes, and resolving it through the
+    // workspace registry costs a realpath; keep the successful answer.
+    this.workspacePaths = new Map()
   }
 
   revision() {
@@ -530,9 +589,9 @@ class Store {
     this.stamp = stamp
     this.bump()
     if (needsMigration) {
-      // Rewrite a v1 document (frozen snapshots) as v2 (profile-name references)
-      // without waiting for the next panel edit. The lock/refresh in mutate()
-      // keeps this safe when two DSH instances share the file.
+      // Rewrite an older document (frozen v1 snapshots, v2 without workspace
+      // bindings) as v3 without waiting for the next panel edit. The lock/refresh
+      // in mutate() keeps this safe when two DSH instances share the file.
       setTimeout(() => { this.mutate(() => {}).catch((error) => console.warn('[context-presets] state migration failed', error)) }, 0)
     }
   }
@@ -617,6 +676,97 @@ class Store {
     }
   }
 
+  sessionFor(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return null
+    try {
+      const registry = this.ctx && this.ctx.agents ? this.ctx.agents : (typeof this.ctx.get === 'function' ? this.ctx.get('agents') : null)
+      const agent = registry && typeof registry.get === 'function' ? registry.get(sessionId) : null
+      return agent && agent.session ? agent.session : null
+    } catch (error) { /* registry is optional */ }
+    return null
+  }
+
+  /**
+   * The canonical directory this session belongs to, preferring the workspace
+   * registry (which already realpaths it) and falling back to the session
+   * header's cwd when the directory is unowned or the service is unavailable.
+   */
+  async workspacePathFor(sessionId, session) {
+    const key = typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : ''
+    if (key.length > 0 && this.workspacePaths.has(key)) return this.workspacePaths.get(key)
+    const target = isObject(session) ? session : this.sessionFor(key)
+    const header = target && isObject(target.header) ? target.header : null
+    const cwd = header && typeof header.cwd === 'string' ? header.cwd.trim() : ''
+    if (cwd.length === 0) return null
+    let path = normalizeWorkspacePath(cwd)
+    let canonical = false
+    const registry = (() => {
+      try { return this.ctx && typeof this.ctx.get === 'function' ? this.ctx.get('workspaceRegistry') : null } catch (error) { return null }
+    })()
+    try {
+      if (registry && typeof registry.list === 'function') {
+        // Membership survives a temporarily missing directory, and a workspace
+        // path is already canonical, so prefer the registry's own records.
+        const workspaces = registry.list()
+        const pathKey = workspacePathKey(cwd)
+        const workspace = workspaces.find((entry) => isObject(entry) && key.length > 0 && Array.isArray(entry.sessionIds) && entry.sessionIds.includes(key))
+          || workspaces.find((entry) => isObject(entry) && workspacePathKey(entry.path) === pathKey)
+        const known = workspace && typeof workspace.path === 'string' ? normalizeWorkspacePath(workspace.path) : ''
+        if (known.length > 0) {
+          path = known
+          canonical = true
+        }
+      }
+    } catch (error) { /* registry listing is optional */ }
+    try {
+      if (!canonical && registry && typeof registry.resolveByPath === 'function') {
+        const workspace = await registry.resolveByPath(cwd)
+        const resolved = workspace && typeof workspace.path === 'string' ? normalizeWorkspacePath(workspace.path) : ''
+        if (resolved.length > 0) {
+          path = resolved
+          canonical = true
+        }
+      }
+    } catch (error) { /* the directory may be unregistered or missing */ }
+    if (path.length === 0) return null
+    // Cache only a registry answer: an unregistered directory's header spelling
+    // may differ from the realpath a later registration would produce.
+    if (key.length > 0 && canonical) {
+      this.workspacePaths.set(key, path)
+      if (this.workspacePaths.size > MAX_SESSION_ENTRIES * 4) this.workspacePaths.delete(this.workspacePaths.keys().next().value)
+    }
+    return path
+  }
+
+  /** The profile a workspace binding selects, or null when this directory has none. */
+  workspaceBindingFor(workspacePath) {
+    const path = normalizeWorkspacePath(workspacePath)
+    if (path.length === 0) return null
+    const key = workspacePathKey(path)
+    const state = this.state
+    const bindings = state && Array.isArray(state.workspaceBindings) ? state.workspaceBindings : []
+    const binding = bindings.find((entry) => workspacePathKey(entry.path) === key)
+    if (!binding || !state.profiles[binding.profile]) return null
+    return binding.profile
+  }
+
+  /**
+   * Resolution order: manual override is applied by the caller, then the
+   * workspace binding, then the provider/model binding, then the default.
+   */
+  resolveFor(selection, workspacePath) {
+    const byWorkspace = this.workspaceBindingFor(workspacePath)
+    if (byWorkspace !== null) return byWorkspace
+    return this.resolveByBinding(selection)
+  }
+
+  /** Auto resolution for one session, including its workspace binding. */
+  async resolveAuto(sessionId, selection) {
+    await this.ready()
+    const workspacePath = await this.workspacePathFor(sessionId)
+    return this.resolveFor(selection, workspacePath)
+  }
+
   resolveByBinding(selection) {
     const state = this.state
     if (isObject(selection) && typeof selection.model === 'string') {
@@ -632,12 +782,13 @@ class Store {
   }
 
   /** The live profile a session follows, or the profile a first send would resolve. */
-  async profileFor(sessionId, selection) {
+  async profileFor(sessionId, selection, workspacePath) {
     await this.ready()
     const state = this.state
     const session = typeof sessionId === 'string' && sessionId.length > 0 ? state.sessions[sessionId] : undefined
     if (isObject(session) && typeof session.profile === 'string' && state.profiles[session.profile]) return state.profiles[session.profile]
-    const id = this.resolveByBinding(selection)
+    const path = workspacePath === undefined ? await this.workspacePathFor(sessionId) : workspacePath
+    const id = this.resolveFor(selection, path)
     return state.profiles[id] || state.profiles[state.defaultProfile]
   }
 
@@ -658,17 +809,18 @@ class Store {
   }
 
   /** Re-resolve an auto session after an explicit model switch; manual stays fixed. */
-  async repin(sessionId, selection) {
+  async repin(sessionId, selection, workspacePath) {
     await this.ready()
     const existing = this.state.sessions[sessionId]
     if (!isObject(existing) || typeof existing.profile !== 'string') return this.profileFor(sessionId, selection)
     if (existing.mode === 'manual') return this.profileFor(sessionId, selection)
+    const path = workspacePath === undefined ? await this.workspacePathFor(sessionId) : workspacePath
     return this.mutate((state) => {
       const current = state.sessions[sessionId]
       if (!isObject(current) || typeof current.profile !== 'string' || current.mode === 'manual') {
         return isObject(current) && state.profiles[current.profile] ? state.profiles[current.profile] : state.profiles[state.defaultProfile]
       }
-      const profileId = this.resolveByBinding(selection)
+      const profileId = this.resolveFor(selection, path)
       const chosen = state.profiles[profileId] || state.profiles[state.defaultProfile]
       state.sessions[sessionId] = {
         profile: chosen.id,
@@ -689,11 +841,12 @@ class Store {
     if (isObject(existing) && typeof existing.profile === 'string' && this.state.profiles[existing.profile]) {
       return this.state.profiles[existing.profile]
     }
+    const path = await this.workspacePathFor(sessionId)
     return this.mutate((state) => {
       const current = state.sessions[sessionId]
       const profileId = isObject(current) && typeof current.profile === 'string' && current.profile !== 'auto' && state.profiles[current.profile]
         ? current.profile
-        : this.resolveByBinding(selection)
+        : this.resolveFor(selection, path)
       const chosen = state.profiles[profileId] || state.profiles[state.defaultProfile]
       state.sessions[sessionId] = {
         profile: chosen.id,
@@ -1441,6 +1594,30 @@ const foldError = (error) => ({ ok: false, error: { code: 'context-presets/error
 const revisionOf = (store, captureStore) => store.revision() + ':' + captureStore.revision()
 const readView = (body) => (isObject(body) && body.view === 'chip' ? 'chip' : 'panel')
 
+/** Known workspaces for the binding table's picker; paths match session cwds. */
+function listWorkspaces(ctx) {
+  const rows = []
+  const seen = new Set()
+  try {
+    const registry = ctx && typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : null
+    for (const workspace of registry && typeof registry.list === 'function' ? registry.list() : []) {
+      if (!isObject(workspace)) continue
+      const path = normalizeWorkspacePath(workspace.path)
+      if (path.length === 0) continue
+      const key = workspacePathKey(path)
+      if (seen.has(key)) continue
+      seen.add(key)
+      rows.push({
+        id: typeof workspace.id === 'string' && workspace.id.length > 0 ? workspace.id : path,
+        path,
+        title: typeof workspace.title === 'string' ? workspace.title.slice(0, 400) : '',
+      })
+      if (rows.length >= MAX_BINDINGS) break
+    }
+  } catch (error) { /* workspace registry is optional */ }
+  return rows
+}
+
 function profileIdOf(incoming) {
   if (!isObject(incoming) || typeof incoming.id !== 'string') throw new Error('profile id is required')
   const id = incoming.id.trim()
@@ -1456,6 +1633,8 @@ async function snapshot(store, captureStore, sessionId, ctx, clientSelection, vi
   const liveSelection = clientSelection || (typeof sessionId === 'string' ? selectionForSession(ctx, sessionId) : null)
   const captureSelection = sessionCapture && sessionCapture.sessionId === sessionId && typeof sessionCapture.model === 'string' ? { model: sessionCapture.model } : null
   const selection = liveSelection || captureSelection
+  const workspacePath = typeof sessionId === 'string' && sessionId.length > 0 ? await store.workspacePathFor(sessionId) : null
+  const workspaceBinding = workspacePath === null ? null : store.workspaceBindingFor(workspacePath)
   const base = {
     ok: true,
     rev: revisionOf(store, captureStore),
@@ -1464,8 +1643,10 @@ async function snapshot(store, captureStore, sessionId, ctx, clientSelection, vi
     sessionProfile: pinned ? session.profile : 'auto',
     sessionMode: session ? (session.mode || 'auto') : 'auto',
     sessionPinned: pinned,
-    resolved: pinned ? session.profile : store.resolveByBinding(selection),
+    resolved: pinned ? session.profile : store.resolveFor(selection, workspacePath),
     currentModel: selection && typeof selection.model === 'string' ? selection.model : null,
+    workspace: workspacePath,
+    workspaceBinding,
   }
   if (view === 'chip') {
     return {
@@ -1478,6 +1659,8 @@ async function snapshot(store, captureStore, sessionId, ctx, clientSelection, vi
     ...base,
     profiles: Object.values(state.profiles),
     bindings: state.bindings,
+    workspaceBindings: state.workspaceBindings,
+    workspaces: listWorkspaces(ctx),
     stale: captureStore.isStale(sessionCapture),
     scanning: captureStore.scanning(),
     capture: publicCapture(sessionCapture, captureStore.isStale(sessionCapture)),
@@ -1556,6 +1739,7 @@ function handleRpc(store, captureStore, ctx) {
         // lock/read/persist cycle and a full snapshot response.
         const incoming = Array.isArray(body.profiles) ? body.profiles : []
         const bindings = Array.isArray(body.bindings) ? body.bindings : null
+        const workspaceBindings = Array.isArray(body.workspaceBindings) ? body.workspaceBindings : null
         // Validate and normalize every profile before touching live state: a
         // throw midway would otherwise leave unpersisted edits in memory.
         const normalized = incoming.map((raw) => {
@@ -1568,6 +1752,7 @@ function handleRpc(store, captureStore, ctx) {
           if (ids.size > MAX_PROFILES) throw new Error('too many profiles')
           for (const profile of normalized) state.profiles[profile.id] = profile
           if (bindings !== null) state.bindings = normalizeBindings(bindings, state.profiles)
+          if (workspaceBindings !== null) state.workspaceBindings = normalizeWorkspaceBindings(workspaceBindings, state.profiles)
           trimSessions(state)
         })
         return snapshot(store, captureStore, sessionId, ctx, null, view)
@@ -1589,6 +1774,7 @@ function handleRpc(store, captureStore, ctx) {
           delete state.profiles[id]
           if (state.defaultProfile === id) state.defaultProfile = Object.keys(state.profiles)[0]
           for (const binding of state.bindings) if (binding.profile === id) binding.profile = state.defaultProfile
+          for (const binding of state.workspaceBindings) if (binding.profile === id) binding.profile = state.defaultProfile
           for (const [id2, value] of Object.entries(state.sessions)) {
             if (value.profile === id) delete state.sessions[id2]
           }
@@ -1617,8 +1803,9 @@ function handleRpc(store, captureStore, ctx) {
           if (isObject(existing)) await store.mutate((state) => { delete state.sessions[sessionId] })
           return snapshot(store, captureStore, sessionId, ctx, clientSelection, view)
         }
+        const autoId = profile === 'auto' ? await store.resolveAuto(sessionId, selection) : null
         await store.mutate((state) => {
-          const id = profile === 'auto' ? store.resolveByBinding(selection) : profile
+          const id = profile === 'auto' ? autoId : profile
           const chosen = state.profiles[id] || state.profiles[state.defaultProfile]
           state.sessions[sessionId] = {
             profile: chosen.id,

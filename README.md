@@ -1,6 +1,6 @@
 # dsh-context-presets
 
-按会话、按模型名解析的上下文预设，加上一个常驻的「上下文目录」面板：系统提示段落、运行时上下文、工具、技能、会话中注入都在一处，逐条启用或禁用，段落与上下文还能逐条改写（工具只有开关）。
+按会话、按工作区、按模型名解析的上下文预设，加上一个常驻的「上下文目录」面板：系统提示段落、运行时上下文、工具、技能、会话中注入都在一处，逐条启用或禁用，段落与上下文还能逐条改写（工具只有开关）。工作区绑定的优先级高于模型绑定：新会话进入某个工作区后，即使切换到另有绑定的模型，预设也不会改变，除非在输入框徽标里手动选择。
 
 ## 界面
 
@@ -12,8 +12,8 @@
 ## 交互
 
 - **分享**：条目页工具栏的「导出」把当前草稿序列化成 JSON 复制到剪贴板（浏览器拒绝剪贴板时弹窗手动复制）；「导入」优先读剪贴板，失败则弹窗粘贴。导入会作为新预设加入（id 自动去重、label 加「（导入）」），不会覆盖现有预设。只分享预设本身，不含模型绑定和会话锁定。
-- **会话跟随预设名**：新会话在发送第一条消息前只按当前模型预览绑定（徽标显示「待发送」）；第一条用户消息进入步骤时，把会话记录为当时的预设 id（不再复制整份预设快照）。之后修改该预设的内容、默认预设或模型绑定，都会在现有会话的下一步生效；自动模式下显式切换模型会按新模型重新解析并改写会话的预设 id，手动固定的会话不随模型切换。这样 `state.json` 每个会话只存一个 id，预设频繁修改不会成倍占用磁盘；代价是预设修改可能使当前会话的 prompt cache 前缀失效。要切换预设仍可在输入框徽标里重新选择。
-- **草稿 + 应用**：开关、文本改写、persona、绑定全部先进入草稿；顶部「有未应用的修改」（并标出预设草稿数与模型绑定）点「应用」才写盘，「放弃」全部还原。
+- **会话跟随预设名**：新会话在发送第一条消息前按当前工作区 / 模型预览绑定（徽标显示「待发送」）；第一条用户消息进入步骤时，把会话记录为当时的预设 id（不再复制整份预设快照）。解析顺序是：会话手动选择 > 工作区绑定 > 模型绑定 > 默认预设。之后修改该预设的内容、默认预设、工作区或模型绑定，都会在现有会话的下一步生效；自动模式下显式切换模型会重新解析并改写会话的预设 id，但只要当前工作区有绑定，切换模型（哪怕该模型另有绑定）就不会改变预设；手动固定的会话不随模型切换。新会话进入已绑定工作区时，即使之后切到绑定预设的模型也保持不变，除非在输入框徽标里手动选择。这样 `state.json` 每个会话只存一个 id，预设频繁修改不会成倍占用磁盘；代价是预设修改可能使当前会话的 prompt cache 前缀失效。要切换预设仍可在输入框徽标里重新选择。
+- **草稿 + 应用**：开关、文本改写、persona、工作区绑定、模型绑定全部先进入草稿；顶部「有未应用的修改」（并标出预设草稿数、工作区绑定与模型绑定）点「应用」才写盘，「放弃」全部还原。
 - **条目通道**：主入口是全部 / 系统提示段落 / 运行时上下文 / 工具 schema / 技能目录（不含会话注入）；会话上下文页额外提供「会话中注入」通道。每行带通道徽标。
 - **开关就是启用/禁用**：没有“保留策略”这种二选一；关掉即排除，打开即包含。
 - **过滤项**：状态（全部 / 已启用 / 已禁用 / 已修改，带数量）和来源都是下拉；主入口来源是 DSH 自带 / 插件 / MCP / 技能，会话页再加上「会话注入」。会话页的状态过滤是全部 / 启用 / 禁用 / 此会话未带。
@@ -26,7 +26,8 @@
 | 页签 | 内容 |
 |---|---|
 | 条目 | 目录 + 过滤 + 逐条开关/改写 + 预设管理 |
-| 模型绑定 | 模型名或通配符 → 预设。与 provider 无关：精确模型 > 前缀通配（gpt-6.2-*）> *；发送前切换模型会重新预览，发送后固定预设名（内容修改下一步生效） |
+| 工作区绑定 | 工作区绝对路径 → 预设。路径按宿主 workspace 注册表归一（realpath、分隔符、末尾斜杠、Windows 大小写）；优先级高于模型绑定。可从已知工作区下拉选择，也可直接输入路径 |
+| 模型绑定 | 模型名或通配符 → 预设。与 provider 无关：精确模型 > 前缀通配（gpt-6.2-*）> *；仅在工作区没有绑定时生效。发送前切换模型会重新预览，发送后固定预设名（内容修改下一步生效） |
 | 概览 | 只针对「条目」页当前选中的预设做字符预估：段落 / 上下文 / 工具 / 技能 / 启用条目数和最重的分组；不读取会话、不显示宿主实测 |
 
 ## 会话上下文页
@@ -40,12 +41,12 @@
 
 ## 数据
 
-- $DSH_HOME/context-presets/state.json：profiles / bindings / 会话覆盖（会话只存 profile id + mode/provider/model/at，不再复制预设正文；v1 的整份快照在加载时迁移丢弃。原子写 + .bak；写入前加文件锁并重新读盘，web 与桌面端共享同一份时不会互相覆盖；每次读取也会 stat 一次，另一个实例的改动不必等本实例写入就能看到）
+- $DSH_HOME/context-presets/state.json：profiles / bindings / workspaceBindings / 会话覆盖（会话只存 profile id + mode/provider/model/at，不再复制预设正文；v1 的整份快照在加载时迁移丢弃，v2 在加载时补上空的工作区绑定。原子写 + .bak；写入前加文件锁并重新读盘，web 与桌面端共享同一份时不会互相覆盖；每次读取也会 stat 一次，另一个实例的改动不必等本实例写入就能看到）
 - $DSH_HOME/context-presets/catalog.json：上一次真正被面板看过的捕获 + 一份全局清单（格式 v1，保留 4 个最近会话；从盘里读回来的捕获一律标「重启前保存」）
 - 捕获是**按需生成**的：瀑布只把这一步的组装暂存下来（不测量、不序列化、不写盘），面板请求时才生成行、读宿主实测计数；只有打开过面板才会落盘，写入经过 debounce，超过 900k 预算时按一档 caps → 丢最老会话 → 清空文本的顺序降级
 - 启动 1.5s 后自动构建一次全局清单；面板请求时若清单超过 30s 会重扫，也可用「重新扫描」手动刷新。扫描只占全局槽，不会覆盖任何会话的捕获
 - 主入口始终是全局清单；会话上下文页需要该会话最近一步的捕获，没有捕获时显示空状态，不会拿全局清单冒充会话数据
-- RPC：`state` 是纯读（可以带 selection 做预览，也可以带 `knownRev` 换回一个只含 `rev` 的 `unchanged` 小包），`sync-selection` 才把当前会话按模型重新解析并改写会话的预设 id；`apply` 一次写入多个预设草稿和绑定（一次锁 + 一次落盘）
+- RPC：`state` 是纯读（可以带 selection 做预览，也可以带 `knownRev` 换回一个只含 `rev` 的 `unchanged` 小包），`sync-selection` 才把当前会话按工作区 / 模型重新解析并改写会话的预设 id；`apply` 一次写入多个预设草稿、工作区绑定和模型绑定（一次锁 + 一次落盘）
 
 ## 版本与格式
 
@@ -53,12 +54,12 @@
 
 | 位置 | 版本 | 常量 |
 |---|---|---|
-| $DSH_HOME/context-presets/state.json | 2 | STATE_VERSION |
+| $DSH_HOME/context-presets/state.json | 3 | STATE_VERSION |
 | $DSH_HOME/context-presets/catalog.json | 1 | CATALOG_VERSION |
 | 预设导出 JSON（`kind: dsh-context-presets/profile`） | 1 | client.js |
-| 插件包版本 | 0.3.0 | package.json / `export const version` |
+| 插件包版本 | 0.3.1 | package.json / `export const version` |
 
-版本对不上的 catalog.json 不读，插件启动后按「没有缓存」的路径重新扫描一次；state.json v1 会在加载时迁移为 v2（丢弃会话里的整份快照），state.json 的版本高于当前插件时拒绝加载、也拒绝写回（避免旧插件把新格式降级覆盖），只保持只读的默认状态。
+版本对不上的 catalog.json 不读，插件启动后按「没有缓存」的路径重新扫描一次；state.json v1 / v2 会在加载时迁移为 v3（v1 丢弃会话里的整份快照，v2 补上空的工作区绑定），state.json 的版本高于当前插件时拒绝加载、也拒绝写回（避免旧插件把新格式降级覆盖），只保持只读的默认状态。
 
 ## 数据从哪来
 
@@ -75,7 +76,7 @@
 
 ## 安装 / 更新
 
-当前版本：0.3.0（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH 0.2.2-rc.5 起、0.3.0 之前（在 peerDependencies 中声明，optional；范围写成显式预发布分支，0.2.3 的预发布也匹配）。许可：MIT，见 [LICENSE](LICENSE)。
+当前版本：0.3.1（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH 0.2.2-rc.5 起、0.3.0 之前（在 peerDependencies 中声明，optional；范围写成显式预发布分支，0.2.3 的预发布也匹配）。许可：MIT，见 [LICENSE](LICENSE)。
 
 `package.json` 声明了 `dsh.bundle`（指向 `cordis.patch.yml`）与 `dsh.client`，所以这个仓库可以直接用 `dsh plugin add` 安装，前端面板由宿主挂载；`@deepseek-ai/*` 只作为 peer，不作为硬依赖。
 
@@ -85,7 +86,7 @@
 
 发布到 npm 后，也可以按版本号安装（明确写版本，避免 pnpm 跳过 24 小时内发布的新版本）：
 
-    dsh plugin --profile web add dsh-context-presets@0.3.0
+    dsh plugin --profile web add dsh-context-presets@0.3.1
 
 也可以在 Web 的 **Plugins → Add plugin** 里选择本地目录；插件包已包含 `locale/*.json`、`icon.svg`、`icon-180.png` 和 bundle 展示字段。或者覆盖 profile 的 node_modules/dsh-context-presets 下的 index.js / client.js / package.json / README.md / locale / icon.svg / icon-180.png 再重启。
 
@@ -96,6 +97,8 @@
 - 中途换 profile：段落/上下文下一步生效；工具限制与上下文影子在下一个 pre-step 重算；只改 contexts 也会在显式重新选择预设时重建影子。
 - 0.2 不再估算 token：行大小、分组总量和「条目预估」都是字符数，真实 token 只来自宿主（system / tools / messages / 窗口）。
 - 通道只有「全部 / 排除列表」两种状态，排除项按名字精确匹配；0.1 的 `only` 模式和通配符排除读入后降级为「全部」，界面不再提供（模型绑定的前缀通配不受影响）。
+- 工作区绑定按目录精确匹配，不支持通配；宿主有 workspace 注册表时以 `realpath` 后的路径为准，否则退回会话 header 的 cwd 字符串（归一分隔符、末尾斜杠和 Windows 大小写）。未注册的目录可以手动输入绑定，但会话 cwd 必须归一到同一路径才会命中。
+- 工作区绑定只影响自动解析；输入框徽标里手动选择的预设始终优先，直到在徽标里切回「自动」。
 - 面板没打开过就没有会话捕获：catalog.json 里只有上一次打开面板时看过的会话；但全局清单仍会在启动/面板请求时自动构建。
 - 全局清单的“全部”是当前进程能看到的全部：live agent、live session、注册 workspace 和已落盘捕获；未注册/已删除的目录里的项目技能不会出现。
 - 工具归属无法从宿主 API 获取，第三方工具会显示为 DSH 自带；MCP 仍按 `mcp__` 前缀识别。
@@ -115,4 +118,4 @@
     npm run check
     npm test
 
-catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调整（selftest 设成 30ms）。check 做语法检查 + `scripts/check-manifest.mjs`（版本一致性、exports/files 目标、bundle patch、`@deepseek-ai/*` 只走 peer、locale 元数据与键对齐、`icon.svg` 大小/格式、`icon-180.png` 方形位图与打包、以及可选的 `screenshots.json` 规则、客户端 `t()` 键覆盖），test 跑离线 selftest（使用仓库根目录的 .test-home，不碰真实 state）。selftest 覆盖：上下文影子刷新、persona 段顺序与变量、PTC 判定、`state` 纯读与 `sync-selection`、换模型后的下一步、subagent 跳过、catalog 坏数据归一化、多实例共享 state、未来版本拒绝写回、按需捕获与 catalog 预算、`knownRev` 的 `unchanged` 小包、`apply` 批量写入，以及一个带真实 effect / state 更新的客户端交互 smoke（页面加载、通道筛选、开关草稿、徽标菜单）。`npm version patch|minor` 会先跑这两个（preversion），`npm publish` 前再跑一次（prepublishOnly）。
+catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调整（selftest 设成 30ms）。check 做语法检查 + `scripts/check-manifest.mjs`（版本一致性、exports/files 目标、bundle patch、`@deepseek-ai/*` 只走 peer、locale 元数据与键对齐、`icon.svg` 大小/格式、`icon-180.png` 方形位图与打包、以及可选的 `screenshots.json` 规则、客户端 `t()` 键覆盖），test 跑离线 selftest（使用仓库根目录的 .test-home，不碰真实 state）。selftest 覆盖：上下文影子刷新、persona 段顺序与变量、PTC 判定、`state` 纯读与 `sync-selection`、换模型后的下一步、工作区绑定优先于模型绑定且首个用户回合后切模型仍保持、subagent 跳过、catalog 坏数据归一化、多实例共享 state、v1→v3 迁移与未来版本拒绝写回、按需捕获与 catalog 预算、`knownRev` 的 `unchanged` 小包、`apply` 批量写入，以及一个带真实 effect / state 更新的客户端交互 smoke（页面加载、工作区/通道筛选、开关草稿、徽标菜单）。`npm version patch|minor` 会先跑这两个（preversion），`npm publish` 前再跑一次（prepublishOnly）。

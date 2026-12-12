@@ -1,10 +1,10 @@
-// dsh-context-presets client half (v0.3.0).
+// dsh-context-presets client half (v0.3.1).
 //
 // The main panel is the global catalog. Every edit is staged; "应用" writes.
-// Tabs: entries / model bindings / overview. Profile management lives inline
-// on the entries tab, and the channel list starts with "全部".
-// A conversation-view tab shows the live session read-only: enabled, disabled,
-// and entries the session never had.
+// Tabs: entries / workspace bindings / model bindings / overview. Profile
+// management lives inline on the entries tab, and the channel list starts with
+// "全部". A conversation-view tab shows the live session read-only: enabled,
+// disabled, and entries the session never had.
 window.__ModuleLoader__.load({
   id: "dsh-context-presets",
   factory: (require) => {
@@ -33,10 +33,12 @@ window.__ModuleLoader__.load({
       "page.apply.unsaved": "有未应用的修改",
       "page.apply.drafts": "预设草稿 {count} 个",
       "page.apply.bindings": "模型绑定",
+      "page.apply.workspaceBindings": "工作区绑定",
       "page.apply.detail": "（{parts}）",
       "page.apply.apply": "应用",
       "page.apply.discard": "放弃",
       "page.tab.entries": "条目",
+      "page.tab.workspaces": "工作区绑定",
       "page.tab.bindings": "模型绑定",
       "page.tab.overview": "概览",
       "page.subtitle.global": "全局目录",
@@ -105,10 +107,16 @@ window.__ModuleLoader__.load({
       "origin.skillText": "技能 · {provider}",
       "origin.messageText": "会话注入 · {name}",
       "bindings.heading": "模型 → 预设",
-      "bindings.hint": "按模型名匹配，与 provider 无关：精确模型 > 前缀通配（如 gpt-6.2-*）> *。解析顺序：会话手动选择 > 绑定 > 默认预设。新会话在发送第一条消息前随模型切换预览，发送后固定预设名；预设内容修改在下一步生效。",
+      "bindings.hint": "按模型名匹配，与 provider 无关：精确模型 > 前缀通配（如 gpt-6.2-*）> *。解析顺序：会话手动选择 > 工作区绑定 > 模型绑定 > 默认预设。新会话在发送第一条消息前随模型切换预览，发送后固定预设名；预设内容修改在下一步生效。",
       "bindings.model": "模型名 / 通配符",
       "bindings.profile": "预设",
       "bindings.placeholder": "gpt-6.2-sol 或 *",
+      "workspaceBindings.heading": "工作区 → 预设",
+      "workspaceBindings.hint": "按会话所在工作区匹配，优先级高于模型绑定：会话手动选择 > 工作区绑定 > 模型绑定 > 默认预设。新会话在发送第一条消息前就按工作区预览；之后自动模式切换模型（哪怕该模型另有绑定）也不会改变，直到在输入框徽标里手动选择预设。",
+      "workspaceBindings.workspace": "工作区路径",
+      "workspaceBindings.placeholder": "选择上方工作区，或输入绝对路径",
+      "workspaceBindings.known": "已知工作区",
+      "workspaceBindings.none": "宿主还没有已注册的工作区；可以直接输入绝对路径。",
       "overview.estimate": "条目预估（字符）",
       "overview.estimateNote": "按当前选中预设的已启用条目估算",
       "overview.total": "预设合计",
@@ -179,13 +187,17 @@ window.__ModuleLoader__.load({
       "chip.session": "会话 {id} · {status}",
       "chip.status.manual": "手动固定",
       "chip.status.autoPinned": "自动绑定（随模型）",
+      "chip.status.autoWorkspace": "自动绑定（随工作区）",
       "chip.status.autoUnpinned": "自动绑定（尚未发送）",
       "chip.autoPinned": "自动（按当前模型重新匹配）",
+      "chip.autoWorkspace": "自动（按工作区绑定）",
       "chip.autoUnpinned": "自动（按模型绑定）",
+      "chip.workspaceBinding": "工作区绑定：{label}",
       "chip.default": "默认",
       "chip.footer.manual": "已手动固定；切换模型不会改变本会话，预设内容修改在下一步生效。",
-      "chip.footer.autoPinned": "自动模式随模型切换重新匹配；预设内容修改在下一步生效。",
-      "chip.footer.autoUnpinned": "发送第一条消息后锁定；之前切换模型会重新匹配绑定。",
+      "chip.footer.autoPinned": "自动模式随模型切换重新匹配；工作区绑定优先于模型绑定；预设内容修改在下一步生效。",
+      "chip.footer.autoWorkspace": "自动模式跟随工作区绑定；切换模型不会改变它，预设内容修改在下一步生效。",
+      "chip.footer.autoUnpinned": "发送第一条消息后锁定；之前切换模型会重新匹配，工作区绑定优先于模型绑定。",
       "chip.switching": "切换中…",
       "chip.auto": "自动",
       "panel.label": "上下文预设",
@@ -205,10 +217,12 @@ window.__ModuleLoader__.load({
       "page.apply.unsaved": "Unsaved changes",
       "page.apply.drafts": "{count} profile draft(s)",
       "page.apply.bindings": "model bindings",
+      "page.apply.workspaceBindings": "workspace bindings",
       "page.apply.detail": " ({parts})",
       "page.apply.apply": "Apply",
       "page.apply.discard": "Discard",
       "page.tab.entries": "Entries",
+      "page.tab.workspaces": "Workspace bindings",
       "page.tab.bindings": "Model bindings",
       "page.tab.overview": "Overview",
       "page.subtitle.global": "Global catalog",
@@ -277,10 +291,16 @@ window.__ModuleLoader__.load({
       "origin.skillText": "Skill · {provider}",
       "origin.messageText": "Session injection · {name}",
       "bindings.heading": "Model → profile",
-      "bindings.hint": "Matches by model name, independent of provider: exact > prefix wildcard (gpt-6.2-*) > *. Resolution: manual session pick > binding > default profile. A new session previews on model switch until the first message, then pins the profile name; profile edits apply on the next step.",
+      "bindings.hint": "Matches by model name, independent of provider: exact > prefix wildcard (gpt-6.2-*) > *. Resolution: manual session pick > workspace binding > model binding > default profile. A new session previews on model switch until the first message, then pins the profile name; profile edits apply on the next step.",
       "bindings.model": "Model / wildcard",
       "bindings.profile": "Profile",
       "bindings.placeholder": "gpt-6.2-sol or *",
+      "workspaceBindings.heading": "Workspace → profile",
+      "workspaceBindings.hint": "Matches the session's workspace and wins over model bindings: manual session pick > workspace binding > model binding > default profile. A new session previews the workspace binding before its first message; later model switches in auto mode (even to a model with its own binding) keep it until you pick a profile from the composer chip.",
+      "workspaceBindings.workspace": "Workspace path",
+      "workspaceBindings.placeholder": "Pick a workspace above, or type an absolute path",
+      "workspaceBindings.known": "Known workspaces",
+      "workspaceBindings.none": "The host has no registered workspaces yet; type an absolute path directly.",
       "overview.estimate": "Entry estimate (chars)",
       "overview.estimateNote": "Estimated from the selected preset's enabled entries",
       "overview.total": "Preset total",
@@ -351,13 +371,17 @@ window.__ModuleLoader__.load({
       "chip.session": "Session {id} · {status}",
       "chip.status.manual": "manual",
       "chip.status.autoPinned": "auto (follows model)",
+      "chip.status.autoWorkspace": "auto (follows workspace)",
       "chip.status.autoUnpinned": "auto (not sent yet)",
       "chip.autoPinned": "Auto (re-match current model)",
+      "chip.autoWorkspace": "Auto (by workspace binding)",
       "chip.autoUnpinned": "Auto (by model binding)",
+      "chip.workspaceBinding": "Workspace binding: {label}",
       "chip.default": "default",
       "chip.footer.manual": "Manually pinned; switching models leaves this session unchanged, and profile edits apply on the next step.",
-      "chip.footer.autoPinned": "Auto mode re-matches on a model switch; profile edits apply on the next step.",
-      "chip.footer.autoUnpinned": "Locks after the first message; model switches before that re-match the binding.",
+      "chip.footer.autoPinned": "Auto mode re-matches on a model switch; a workspace binding wins over the model binding. Profile edits apply on the next step.",
+      "chip.footer.autoWorkspace": "Auto mode follows the workspace binding; switching models does not change it. Profile edits apply on the next step.",
+      "chip.footer.autoUnpinned": "Locks after the first message; before that, a model switch re-matches (a workspace binding wins over the model binding).",
       "chip.switching": "Switching…",
       "chip.auto": "Auto",
       "panel.label": "Context presets",
@@ -800,14 +824,18 @@ window.__ModuleLoader__.load({
       const [drafts, setDrafts] = useState({});
       const [bindings, setBindings] = useState([]);
       const [bindingsDirty, setBindingsDirty] = useState(false);
+      const [workspaceBindings, setWorkspaceBindings] = useState([]);
+      const [workspaceBindingsDirty, setWorkspaceBindingsDirty] = useState(false);
       const [settingsOpen, setSettingsOpen] = useState(false);
       const [share, setShare] = useState(null);
       const [notice, setNotice] = useState(null);
       // A poll that started before the user edited a binding must not replace it
       // when it lands: the ref is written synchronously, unlike a state closure.
       const bindingsDirtyRef = useRef(false);
+      const workspaceBindingsDirtyRef = useRef(false);
       const revRef = useRef(null);
       const markBindingsDirty = (dirty) => { bindingsDirtyRef.current = dirty; setBindingsDirty(dirty); };
+      const markWorkspaceBindingsDirty = (dirty) => { workspaceBindingsDirtyRef.current = dirty; setWorkspaceBindingsDirty(dirty); };
 
       const applyState = useCallback((next) => {
         if (!next) return;
@@ -817,6 +845,7 @@ window.__ModuleLoader__.load({
         revRef.current = next.rev;
         setState(next);
         if (bindingsDirtyRef.current !== true) setBindings(next.bindings || []);
+        if (workspaceBindingsDirtyRef.current !== true) setWorkspaceBindings(next.workspaceBindings || []);
         setSelectedId((current) => {
           if (current && (next.profiles || []).some((profile) => profile.id === current)) return current;
           const fallback = (next.profiles || []).find((profile) => profile.id === next.defaultProfile) || (next.profiles || [])[0];
@@ -859,7 +888,7 @@ window.__ModuleLoader__.load({
       const profiles = state.profiles || [];
       const selected = profiles.find((profile) => profile.id === selectedId) || profiles[0];
       const draft = drafts[selected.id] || selected;
-      const dirtyCount = Object.keys(drafts).length + (bindingsDirty ? 1 : 0);
+      const dirtyCount = Object.keys(drafts).length + (bindingsDirty ? 1 : 0) + (workspaceBindingsDirty ? 1 : 0);
       // The main page is the global catalog; a session capture is never shown here.
       const capture = state.capture && state.capture.scope === "global" ? state.capture : null;
 
@@ -871,15 +900,22 @@ window.__ModuleLoader__.load({
           return { ...previous, [selected.id]: copy };
         });
       };
-      const discardAll = () => { setDrafts({}); setBindings(state.bindings || []); markBindingsDirty(false); };
+      const discardAll = () => {
+        setDrafts({});
+        setBindings(state.bindings || []);
+        markBindingsDirty(false);
+        setWorkspaceBindings(state.workspaceBindings || []);
+        markWorkspaceBindingsDirty(false);
+      };
       const applyAll = async () => {
         setBusy(true); setError(null);
         try {
           // One RPC, one lock/read/persist cycle, one snapshot response.
           const payload = { profiles: Object.values(drafts) };
           if (bindingsDirty) payload.bindings = bindings;
+          if (workspaceBindingsDirty) payload.workspaceBindings = workspaceBindings;
           const next = await rpc("apply", payload);
-          setDrafts({}); markBindingsDirty(false);
+          setDrafts({}); markBindingsDirty(false); markWorkspaceBindingsDirty(false);
           applyState(next);
         } catch (reason) { setError(String(reason && reason.message ? reason.message : reason)); } finally { setBusy(false); }
       };
@@ -998,6 +1034,7 @@ window.__ModuleLoader__.load({
 
       const dirtyParts = [];
       if (Object.keys(drafts).length > 0) dirtyParts.push(t("page.apply.drafts", { count: Object.keys(drafts).length }));
+      if (workspaceBindingsDirty) dirtyParts.push(t("page.apply.workspaceBindings"));
       if (bindingsDirty) dirtyParts.push(t("page.apply.bindings"));
 
       const header = h("div", null,
@@ -1011,7 +1048,7 @@ window.__ModuleLoader__.load({
         ),
         h("div", { className: "cp-sub" }, subtitle),
         h("div", { className: "cp-tabs" },
-          ["entries", "bindings", "overview"].map((key) => h("button", { key, className: "cp-tab" + (tab === key ? " active" : ""), onClick: () => setTab(key) },
+          ["entries", "workspaces", "bindings", "overview"].map((key) => h("button", { key, className: "cp-tab" + (tab === key ? " active" : ""), onClick: () => setTab(key) },
             t("page.tab." + key)))
         ),
         dirtyCount > 0 ? h("div", { className: "cp-apply" },
@@ -1115,6 +1152,43 @@ window.__ModuleLoader__.load({
               )
       );
 
+      const knownWorkspaces = state.workspaces || [];
+      const workspaceBindingsPanel = h("div", { className: "cp-card" },
+        h("div", { className: "cp-card-head" }, t("workspaceBindings.heading"), h("span", { className: "cp-grow" }),
+          h("button", { className: "cp-btn", onClick: () => {
+            const used = new Set((workspaceBindings || []).map((entry) => entry.path));
+            const candidate = knownWorkspaces.find((workspace) => !used.has(workspace.path));
+            setWorkspaceBindings([...(workspaceBindings || []), { id: "w" + Date.now().toString(36), path: candidate ? candidate.path : "", profile: state.defaultProfile }]);
+            markWorkspaceBindingsDirty(true);
+          } }, t("common.add"))),
+        h("div", { className: "cp-muted" }, t("workspaceBindings.hint")),
+        knownWorkspaces.length === 0
+          ? h("div", { className: "cp-muted", style: { marginTop: 6 } }, t("workspaceBindings.none"))
+          : h("datalist", { id: "cp-workspace-paths" },
+            ...knownWorkspaces.map((workspace) => h("option", { key: workspace.path, value: workspace.path }, workspace.title || workspace.path))),
+        h("table", { className: "cp-table" },
+          h("thead", null, h("tr", null, h("th", null, t("workspaceBindings.workspace")), h("th", null, t("bindings.profile")), h("th", null, ""))),
+          h("tbody", null,
+            ...(workspaceBindings || []).map((binding, index) => {
+              const known = knownWorkspaces.find((workspace) => workspace.path === binding.path);
+              return h("tr", { key: binding.id || String(index) },
+                h("td", null, h("input", {
+                  className: "cp-input",
+                  list: knownWorkspaces.length > 0 ? "cp-workspace-paths" : undefined,
+                  title: known ? (known.title || known.path) : binding.path,
+                  placeholder: t("workspaceBindings.placeholder"),
+                  value: binding.path,
+                  onChange: (event) => { const next = (workspaceBindings || []).slice(); next[index] = { ...binding, path: event.target.value }; setWorkspaceBindings(next); markWorkspaceBindingsDirty(true); },
+                })),
+                h("td", null, h("select", { className: "cp-select", value: binding.profile, onChange: (event) => { const next = (workspaceBindings || []).slice(); next[index] = { ...binding, profile: event.target.value }; setWorkspaceBindings(next); markWorkspaceBindingsDirty(true); } },
+                  ...profiles.map((profile) => h("option", { key: profile.id, value: profile.id }, profile.label || profile.id)))),
+                h("td", null, h("button", { className: "cp-btn", onClick: () => { setWorkspaceBindings((workspaceBindings || []).filter((entry, at) => at !== index)); markWorkspaceBindingsDirty(true); } }, t("common.remove")))
+              );
+            })
+          )
+        )
+      );
+
       const bindingsPanel = h("div", { className: "cp-card" },
         h("div", { className: "cp-card-head" }, t("bindings.heading"), h("span", { className: "cp-grow" }),
           h("button", { className: "cp-btn", onClick: () => { setBindings([...(bindings || []), { id: "b" + Date.now().toString(36), model: "*", profile: state.defaultProfile }]); markBindingsDirty(true); } }, t("common.add"))),
@@ -1162,7 +1236,10 @@ window.__ModuleLoader__.load({
         )
       ) : h("div", { className: "cp-empty" }, t("overview.empty"));
 
-      const body = tab === "entries" ? entriesPanel : tab === "bindings" ? bindingsPanel : overviewPanel;
+      const body = tab === "entries" ? entriesPanel
+        : tab === "workspaces" ? workspaceBindingsPanel
+          : tab === "bindings" ? bindingsPanel
+            : overviewPanel;
 
       return h("div", { className: "cp-page" },
         h(Styles),
@@ -1499,15 +1576,19 @@ window.__ModuleLoader__.load({
       // never needs the panel-only capture to know which profile is in effect.
       const resolvedId = snapshot ? snapshot.resolved : null;
       const profile = snapshot && snapshot.profiles ? snapshot.profiles.find((entry) => entry.id === resolvedId) : null;
+      const workspaceProfile = snapshot && snapshot.profiles && snapshot.workspaceBinding
+        ? snapshot.profiles.find((entry) => entry.id === snapshot.workspaceBinding)
+        : null;
+      const followsWorkspace = Boolean(workspaceProfile) && (!snapshot.sessionPinned || snapshot.sessionProfile === snapshot.workspaceBinding);
       const label = profile ? profile.label || profile.id : t("chip.auto");
       const statusText = !snapshot
         ? ""
         : snapshot.sessionPinned
-          ? (snapshot.sessionMode === "manual" ? t("chip.status.manual") : t("chip.status.autoPinned"))
+          ? (snapshot.sessionMode === "manual" ? t("chip.status.manual") : followsWorkspace ? t("chip.status.autoWorkspace") : t("chip.status.autoPinned"))
           : t("chip.status.autoUnpinned");
-      const autoText = snapshot && snapshot.sessionPinned ? t("chip.autoPinned") : t("chip.autoUnpinned");
+      const autoText = snapshot && followsWorkspace ? t("chip.autoWorkspace") : snapshot && snapshot.sessionPinned ? t("chip.autoPinned") : t("chip.autoUnpinned");
       const footerText = snapshot && snapshot.sessionPinned
-        ? (snapshot.sessionMode === "manual" ? t("chip.footer.manual") : t("chip.footer.autoPinned"))
+        ? (snapshot.sessionMode === "manual" ? t("chip.footer.manual") : followsWorkspace ? t("chip.footer.autoWorkspace") : t("chip.footer.autoPinned"))
         : t("chip.footer.autoUnpinned");
 
       const choose = (id) => {
@@ -1549,6 +1630,9 @@ window.__ModuleLoader__.load({
           !sessionId
             ? h("div", { style: { padding: "4px 8px", fontSize: 12, opacity: .8 } }, t("chip.notConnected"))
             : h("div", { style: { padding: "2px 8px", fontSize: 11, opacity: .7 } }, t("chip.session", { id: shortId(sessionId), status: statusText })),
+          sessionId && snapshot && snapshot.sessionMode === "auto" && workspaceProfile && (!snapshot.sessionPinned || followsWorkspace)
+            ? h("div", { style: { padding: "2px 8px", fontSize: 11, opacity: .7 } }, t("chip.workspaceBinding", { label: workspaceProfile.label || workspaceProfile.id }))
+            : null,
           sessionId ? h("button", {
             type: "button",
             role: "menuitemradio",
