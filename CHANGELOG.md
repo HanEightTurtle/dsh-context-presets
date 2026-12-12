@@ -1,5 +1,19 @@
 # 更新记录
 
+## 0.4.1 — 2026-12-12
+
+改用 GitHub Actions trusted publishing 发布，并补齐发布文档。
+
+### 发布
+
+- 0.4.1 起由 GitHub Actions（`.github/workflows/publish.yml`）通过 npm trusted publishing（OIDC）发布，npm 自动生成 provenance，不再需要长期 token；推送 `vX.Y.Z` 标签触发，已发布版本会跳过。
+- 文档补充：trusted publisher 需要允许 `npm publish`（新版 npm 配置默认只允许 `npm stage publish`）。
+- 0.4.0 的首次发布仍由临时 granular token 手工完成；0.4.1 用于验证 Actions 的 OIDC 发布路径。
+
+### 测试
+
+- `npm run check`、`npm test` 通过。
+
 ## 0.4.0 — 2026-12-12
 
 合并绑定表、修正工作区绑定不生效、迁移存储位置，并拆分 MCP 分组。
