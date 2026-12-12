@@ -1,7 +1,7 @@
 {
   "name": "dsh-context-presets",
   "version": "0.3.0",
-  "description": "Context presets for DeepSeek Harness: a left-sidebar catalog panel for every section/context/tool/skill/session-injection entry, per-entry toggle and text override, per-session profiles with a model-name binding, and persisted capture of what the model actually received.",
+  "description": "Context presets for DeepSeek Harness: a left-sidebar catalog panel for section, context, tool, skill, and session-injection entries, per-entry toggles with text overrides for prompt and context entries, per-session profiles with a model-name binding, and persisted capture of what the model actually received.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/HanEightTurtle/dsh-context-presets.git"
@@ -31,9 +31,11 @@
     "CHANGELOG.md",
     "LICENSE",
     "icon.svg",
+    "icon-180.png",
     "locale/*.json"
   ],
   "license": "MIT",
+  "icon": "icon.svg",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -43,7 +45,7 @@
     "injection"
   ],
   "peerDependencies": {
-    "@deepseek-ai/dsh": "^0.2.2-rc.5",
+    "@deepseek-ai/dsh": ">=0.2.2-rc.5 <0.2.3-0 || >=0.2.3-rc.1 <0.3.0-0",
     "react": "^18.2.0"
   },
   "peerDependenciesMeta": {

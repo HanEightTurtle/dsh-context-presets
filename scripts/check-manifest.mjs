@@ -47,6 +47,12 @@ if (!Array.isArray(dsh.client.inject) || dsh.client.inject.length === 0) fail('d
 const patch = readFileSync(at(dsh.bundle.patch), 'utf8')
 if (!patch.includes('name: ' + pkg.name)) fail(dsh.bundle.patch + ' does not insert ' + pkg.name)
 
+// Official harness packages are peers: a plugin that lists them as hard
+// dependencies pins the host and breaks every profile it is installed into.
+for (const name of Object.keys(pkg.dependencies || {})) {
+  if (name.startsWith('@deepseek-ai/')) fail('@deepseek-ai packages must be peerDependencies, not dependencies: ' + name)
+}
+
 for (const locale of ['en', 'zh']) {
   const file = 'locale/' + locale + '.json'
   mustExist(file, 'manifest locale')
@@ -60,6 +66,47 @@ mustExist(icon, 'icon')
 if (statSync(at(icon)).size > 256 * 1024) fail(icon + ' exceeds 256 KiB')
 const iconText = readFileSync(at(icon), 'utf8').trim()
 if (!iconText.startsWith('<svg') && !iconText.startsWith('<?xml')) fail(icon + ' is not SVG')
+
+// Storefront tile: a GitHub-hosted raster image, because the listing refuses
+// vectors. icon.svg stays for the Plugin Manager; icon-180.png is the file a
+// data/plugins entry points at with `icon:`, and it ships in the npm package.
+const rasterIcon = 'icon-180.png'
+mustExist(rasterIcon, 'storefront icon')
+if (!(pkg.files || []).includes(rasterIcon)) fail(rasterIcon + ' is not in package.json files')
+const raster = readFileSync(at(rasterIcon))
+const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+if (raster.length < 24 || !raster.subarray(0, 8).equals(pngSignature)) fail(rasterIcon + ' is not a PNG')
+if (raster.subarray(12, 16).toString('ascii') !== 'IHDR') fail(rasterIcon + ' has no IHDR chunk')
+if (raster.length > 256 * 1024) fail(rasterIcon + ' exceeds 256 KiB')
+const tileWidth = raster.readUInt32BE(16)
+const tileHeight = raster.readUInt32BE(20)
+if (tileWidth !== tileHeight) fail(rasterIcon + ' must be square (got ' + tileWidth + 'x' + tileHeight + ')')
+if (tileWidth < 96 || tileWidth > 1024) fail(rasterIcon + ' should be 96-1024 px (got ' + tileWidth + ')')
+
+// Optional screenshots.json, read by storefronts straight from this repo.
+// Relative paths must stay inside the package; absolute URLs must be https on
+// GitHub hosting. Same rules the awesome-dsh-plugin submission is checked by.
+const screenshotsFile = 'screenshots.json'
+if (existsSync(at(screenshotsFile))) {
+  const document = JSON.parse(readFileSync(at(screenshotsFile), 'utf8'))
+  const list = Array.isArray(document) ? document : (Array.isArray(document?.screenshots) ? document.screenshots : null)
+  if (list === null) fail(screenshotsFile + ' must be an array or { "screenshots": [...] }')
+  if (list.length < 1 || list.length > 8) fail(screenshotsFile + ' must list 1-8 images')
+  const githubHosts = new Set(['raw.githubusercontent.com', 'user-images.githubusercontent.com', 'camo.githubusercontent.com', 'github.com'])
+  for (const entry of list) {
+    if (typeof entry !== 'string' || entry.trim() === '') fail(screenshotsFile + ' has a non-string or empty entry')
+    if (/^https?:\/\//i.test(entry)) {
+      let parsed
+      try { parsed = new URL(entry) } catch { fail(screenshotsFile + ' has an invalid URL: ' + entry) }
+      if (parsed.protocol !== 'https:') fail(screenshotsFile + ' URL must be https: ' + entry)
+      if (!githubHosts.has(parsed.hostname)) fail(screenshotsFile + ' URL must be GitHub-hosted: ' + entry)
+      continue
+    }
+    if (entry.startsWith('/')) fail(screenshotsFile + ' paths must be relative: ' + entry)
+    if (entry.split('/').includes('..')) fail(screenshotsFile + ' paths may not leave the plugin directory: ' + entry)
+    mustExist(entry, 'screenshot')
+  }
+}
 
 // Both baseline locale dictionaries must declare exactly the same keys, and
 // every literal t("...") in the client must exist in them. The dictionaries are

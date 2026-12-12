@@ -4,6 +4,12 @@
 
 条目目录与会话锁定都改成“按名字/按注册表自动读取”，不再依赖某一次面板打开或某一刻的预设副本。
 
+### 打包与收录
+
+- 增加 180px 方形位图图标 `icon-180.png`（由 `icon.svg` 渲染），随 npm 包发布；插件市场列表的 `icon:` 只收位图，矢量图会被拒绝。
+- `@deepseek-ai/dsh` 的 peer 范围改为显式预发布分支 `>=0.2.2-rc.5 <0.2.3-0 || >=0.2.3-rc.1 <0.3.0-0`，避免 node-semver 静默排除 0.2.3 的预发布版本。
+- `npm run check` 增加校验：`@deepseek-ai/*` 不得出现在 `dependencies`、`icon-180.png` 的 PNG 格式/方形尺寸/打包，以及可选的 `screenshots.json`（1–8 张、相对路径不跳出目录、绝对 URL 仅限 GitHub https 托管）。
+
 ### 条目目录
 
 - **全局清单自动聚合**：启动 1.5s 后自动构建，面板请求超过 30s 会重扫；不再只扫描全局 `assemble({})`。现在枚举全局层、每个 live agent 的组装、每个 live session 的 workspace 技能，以及 `systemPrompt` / `tools` 已注册的 scope layer，所以 agent scope 段（`context:file-reference`、工具说明）、插件/MCP 段与工具、workspace 专属技能（如 `dsh-doc`）都会出现在条目页。

@@ -1,13 +1,13 @@
 # dsh-context-presets
 
-按会话、按模型名解析的上下文预设，加上一个常驻的「上下文目录」面板：系统提示段落、运行时上下文、工具、技能、会话中注入都在一处，逐条启用/禁用、逐条改写。
+按会话、按模型名解析的上下文预设，加上一个常驻的「上下文目录」面板：系统提示段落、运行时上下文、工具、技能、会话中注入都在一处，逐条启用或禁用，段落与上下文还能逐条改写（工具只有开关）。
 
 ## 界面
 
 - 左侧栏「上下文预设」面板（在「更多」之上），主区域整页；这是全局目录，列出所有可配置条目，不再跟随某一个会话。
 - 会话页签栏（「对话」「轨迹」「Git」等旁边）新增「上下文」页：展示当前会话实际启用了什么、被预设禁用了什么、以及本来就不在这个会话里的条目；只读，不修改预设。
 - 输入框旁「预设 …」徽标：切换当前会话的预设（自动 / 固定某个）；菜单 portal 到页面 body，支持点击外部或 Escape 关闭。
-- 界面文案走宿主 locale（内置 zh / en，其它语言回落到 en）；包内提供 `locale/*.json` 与 `icon.svg` 供 Plugin Manager 展示。
+- 界面文案走宿主 locale（内置 zh / en，其它语言回落到 en）；包内提供 `locale/*.json` 与 `icon.svg` 供 Plugin Manager 展示，`icon-180.png` 是插件市场列表用的 180px 方形位图图标（列表不收矢量图）。
 
 ## 交互
 
@@ -75,13 +75,19 @@
 
 ## 安装 / 更新
 
-当前版本：0.3.0（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH 0.2.2-rc.5 及以上（在 peerDependencies 中声明，optional）。许可：MIT，见 [LICENSE](LICENSE)。
+当前版本：0.3.0（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH 0.2.2-rc.5 起、0.3.0 之前（在 peerDependencies 中声明，optional；范围写成显式预发布分支，0.2.3 的预发布也匹配）。许可：MIT，见 [LICENSE](LICENSE)。
+
+`package.json` 声明了 `dsh.bundle`（指向 `cordis.patch.yml`）与 `dsh.client`，所以这个仓库可以直接用 `dsh plugin add` 安装，前端面板由宿主挂载；`@deepseek-ai/*` 只作为 peer，不作为硬依赖。
 
 关闭 DSH 后，在仓库父目录执行（把路径换成你的检出目录）：
 
     dsh plugin --profile web add file:/path/to/dsh-context-presets
 
-也可以在 Web 的 **Plugins → Add plugin** 里选择本地目录；插件包已包含 `locale/*.json`、`icon.svg` 和 bundle 展示字段。或者覆盖 profile 的 node_modules/dsh-context-presets 下的 index.js / client.js / package.json / README.md / locale / icon.svg 再重启。
+发布到 npm 后，也可以按版本号安装（明确写版本，避免 pnpm 跳过 24 小时内发布的新版本）：
+
+    dsh plugin --profile web add dsh-context-presets@0.3.0
+
+也可以在 Web 的 **Plugins → Add plugin** 里选择本地目录；插件包已包含 `locale/*.json`、`icon.svg`、`icon-180.png` 和 bundle 展示字段。或者覆盖 profile 的 node_modules/dsh-context-presets 下的 index.js / client.js / package.json / README.md / locale / icon.svg / icon-180.png 再重启。
 
 ## 已知边界
 
@@ -109,4 +115,4 @@
     npm run check
     npm test
 
-catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调整（selftest 设成 30ms）。check 做语法检查 + `scripts/check-manifest.mjs`（版本一致性、exports/files 目标、bundle patch、locale 元数据与键对齐、icon 大小/格式、客户端 `t()` 键覆盖），test 跑离线 selftest（使用仓库根目录的 .test-home，不碰真实 state）。selftest 覆盖：上下文影子刷新、persona 段顺序与变量、PTC 判定、`state` 纯读与 `sync-selection`、换模型后的下一步、subagent 跳过、catalog 坏数据归一化、多实例共享 state、未来版本拒绝写回、按需捕获与 catalog 预算、`knownRev` 的 `unchanged` 小包、`apply` 批量写入，以及一个带真实 effect / state 更新的客户端交互 smoke（页面加载、通道筛选、开关草稿、徽标菜单）。`npm version patch|minor` 会先跑这两个（preversion），`npm publish` 前再跑一次（prepublishOnly）。
+catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调整（selftest 设成 30ms）。check 做语法检查 + `scripts/check-manifest.mjs`（版本一致性、exports/files 目标、bundle patch、`@deepseek-ai/*` 只走 peer、locale 元数据与键对齐、`icon.svg` 大小/格式、`icon-180.png` 方形位图与打包、以及可选的 `screenshots.json` 规则、客户端 `t()` 键覆盖），test 跑离线 selftest（使用仓库根目录的 .test-home，不碰真实 state）。selftest 覆盖：上下文影子刷新、persona 段顺序与变量、PTC 判定、`state` 纯读与 `sync-selection`、换模型后的下一步、subagent 跳过、catalog 坏数据归一化、多实例共享 state、未来版本拒绝写回、按需捕获与 catalog 预算、`knownRev` 的 `unchanged` 小包、`apply` 批量写入，以及一个带真实 effect / state 更新的客户端交互 smoke（页面加载、通道筛选、开关草稿、徽标菜单）。`npm version patch|minor` 会先跑这两个（preversion），`npm publish` 前再跑一次（prepublishOnly）。
