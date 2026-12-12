@@ -59,7 +59,7 @@
 ### 发布
 
 - npm 发布改由 GitHub Actions（`.github/workflows/publish.yml`）通过 trusted publishing（OIDC）完成，不再需要长期 token；推送 `vX.Y.Z` 标签触发，工作流校验标签与 `package.json` 版本一致、跳过已发布版本，并由 npm 自动生成 provenance。
-- 0.4.0 是首次手工发布：包尚不存在时先用临时 granular token 发布，再配置 trusted publisher；此后撤销 token。
+- 0.4.0 是首次手工发布：包尚不存在时先用临时 granular token 发布，再配置 trusted publisher（允许 `npm publish`）；此后撤销 token。
 
 ### 测试
 

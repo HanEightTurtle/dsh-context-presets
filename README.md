@@ -132,4 +132,4 @@ catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调�
 
 npm 包通过 GitHub Actions 的 [`.github/workflows/publish.yml`](.github/workflows/publish.yml) 发布，使用 npm trusted publishing（OIDC），仓库里不保存长期 token。推送 `vX.Y.Z` 标签触发：工作流先校验标签与 `package.json` 版本一致、该版本尚未发布，再执行 `npm publish`（`prepublishOnly` 会跑 `check` + `test`）；npm 自动生成 provenance，发布不需要 `NODE_AUTH_TOKEN`。
 
-首次发布时包还不存在，而 trusted publisher 只能在已有包上配置，因此 0.4.0 先用一个临时的 granular token 手工发布一次，再在 npm 包设置里把 trusted publisher 指向本仓库的 `publish.yml`；配置完成后即可撤销该 token，后续版本只走 Actions。工作流遇到已发布版本会直接跳过，重复推送标签不会报错。
+首次发布时包还不存在，而 trusted publisher 只能在已有包上配置，因此 0.4.0 先用一个临时的 granular token 手工发布一次，再在 npm 包设置里把 trusted publisher 指向本仓库的 `publish.yml`，并勾选允许 `npm publish`（2026-09 之后新建的配置默认只允许 `npm stage publish`）；配置完成后即可撤销该 token，后续版本只走 Actions。工作流遇到已发布版本会直接跳过，重复推送标签不会报错。
