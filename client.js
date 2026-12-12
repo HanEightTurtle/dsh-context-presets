@@ -1,7 +1,7 @@
-// dsh-context-presets client half (v0.3.1).
+// dsh-context-presets client half (v0.4.0).
 //
 // The main panel is the global catalog. Every edit is staged; "应用" writes.
-// Tabs: entries / workspace bindings / model bindings / overview. Profile
+// Tabs: entries / merged workspace-and-model bindings / overview. Profile
 // management lives inline on the entries tab, and the channel list starts with
 // "全部". A conversation-view tab shows the live session read-only: enabled,
 // disabled, and entries the session never had.
@@ -32,14 +32,12 @@ window.__ModuleLoader__.load({
       "page.loading": "加载中…",
       "page.apply.unsaved": "有未应用的修改",
       "page.apply.drafts": "预设草稿 {count} 个",
-      "page.apply.bindings": "模型绑定",
-      "page.apply.workspaceBindings": "工作区绑定",
+      "page.apply.bindings": "绑定",
       "page.apply.detail": "（{parts}）",
       "page.apply.apply": "应用",
       "page.apply.discard": "放弃",
       "page.tab.entries": "条目",
-      "page.tab.workspaces": "工作区绑定",
-      "page.tab.bindings": "模型绑定",
+      "page.tab.bindings": "绑定",
       "page.tab.overview": "概览",
       "page.subtitle.global": "全局目录",
       "page.subtitle.session": "会话 {id}",
@@ -52,17 +50,29 @@ window.__ModuleLoader__.load({
       "page.subtitle.none": "尚无全局目录：点“重新扫描”。",
       "page.subtitle.detail": "{count} 条 · 扫描于 {time}",
       "entries.target": "目标预设",
-      "entries.unsaved": " · 未应用",
+      "entries.draftBadge": "未应用",
       "entries.importedSuffix": "（导入）",
-      "entries.new": "新建",
-      "entries.copy": "{label} 副本",
+      "entries.untitled": "未命名",
+      "entries.addSiblingTitle": "新增同级（仅复制当前预设 {label}）",
+      "entries.addSiblingTreeTitle": "新增同级（复制当前预设 {label} 及其全部分支）",
+      "entries.addBranchTitle": "新增分支（仅复制当前预设 {label}）",
+      "entries.treeHint": "点击切换预设；+ 同级（仅当前），⧉ 同级（连同全部分支），↳ 分支（仅当前）；新预设会复制配置。",
+      "entries.inheritHint": "分支继承父级已启用/改写的条目；只有父级禁用的条目可在分支中启用或改写。",
+      "entries.branchHint": "此预设是分支：父级已启用/改写的条目随父级同步，只有父级禁用的条目可以启用或改写。",
+      "entries.treeAria": "目标预设树",
       "entries.setDefault": "设为默认",
       "entries.delete": "删除",
+      "entries.deleteTitle": "删除当前预设",
+      "entries.deleteSubtreeTitle": "删除当前预设及其 {count} 个分支",
+      "entries.deleteConfirm": "删除「{label}」及其 {count} 个分支？此操作不可撤销。",
       "entries.settings": "预设设置",
       "entries.settingsHide": "收起设置",
       "entries.export": "导出",
       "entries.import": "导入",
       "entries.enableAll": "全部启用",
+      "entries.groupEnableAll": "全选",
+      "entries.groupDisableAll": "取消全选",
+      "entries.groupToggleTitle": "只作用于当前筛选出的这一组可修改条目",
       "entries.settingsHint": "开关即启用/禁用；这里只改预设本身。所有改动仍需顶部“应用”。",
       "entries.name": "名称",
       "entries.description": "描述",
@@ -70,11 +80,15 @@ window.__ModuleLoader__.load({
       "entries.suffix": "persona 后缀",
       "entries.search": "搜索条目 / 来源 / 分组",
       "entries.count": "显示 {visible} / 共 {total} 条",
+      "entries.visibleChars": "当前显示 {chars} 字符",
       "entries.empty.none": "还没有目录数据。点“重新扫描”生成全局目录。",
       "entries.empty.channel": "这个通道目前没有条目。",
       "entries.empty.filtered": "当前过滤条件下没有条目。",
       "entries.step": "step {step}",
       "entries.badge.overridden": "已改写",
+      "entries.badge.inherited": "随父级",
+      "entries.inheritedTitle": "父级已启用或改写此条目；分支不可修改，随父级同步",
+      "entries.inheritedNote": "此条目来自父级，随父级同步；分支只能修改父级禁用的条目。",
       "entries.badge.risk": "风险",
       "entries.badge.riskTitle": "宿主环境事实：禁用或改写后，模型将不知道当前工作目录 / 沙箱 / 审批状态",
       "entries.badge.ineffective": "开关未生效",
@@ -106,17 +120,20 @@ window.__ModuleLoader__.load({
       "origin.mcpText": "MCP · {provider}",
       "origin.skillText": "技能 · {provider}",
       "origin.messageText": "会话注入 · {name}",
-      "bindings.heading": "模型 → 预设",
-      "bindings.hint": "按模型名匹配，与 provider 无关：精确模型 > 前缀通配（如 gpt-6.2-*）> *。解析顺序：会话手动选择 > 工作区绑定 > 模型绑定 > 默认预设。新会话在发送第一条消息前随模型切换预览，发送后固定预设名；预设内容修改在下一步生效。",
-      "bindings.model": "模型名 / 通配符",
+      "bindings.heading": "工作区 / 模型 → 预设",
+      "bindings.hint": "绑定表从上到下匹配，命中第一行即停止。一行可以只填工作区、只填模型，或两者都填；两者都填最具体，只填一项的行会自动排到最后。工作区按绝对路径精确匹配；模型支持 * 和前缀通配（如 gpt-6.2-*）。被上面更宽或相同的行完全覆盖、运行时永远不会命中的行会标为「优先级无效」。",
+      "bindings.workspace": "工作区",
+      "bindings.workspacePlaceholder": "留空表示不限工作区",
+      "bindings.model": "模型",
+      "bindings.modelPlaceholder": "留空表示不限模型；* 或 gpt-6.2-*",
       "bindings.profile": "预设",
-      "bindings.placeholder": "gpt-6.2-sol 或 *",
-      "workspaceBindings.heading": "工作区 → 预设",
-      "workspaceBindings.hint": "按会话所在工作区匹配，优先级高于模型绑定：会话手动选择 > 工作区绑定 > 模型绑定 > 默认预设。新会话在发送第一条消息前就按工作区预览；之后自动模式切换模型（哪怕该模型另有绑定）也不会改变，直到在输入框徽标里手动选择预设。",
-      "workspaceBindings.workspace": "工作区路径",
-      "workspaceBindings.placeholder": "选择上方工作区，或输入绝对路径",
-      "workspaceBindings.known": "已知工作区",
-      "workspaceBindings.none": "宿主还没有已注册的工作区；可以直接输入绝对路径。",
+      "bindings.known": "已知工作区",
+      "bindings.none": "宿主还没有已注册的工作区；可以直接输入绝对路径。",
+      "bindings.empty": "还没有绑定；点「添加」创建一行。",
+      "bindings.invalid": "优先级无效",
+      "bindings.invalidTitle": "上面已有更宽或相同的行覆盖了这一行，运行时不会命中；可以调整行顺序或删掉它。",
+      "bindings.moveUp": "上移",
+      "bindings.moveDown": "下移",
       "overview.estimate": "条目预估（字符）",
       "overview.estimateNote": "按当前选中预设的已启用条目估算",
       "overview.total": "预设合计",
@@ -179,6 +196,10 @@ window.__ModuleLoader__.load({
       "share.missingFields": "预设缺少 sections/contexts/tools/skills 字段",
       "notice.copied": "已复制当前预设到剪贴板",
       "notice.imported": "已导入：{label}",
+      "notice.created": "已新增：{label}（{id}）",
+      "notice.alsoSaved": "同时保存了草稿：{labels}",
+      "notice.deleted": "已删除：{label}",
+      "notice.deletedTree": "已删除：{label} 及其 {count} 个分支",
       "chip.aria": "上下文预设：点击切换本会话",
       "chip.label": "预设 {label}",
       "chip.label.plain": "预设",
@@ -186,18 +207,18 @@ window.__ModuleLoader__.load({
       "chip.notConnected": "当前会话未连接；请从左侧「上下文预设」面板查看。",
       "chip.session": "会话 {id} · {status}",
       "chip.status.manual": "手动固定",
-      "chip.status.autoPinned": "自动绑定（随模型）",
-      "chip.status.autoWorkspace": "自动绑定（随工作区）",
+      "chip.status.autoPinned": "自动绑定（按绑定表）",
+      "chip.status.autoWorkspace": "自动绑定（工作区行）",
       "chip.status.autoUnpinned": "自动绑定（尚未发送）",
-      "chip.autoPinned": "自动（按当前模型重新匹配）",
-      "chip.autoWorkspace": "自动（按工作区绑定）",
-      "chip.autoUnpinned": "自动（按模型绑定）",
+      "chip.autoPinned": "自动（按绑定表重新匹配）",
+      "chip.autoWorkspace": "自动（当前命中工作区行）",
+      "chip.autoUnpinned": "自动（按绑定表预览）",
       "chip.workspaceBinding": "工作区绑定：{label}",
       "chip.default": "默认",
       "chip.footer.manual": "已手动固定；切换模型不会改变本会话，预设内容修改在下一步生效。",
-      "chip.footer.autoPinned": "自动模式随模型切换重新匹配；工作区绑定优先于模型绑定；预设内容修改在下一步生效。",
-      "chip.footer.autoWorkspace": "自动模式跟随工作区绑定；切换模型不会改变它，预设内容修改在下一步生效。",
-      "chip.footer.autoUnpinned": "发送第一条消息后锁定；之前切换模型会重新匹配，工作区绑定优先于模型绑定。",
+      "chip.footer.autoPinned": "自动模式按绑定表从上到下匹配；切换模型会重新匹配；预设内容修改在下一步生效。",
+      "chip.footer.autoWorkspace": "自动模式按绑定表匹配，当前命中带工作区的行；切换模型仍会按表重新匹配；预设内容修改在下一步生效。",
+      "chip.footer.autoUnpinned": "发送第一条消息后固定预设名；之前切换模型会按绑定表重新匹配。",
       "chip.switching": "切换中…",
       "chip.auto": "自动",
       "panel.label": "上下文预设",
@@ -216,14 +237,12 @@ window.__ModuleLoader__.load({
       "page.loading": "Loading…",
       "page.apply.unsaved": "Unsaved changes",
       "page.apply.drafts": "{count} profile draft(s)",
-      "page.apply.bindings": "model bindings",
-      "page.apply.workspaceBindings": "workspace bindings",
+      "page.apply.bindings": "bindings",
       "page.apply.detail": " ({parts})",
       "page.apply.apply": "Apply",
       "page.apply.discard": "Discard",
       "page.tab.entries": "Entries",
-      "page.tab.workspaces": "Workspace bindings",
-      "page.tab.bindings": "Model bindings",
+      "page.tab.bindings": "Bindings",
       "page.tab.overview": "Overview",
       "page.subtitle.global": "Global catalog",
       "page.subtitle.session": "Session {id}",
@@ -236,17 +255,29 @@ window.__ModuleLoader__.load({
       "page.subtitle.none": "No global catalog yet: press “Rescan”.",
       "page.subtitle.detail": "{count} rows · scanned {time}",
       "entries.target": "Profile",
-      "entries.unsaved": " · unsaved",
+      "entries.draftBadge": "Unsaved",
       "entries.importedSuffix": " (imported)",
-      "entries.new": "New copy",
-      "entries.copy": "{label} copy",
+      "entries.untitled": "Untitled",
+      "entries.addSiblingTitle": "Add sibling (current profile only: {label})",
+      "entries.addSiblingTreeTitle": "Add sibling with all its branches (clone {label} and descendants)",
+      "entries.addBranchTitle": "Add branch (current profile only: {label})",
+      "entries.treeHint": "Click a row to switch. + sibling (current only), ⧉ sibling with all branches, ↳ branch (current only); new profiles clone the row's config.",
+      "entries.inheritHint": "A branch inherits entries the parent enables or rewrites; only entries the parent disables can be enabled or rewritten in the branch.",
+      "entries.branchHint": "This is a branch profile: entries enabled or rewritten by the parent follow the parent; only entries the parent disables can be enabled or rewritten here.",
+      "entries.treeAria": "Target profile tree",
       "entries.setDefault": "Set default",
       "entries.delete": "Delete",
+      "entries.deleteTitle": "Delete this profile",
+      "entries.deleteSubtreeTitle": "Delete this profile and its {count} branches",
+      "entries.deleteConfirm": "Delete “{label}” and its {count} branches? This cannot be undone.",
       "entries.settings": "Profile settings",
       "entries.settingsHide": "Hide settings",
       "entries.export": "Export",
       "entries.import": "Import",
       "entries.enableAll": "Enable all",
+      "entries.groupEnableAll": "Select all",
+      "entries.groupDisableAll": "Clear all",
+      "entries.groupToggleTitle": "Applies to the current editable rows of this filtered group only",
       "entries.settingsHint": "Toggles include or exclude an entry; these fields change the profile itself. Changes still need “Apply”.",
       "entries.name": "Name",
       "entries.description": "Description",
@@ -254,11 +285,15 @@ window.__ModuleLoader__.load({
       "entries.suffix": "Persona suffix",
       "entries.search": "Search entries / origin / group",
       "entries.count": "Showing {visible} of {total}",
+      "entries.visibleChars": "{chars} chars shown",
       "entries.empty.none": "No catalog yet. Press “Rescan” to build a global catalog.",
       "entries.empty.channel": "No entries in this channel.",
       "entries.empty.filtered": "No entries match the current filters.",
       "entries.step": "step {step}",
       "entries.badge.overridden": "Rewritten",
+      "entries.badge.inherited": "Inherited",
+      "entries.inheritedTitle": "The parent enables or rewrites this entry; the branch cannot change it and follows the parent.",
+      "entries.inheritedNote": "This entry comes from the parent and follows it; a branch can only change entries the parent disables.",
       "entries.badge.risk": "Risk",
       "entries.badge.riskTitle": "Host environment fact: after disabling or rewriting it the model no longer knows the working directory / sandbox / approval state",
       "entries.badge.ineffective": "Toggle inactive",
@@ -290,17 +325,20 @@ window.__ModuleLoader__.load({
       "origin.mcpText": "MCP · {provider}",
       "origin.skillText": "Skill · {provider}",
       "origin.messageText": "Session injection · {name}",
-      "bindings.heading": "Model → profile",
-      "bindings.hint": "Matches by model name, independent of provider: exact > prefix wildcard (gpt-6.2-*) > *. Resolution: manual session pick > workspace binding > model binding > default profile. A new session previews on model switch until the first message, then pins the profile name; profile edits apply on the next step.",
-      "bindings.model": "Model / wildcard",
+      "bindings.heading": "Workspace / model → profile",
+      "bindings.hint": "Matches top to bottom and stops at the first hit. A row may fill only a workspace, only a model, or both; rows filling both are the specific ones, and single-field rows are kept last automatically. Workspaces match by absolute path; models accept * and prefix wildcards (gpt-6.2-*). A row fully covered by a broader or identical row above is marked “Shadowed” because it can never be reached.",
+      "bindings.workspace": "Workspace",
+      "bindings.workspacePlaceholder": "Empty means any workspace",
+      "bindings.model": "Model",
+      "bindings.modelPlaceholder": "Empty means any model; * or gpt-6.2-*",
       "bindings.profile": "Profile",
-      "bindings.placeholder": "gpt-6.2-sol or *",
-      "workspaceBindings.heading": "Workspace → profile",
-      "workspaceBindings.hint": "Matches the session's workspace and wins over model bindings: manual session pick > workspace binding > model binding > default profile. A new session previews the workspace binding before its first message; later model switches in auto mode (even to a model with its own binding) keep it until you pick a profile from the composer chip.",
-      "workspaceBindings.workspace": "Workspace path",
-      "workspaceBindings.placeholder": "Pick a workspace above, or type an absolute path",
-      "workspaceBindings.known": "Known workspaces",
-      "workspaceBindings.none": "The host has no registered workspaces yet; type an absolute path directly.",
+      "bindings.known": "Known workspaces",
+      "bindings.none": "The host has no registered workspaces yet; type an absolute path directly.",
+      "bindings.empty": "No bindings yet; press “Add” to create a row.",
+      "bindings.invalid": "Shadowed",
+      "bindings.invalidTitle": "A broader or identical row above already covers this one, so it never matches; reorder or remove it.",
+      "bindings.moveUp": "Move up",
+      "bindings.moveDown": "Move down",
       "overview.estimate": "Entry estimate (chars)",
       "overview.estimateNote": "Estimated from the selected preset's enabled entries",
       "overview.total": "Preset total",
@@ -363,6 +401,10 @@ window.__ModuleLoader__.load({
       "share.missingFields": "Profile is missing sections/contexts/tools/skills",
       "notice.copied": "Current profile copied to the clipboard",
       "notice.imported": "Imported: {label}",
+      "notice.created": "Created: {label} ({id})",
+      "notice.alsoSaved": "Also saved drafts: {labels}",
+      "notice.deleted": "Deleted: {label}",
+      "notice.deletedTree": "Deleted: {label} and its {count} branches",
       "chip.aria": "Context presets: switch this session",
       "chip.label": "Preset {label}",
       "chip.label.plain": "Preset",
@@ -370,18 +412,18 @@ window.__ModuleLoader__.load({
       "chip.notConnected": "No connected session; open the “Context presets” panel in the sidebar.",
       "chip.session": "Session {id} · {status}",
       "chip.status.manual": "manual",
-      "chip.status.autoPinned": "auto (follows model)",
-      "chip.status.autoWorkspace": "auto (follows workspace)",
+      "chip.status.autoPinned": "auto (by binding table)",
+      "chip.status.autoWorkspace": "auto (workspace row)",
       "chip.status.autoUnpinned": "auto (not sent yet)",
-      "chip.autoPinned": "Auto (re-match current model)",
-      "chip.autoWorkspace": "Auto (by workspace binding)",
-      "chip.autoUnpinned": "Auto (by model binding)",
+      "chip.autoPinned": "Auto (re-match the table)",
+      "chip.autoWorkspace": "Auto (current row has a workspace)",
+      "chip.autoUnpinned": "Auto (table preview)",
       "chip.workspaceBinding": "Workspace binding: {label}",
       "chip.default": "default",
       "chip.footer.manual": "Manually pinned; switching models leaves this session unchanged, and profile edits apply on the next step.",
-      "chip.footer.autoPinned": "Auto mode re-matches on a model switch; a workspace binding wins over the model binding. Profile edits apply on the next step.",
-      "chip.footer.autoWorkspace": "Auto mode follows the workspace binding; switching models does not change it. Profile edits apply on the next step.",
-      "chip.footer.autoUnpinned": "Locks after the first message; before that, a model switch re-matches (a workspace binding wins over the model binding).",
+      "chip.footer.autoPinned": "Auto mode matches the binding table top to bottom and re-matches on a model switch. Profile edits apply on the next step.",
+      "chip.footer.autoWorkspace": "Auto mode matches the binding table and the current row includes a workspace; switching models still re-matches the table. Profile edits apply on the next step.",
+      "chip.footer.autoUnpinned": "Pins the profile name after the first message; before that, a model switch re-matches the table.",
       "chip.switching": "Switching…",
       "chip.auto": "Auto",
       "panel.label": "Context presets",
@@ -512,15 +554,13 @@ window.__ModuleLoader__.load({
       return profile;
     }
 
-    function slugId(value) {
-      const base = String(value || "imported").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
-      return base.length > 0 ? base : "imported";
-    }
-
-    function uniqueId(base, profiles) {
-      let id = base;
-      let n = 2;
-      while (profiles.some((profile) => profile.id === id)) { id = base + "-" + n; n += 1; }
+    // Imports become new roots. A single-token id has no parent under the
+    // profile-tree rule, so an imported branch keeps its full config.
+    function importedRootId(profiles, drafts) {
+      const ids = new Set([...profiles.map((profile) => profile.id), ...Object.keys(drafts || {})]);
+      let n = 1;
+      let id = "imported";
+      while (ids.has(id)) { n += 1; id = "imported" + n; }
       return id;
     }
 
@@ -621,6 +661,7 @@ window.__ModuleLoader__.load({
       ".cp-table{width:100%;border-collapse:collapse;font-size:12px;}",
       ".cp-table th{text-align:left;font-weight:500;color:var(--dsw-alias-label-secondary);padding:6px 8px;border-bottom:0.5px solid var(--dsw-alias-border-l2);}",
       ".cp-table td{padding:6px 8px;border-bottom:0.5px solid var(--dsw-alias-border-l2);}",
+      ".cp-binding-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}",
       ".cp-drawer{position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.4);}",
       ".cp-drawer-card{display:flex;flex-direction:column;gap:10px;width:min(920px,92vw);max-height:84vh;padding:16px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);border:0.5px solid var(--dsw-alias-border-l2);}",
       ".cp-drawer-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;}",
@@ -632,6 +673,20 @@ window.__ModuleLoader__.load({
       ".cp-pop{position:fixed;z-index:10000;min-width:280px;max-width:min(340px,100vw - 16px);padding:8px;border-radius:var(--dsw-radius-lg);border:0.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);box-shadow:0 10px 28px rgba(0,0,0,.22);display:flex;flex-direction:column;gap:2px;}",
       ".cp-pop-item{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer;}",
       ".cp-pop-item:hover,.cp-pop-item:focus-visible{background:var(--dsw-alias-bg-module-platform);}",
+      ".cp-profile-trigger{max-width:320px;justify-content:flex-start;gap:8px;}",
+      ".cp-profile-trigger .cp-profile-label{flex:1;min-width:0;}",
+      ".cp-profile-trigger .cp-profile-caret{margin-left:auto;color:var(--dsw-alias-label-secondary);}",
+      ".cp-profile-pop{position:fixed;z-index:10000;max-height:min(60vh,520px);overflow:auto;padding:8px;border-radius:var(--dsw-radius-lg);border:0.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);box-shadow:0 10px 28px rgba(0,0,0,.22);}",
+      ".cp-profile-tree-hint{padding:2px 8px 8px;font-size:11px;line-height:1.5;color:var(--dsw-alias-label-secondary);}",
+      ".cp-profile-row{display:flex;align-items:center;gap:4px;border-radius:6px;}",
+      ".cp-profile-row:hover{background:var(--dsw-alias-bg-module-platform);}",
+      ".cp-profile-pick{flex:1;display:flex;align-items:center;gap:8px;min-width:0;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer;}",
+      ".cp-profile-pick.active{background:var(--dsw-alias-bg-module-platform);font-weight:500;}",
+      ".cp-profile-pick .cp-profile-label{flex:1;min-width:0;}",
+      ".cp-profile-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}",
+      ".cp-profile-id{flex:0 0 auto;font-family:ui-monospace,Consolas,monospace;font-size:10px;color:var(--dsw-alias-label-secondary);opacity:.8;}",
+      ".cp-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;flex:0 0 auto;padding:0;border-radius:6px;border:0.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-size:12px;cursor:pointer;}",
+      ".cp-icon-btn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-module-platform);}",
     ].join("\n");
 
     const fmt = (value) => { const n = Number(value) || 0; return n.toLocaleString("en-US"); };
@@ -670,13 +725,315 @@ window.__ModuleLoader__.load({
       return t("origin.builtin");
     }
 
+    // The server owns resolution; these helpers only mirror its ordering and
+    // shadow check so the editor can sort and dim rows before saving.
+    function workspaceKey(value) {
+      let path = String(value || "").trim().replace(/\\/g, "/");
+      if (!path.startsWith("//")) path = path.replace(/\/{2,}/g, "/");
+      if (path.length > 1) path = path.replace(/\/+$/, "");
+      if (/^[A-Za-z]:$/.test(path)) path += "/";
+      if (path.startsWith("//") || /^[A-Za-z]:\//.test(path)) return path.toLowerCase();
+      return path;
+    }
+    function bindingRank(binding) {
+      return binding.workspace && binding.model ? 2 : 1;
+    }
+    function orderBindings(list) {
+      return (list || []).slice().sort((left, right) => bindingRank(right) - bindingRank(left));
+    }
+    function modelCovers(earlier, later) {
+      if (!earlier) return true;
+      if (!later) return earlier === "*";
+      if (earlier === "*" || earlier === later) return true;
+      if (earlier.endsWith("*")) return later.startsWith(earlier.slice(0, -1));
+      return false;
+    }
+    function workspaceCovers(earlier, later) {
+      if (!earlier) return true;
+      if (!later) return false;
+      return workspaceKey(earlier) === workspaceKey(later);
+    }
+    function bindingShadowed(list, index) {
+      const later = list[index];
+      if (!later) return false;
+      for (let at = 0; at < index; at += 1) {
+        const earlier = list[at];
+        if (!earlier) continue;
+        if (!workspaceCovers(earlier.workspace, later.workspace)) continue;
+        if (!modelCovers(earlier.model, later.model)) continue;
+        return true;
+      }
+      return false;
+    }
+    function moveBinding(list, index, direction) {
+      const next = list.slice();
+      const rank = bindingRank(next[index]);
+      let target = index + direction;
+      while (target >= 0 && target < next.length && bindingRank(next[target]) !== rank) target += direction;
+      if (target < 0 || target >= next.length) return next;
+      const swapped = next[index];
+      next[index] = next[target];
+      next[target] = swapped;
+      return orderBindings(next);
+    }
+
+    // The id convention is only a fallback for very old data; v5 stores the
+    // real edge in `parentId`. That keeps a legacy root such as "codex-2" from
+    // being read as a branch of "codex".
+    function profileParentId(id, ids) {
+      const source = String(id || "");
+      let parent = null;
+      for (const candidate of ids) {
+        if (candidate === source || !source.startsWith(candidate + "-")) continue;
+        const rest = source.slice(candidate.length + 1);
+        if (!/^\d+$/.test(rest)) continue;
+        if (parent === null || candidate.length > parent.length) parent = candidate;
+      }
+      return parent;
+    }
+    function profileParent(profile, ids) {
+      if (!profile || typeof profile !== "object") return null;
+      const has = (id) => ids instanceof Set ? ids.has(id) : (Array.isArray(ids) ? ids.indexOf(id) >= 0 : false);
+      if (Object.prototype.hasOwnProperty.call(profile, "parentId")) {
+        const parentId = profile.parentId;
+        return typeof parentId === "string" && parentId.length > 0 && has(parentId) ? parentId : null;
+      }
+      const parentId = profileParentId(profile.id, ids);
+      return parentId !== null && has(parentId) ? parentId : null;
+    }
+    // New profiles default to "未命名"; in a flat picker two of them are
+    // indistinguishable, so append the id when the label is not unique.
+    function uniqueProfileLabel(profile, list) {
+      if (!profile) return "";
+      const label = profile.label || profile.id;
+      const same = (list || []).filter((entry) => (entry.label || entry.id) === label);
+      return same.length > 1 && label !== profile.id ? label + " (" + profile.id + ")" : label;
+    }
+    function firstFreeChildId(parent, ids) {
+      const used = new Set();
+      const prefix = parent + "-";
+      for (const id of ids) {
+        if (!id.startsWith(prefix)) continue;
+        const rest = id.slice(prefix.length);
+        if (/^\d+$/.test(rest)) used.add(Number(rest));
+      }
+      let n = 1;
+      for (let attempt = 0; attempt < 1000; attempt += 1) {
+        while (used.has(n)) n += 1;
+        const candidate = prefix + n;
+        // Do not adopt an existing deeper subtree (profile-1-1-1 without a
+        // profile-1-1 row) as children of the new node.
+        if (!ids.some((id) => id.startsWith(candidate + "-"))) return candidate;
+        n += 1;
+      }
+      return prefix + n;
+    }
+    function firstFreeRootId(ids) {
+      const used = new Set();
+      for (const id of ids) {
+        const match = /^profile-(\d+)$/.exec(id);
+        if (match) used.add(Number(match[1]));
+      }
+      let n = 1;
+      for (let attempt = 0; attempt < 1000; attempt += 1) {
+        while (used.has(n)) n += 1;
+        const candidate = "profile-" + n;
+        if (!ids.some((id) => id === candidate || id.startsWith(candidate + "-"))) return candidate;
+        n += 1;
+      }
+      return "profile-" + n;
+    }
+    function allocateProfileId(ids, sourceId, mode, sourceParent) {
+      const list = ids instanceof Set ? [...ids] : (Array.isArray(ids) ? ids : []);
+      if (mode === "branch") return firstFreeChildId(sourceId, list);
+      const parent = sourceParent === undefined ? profileParentId(sourceId, list) : sourceParent;
+      if (parent !== null && parent !== undefined) return firstFreeChildId(parent, list);
+      return firstFreeRootId(list);
+    }
+    function compareProfileIds(left, right) {
+      if (left === right) return 0;
+      if (left === "default") return -1;
+      if (right === "default") return 1;
+      const parse = (id) => {
+        const match = /^profile-(\d+)((?:-\d+)*)$/.exec(id);
+        return match ? [Number(match[1]), ...match[2].split("-").filter(Boolean).map(Number)] : null;
+      };
+      const a = parse(left);
+      const b = parse(right);
+      if (a !== null && b !== null) {
+        for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+          if (a[index] === undefined) return -1;
+          if (b[index] === undefined) return 1;
+          if (a[index] !== b[index]) return a[index] - b[index];
+        }
+        return 0;
+      }
+      if (a !== null) return -1;
+      if (b !== null) return 1;
+      return String(left).localeCompare(String(right));
+    }
+    function profileTreeRows(profiles) {
+      const list = (profiles || []).filter((profile) => profile && typeof profile.id === "string");
+      const ids = new Set(list.map((profile) => profile.id));
+      const children = new Map();
+      const roots = [];
+      for (const profile of list) {
+        const parent = profileParent(profile, ids);
+        if (parent === null || !ids.has(parent)) { roots.push(profile); continue; }
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent).push(profile);
+      }
+      for (const group of children.values()) group.sort((left, right) => compareProfileIds(left.id, right.id));
+      roots.sort((left, right) => compareProfileIds(left.id, right.id));
+      const rows = [];
+      const walk = (profile, depth) => {
+        rows.push({ profile, depth });
+        for (const child of children.get(profile.id) || []) walk(child, depth + 1);
+      };
+      for (const root of roots) walk(root, 0);
+      return rows;
+    }
+
+    function profileSubtree(profiles, sourceId) {
+      const list = (profiles || []).filter((profile) => profile && typeof profile.id === "string");
+      const ids = new Set(list.map((profile) => profile.id));
+      const children = new Map();
+      for (const profile of list) {
+        const parent = profileParent(profile, ids);
+        if (parent === null || !ids.has(parent)) continue;
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent).push(profile);
+      }
+      for (const group of children.values()) group.sort((left, right) => compareProfileIds(left.id, right.id));
+      const rows = [];
+      const walk = (id, depth) => {
+        const profile = list.find((entry) => entry.id === id);
+        if (!profile) return;
+        rows.push({ profile, depth });
+        for (const child of children.get(id) || []) walk(child.id, depth + 1);
+      };
+      walk(sourceId, 0);
+      return rows;
+    }
+    function allocateSiblingRootId(ids, sourceId, suffixes, sourceParent) {
+      const used = new Set(ids);
+      let candidate = allocateProfileId(used, sourceId, "sibling", sourceParent);
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const generated = [candidate, ...suffixes.map((suffix) => candidate + suffix)];
+        if (generated.every((id) => !used.has(id))) return candidate;
+        used.add(candidate);
+        candidate = allocateProfileId(used, sourceId, "sibling", sourceParent);
+      }
+      return candidate;
+    }
+
+    function emptyOwn() {
+      const own = {};
+      for (const key of PROFILE_CHANNELS) own[key] = [];
+      return own;
+    }
+    function parentDisables(parent, channel, name) {
+      const config = parent && parent[channel];
+      return Boolean(config && config.mode === "except" && (config.names || []).indexOf(name) >= 0);
+    }
+    function setBranchEnabled(profile, parent, channel, name, enabled) {
+      if (!parent || !parentDisables(parent, channel, name)) return;
+      const own = profile.own && typeof profile.own === "object" ? profile.own : emptyOwn();
+      for (const key of PROFILE_CHANNELS) if (!Array.isArray(own[key])) own[key] = [];
+      const config = profile[channel];
+      if (!config) return;
+      const names = config.mode === "except" ? (config.names || []).slice() : [];
+      const ownSet = new Set(own[channel]);
+      if (enabled) {
+        ownSet.add(name);
+        const at = names.indexOf(name);
+        if (at >= 0) names.splice(at, 1);
+      } else {
+        ownSet.delete(name);
+        if (names.indexOf(name) < 0) names.push(name);
+      }
+      if (names.length === 0) { config.mode = "all"; config.names = []; }
+      else { config.mode = "except"; config.names = names; }
+      own[channel] = Array.from(ownSet);
+      profile.own = own;
+    }
+    function setBranchAllEnabled(profile, parent) {
+      const own = profile.own && typeof profile.own === "object" ? profile.own : emptyOwn();
+      for (const key of PROFILE_CHANNELS) {
+        const parentChannel = parent && parent[key];
+        const parentNames = parentChannel && parentChannel.mode === "except" ? (parentChannel.names || []).slice() : [];
+        profile[key].mode = "all";
+        profile[key].names = [];
+        own[key] = parentNames;
+      }
+      profile.own = own;
+    }
+
+    /**
+     * Merge a parent draft into a branch draft with the same rules the host
+     * applies. The branch may own only entries the parent disables; everything
+     * the parent enables or rewrites wins. This keeps the editor's locks and
+     * "effective" view aligned with what the next apply will actually store.
+     */
+    function mergeDraftBranch(parent, branch) {
+      const result = JSON.parse(JSON.stringify(branch));
+      const own = {};
+      for (const channel of PROFILE_CHANNELS) {
+        const parentChannel = parent && parent[channel];
+        const parentNames = parentChannel && parentChannel.mode === "except" ? (parentChannel.names || []) : [];
+        const branchChannel = branch && branch[channel] ? branch[channel] : {};
+        const branchOwn = branch && branch.own && Array.isArray(branch.own[channel]) ? branch.own[channel] : [];
+        const ownNames = branchOwn.filter((name) => parentNames.indexOf(name) >= 0);
+        const names = [];
+        const replace = {};
+        const parentReplace = parentChannel && parentChannel.replace ? parentChannel.replace : {};
+        for (const name of Object.keys(parentReplace)) {
+          if (parentNames.indexOf(name) < 0) replace[name] = parentReplace[name];
+        }
+        for (const name of parentNames) {
+          if (ownNames.indexOf(name) < 0) { names.push(name); continue; }
+          const ownText = branchChannel.replace ? branchChannel.replace[name] : undefined;
+          if (typeof ownText === "string") replace[name] = ownText;
+        }
+        own[channel] = ownNames;
+        result[channel] = { mode: names.length > 0 ? "except" : "all", names, replace };
+      }
+      result.own = own;
+      return result;
+    }
+
+    /** Saved config plus every pending ancestor draft, resolved from the root. */
+    function effectiveDraftProfile(id, draftsById, savedById, idList, seen = new Set()) {
+      if (typeof id !== "string" || seen.has(id)) return savedById.get(id) || null;
+      seen.add(id);
+      const base = draftsById[id] || savedById.get(id);
+      if (!base) return null;
+      const parentId = profileParent(base, idList);
+      if (parentId === null) {
+        const root = JSON.parse(JSON.stringify(base));
+        delete root.own;
+        return root;
+      }
+      const parent = effectiveDraftProfile(parentId, draftsById, savedById, idList, seen);
+      return parent ? mergeDraftBranch(parent, base) : base;
+    }
+
     function groupRows(items) {
       const list = [];
       const map = new Map();
       const originRank = { builtin: 0, plugin: 1, mcp: 2, skill: 3, message: 4 };
       for (const item of items) {
         const key = (item.row.origin || "builtin") + "::" + (item.row.group || "other");
-        if (!map.has(key)) { const group = { key, origin: item.row.origin, label: originText(item.row) + " · " + (item.row.group || "other"), rows: [], chars: 0 }; map.set(key, group); list.push(group); }
+        if (!map.has(key)) {
+          const provider = item.row.provider || "";
+          const groupName = item.row.group || "other";
+          const label = item.row.origin === "mcp"
+            ? originText(item.row) + (groupName !== provider ? " · " + groupName : "")
+            : originText(item.row) + " · " + groupName;
+          const group = { key, origin: item.row.origin, label, rows: [], chars: 0 };
+          map.set(key, group);
+          list.push(group);
+        }
         const group = map.get(key);
         group.rows.push(item);
         if (item.on !== false) group.chars += item.chars === undefined ? (item.row.chars || 0) : item.chars;
@@ -719,11 +1076,11 @@ window.__ModuleLoader__.load({
           // A persona-added section has no pristine source; fall back to its
           // effective text so editing it does not start from an empty box.
           const base = payload.source && payload.source.length > 0 ? payload.source : payload.text;
-          // Read-only callers (the session view) want the effective text, not
-          // the editable source baseline.
-          const current = typeof onStage !== "function"
-            ? payload.text
-            : (channel === "sections" || channel === "contexts" ? (replace[target.name] !== undefined ? replace[target.name] : base) : payload.text);
+          // An inherited (locked) section shows the parent's effective rewrite.
+          // The session view has no preset draft and keeps the captured text.
+          const current = channel === "sections" || channel === "contexts"
+            ? (replace[target.name] !== undefined ? replace[target.name] : (typeof onStage === "function" ? base : payload.text))
+            : payload.text;
           setValue(String(current == null ? "" : current));
           setSource(String(payload.source == null ? "" : payload.source));
           setLoading(false);
@@ -742,6 +1099,7 @@ window.__ModuleLoader__.load({
             h("span", { className: "cp-grow" }),
             h("button", { className: "cp-btn", onClick: onClose }, t("common.close"))
           ),
+          target.locked ? h("div", { className: "cp-notice" }, t("entries.inheritedNote")) : null,
           target.row && target.row.risk === true
             ? h("div", { className: "cp-notice" }, t("drawer.risk"))
             : null,
@@ -809,6 +1167,138 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function ProfileTreeSelect({ profiles, drafts, selectedId, open, onToggle, onClose, onSelect, onCreate }) {
+      const [anchor, setAnchor] = useState(null);
+      const triggerRef = useRef(null);
+      const popRef = useRef(null);
+      const menuId = useRef("context-presets-profiles-" + Math.random().toString(36).slice(2, 8)).current;
+      const displayProfiles = useMemo(() => (profiles || []).map((profile) => {
+        const draft = drafts && drafts[profile.id];
+        return { ...profile, label: draft ? (draft.label || profile.label) : profile.label, draft: Boolean(draft) };
+      }), [profiles, drafts]);
+      const rows = useMemo(() => profileTreeRows(displayProfiles), [displayProfiles]);
+      const selected = displayProfiles.find((profile) => profile.id === selectedId) || displayProfiles[0];
+
+      const place = () => {
+        if (triggerRef.current === null || typeof window === "undefined") return;
+        const rect = triggerRef.current.getBoundingClientRect();
+        const width = Math.max(240, Math.min(420, window.innerWidth - 16));
+        const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+        const below = rect.top < window.innerHeight / 2 && (window.innerHeight - rect.bottom) > 240;
+        setAnchor(below
+          ? { left, top: rect.bottom + 6, width }
+          : { left, bottom: Math.max(8, window.innerHeight - rect.top + 6), width });
+      };
+
+      useEffect(() => {
+        if (!open) return undefined;
+        place();
+        const first = popRef.current === null ? null : popRef.current.querySelector('[role="treeitem"]');
+        const active = popRef.current === null ? null : popRef.current.querySelector('[role="treeitem"][aria-selected="true"]');
+        const focusTarget = active || first;
+        if (focusTarget !== null && typeof focusTarget.focus === "function") focusTarget.focus();
+        if (active !== null && typeof active.scrollIntoView === "function") active.scrollIntoView({ block: "nearest" });
+        const onPointerDown = (event) => {
+          if (triggerRef.current !== null && triggerRef.current.contains(event.target)) return;
+          if (popRef.current !== null && popRef.current.contains(event.target)) return;
+          onClose();
+        };
+        const onKey = (event) => {
+          if (event.key !== "Escape") return;
+          onClose();
+          if (triggerRef.current !== null) triggerRef.current.focus();
+        };
+        const onMove = (event) => {
+          const target = event && event.target;
+          if (popRef.current !== null && target && typeof popRef.current.contains === "function" && popRef.current.contains(target)) return;
+          place();
+        };
+        document.addEventListener("pointerdown", onPointerDown);
+        document.addEventListener("keydown", onKey);
+        window.addEventListener("resize", onMove);
+        window.addEventListener("scroll", onMove, true);
+        return () => {
+          document.removeEventListener("pointerdown", onPointerDown);
+          document.removeEventListener("keydown", onKey);
+          window.removeEventListener("resize", onMove);
+          window.removeEventListener("scroll", onMove, true);
+        };
+      }, [open]);
+
+      const create = (id, mode) => {
+        onClose();
+        onCreate(id, mode);
+      };
+
+      return h(react.Fragment, null,
+        h("button", {
+          ref: triggerRef,
+          type: "button",
+          className: "cp-btn cp-profile-trigger",
+          "aria-haspopup": "tree",
+          "aria-expanded": open,
+          "aria-controls": open ? menuId : undefined,
+          "aria-label": t("entries.treeAria"),
+          title: t("entries.treeAria"),
+          onClick: () => { if (!open) place(); onToggle(); },
+        },
+          h("span", { className: "cp-profile-label" }, selected ? (selected.label || selected.id) : ""),
+          selected && selected.id !== selected.label ? h("span", { className: "cp-profile-id" }, selected.id) : null,
+          h("span", { className: "cp-profile-caret" }, "▾")
+        ),
+        open ? createPortal(h("div", {
+          ref: popRef,
+          id: menuId,
+          className: "cp-profile-pop",
+          role: "tree",
+          "aria-label": t("entries.treeAria"),
+          style: anchor === null ? { visibility: "hidden" } : anchor.top === undefined
+            ? { left: anchor.left, bottom: anchor.bottom, width: anchor.width }
+            : { left: anchor.left, top: anchor.top, width: anchor.width },
+        },
+          h("div", { className: "cp-profile-tree-hint" }, t("entries.treeHint"), h("br"), t("entries.inheritHint")),
+          ...rows.map(({ profile, depth }) => h("div", {
+            key: profile.id,
+            className: "cp-profile-row",
+            style: { paddingLeft: 8 + depth * 16 },
+          },
+            h("button", {
+              type: "button",
+              role: "treeitem",
+              "aria-selected": profile.id === selectedId,
+              className: "cp-profile-pick" + (profile.id === selectedId ? " active" : ""),
+              onClick: () => { onSelect(profile.id); onClose(); },
+            },
+              h("span", { className: "cp-profile-label" }, profile.label || profile.id),
+              profile.id !== profile.label ? h("span", { className: "cp-profile-id" }, profile.id) : null,
+              profile.draft ? h("span", { className: "cp-badge" }, t("entries.draftBadge")) : null
+            ),
+            h("button", {
+              type: "button",
+              className: "cp-icon-btn",
+              title: t("entries.addSiblingTitle", { label: profile.label || profile.id }),
+              "aria-label": t("entries.addSiblingTitle", { label: profile.label || profile.id }),
+              onClick: (event) => { if (event && typeof event.stopPropagation === "function") event.stopPropagation(); create(profile.id, "sibling"); },
+            }, "+"),
+            h("button", {
+              type: "button",
+              className: "cp-icon-btn",
+              title: t("entries.addSiblingTreeTitle", { label: profile.label || profile.id }),
+              "aria-label": t("entries.addSiblingTreeTitle", { label: profile.label || profile.id }),
+              onClick: (event) => { if (event && typeof event.stopPropagation === "function") event.stopPropagation(); create(profile.id, "sibling-tree"); },
+            }, "⧉"),
+            h("button", {
+              type: "button",
+              className: "cp-icon-btn",
+              title: t("entries.addBranchTitle", { label: profile.label || profile.id }),
+              "aria-label": t("entries.addBranchTitle", { label: profile.label || profile.id }),
+              onClick: (event) => { if (event && typeof event.stopPropagation === "function") event.stopPropagation(); create(profile.id, "branch"); },
+            }, "↳")
+          ))
+        ), document.body) : null
+      );
+    }
+
     function ContextPresetsPage() {
       const [state, setState] = useState(null);
       const [error, setError] = useState(null);
@@ -824,18 +1314,20 @@ window.__ModuleLoader__.load({
       const [drafts, setDrafts] = useState({});
       const [bindings, setBindings] = useState([]);
       const [bindingsDirty, setBindingsDirty] = useState(false);
-      const [workspaceBindings, setWorkspaceBindings] = useState([]);
-      const [workspaceBindingsDirty, setWorkspaceBindingsDirty] = useState(false);
+      const [profileTreeOpen, setProfileTreeOpen] = useState(false);
       const [settingsOpen, setSettingsOpen] = useState(false);
       const [share, setShare] = useState(null);
       const [notice, setNotice] = useState(null);
       // A poll that started before the user edited a binding must not replace it
       // when it lands: the ref is written synchronously, unlike a state closure.
       const bindingsDirtyRef = useRef(false);
-      const workspaceBindingsDirtyRef = useRef(false);
+      // Binding ids whose profile field the user changed in this draft. A
+      // server-side remap (deleted profile, possibly with a reused id) may
+      // override the profile of every other row, but never a row the user is
+      // explicitly editing.
+      const profileTouchedRef = useRef(new Set());
       const revRef = useRef(null);
       const markBindingsDirty = (dirty) => { bindingsDirtyRef.current = dirty; setBindingsDirty(dirty); };
-      const markWorkspaceBindingsDirty = (dirty) => { workspaceBindingsDirtyRef.current = dirty; setWorkspaceBindingsDirty(dirty); };
 
       const applyState = useCallback((next) => {
         if (!next) return;
@@ -844,8 +1336,52 @@ window.__ModuleLoader__.load({
         if (next.unchanged === true) { revRef.current = next.rev; return; }
         revRef.current = next.rev;
         setState(next);
-        if (bindingsDirtyRef.current !== true) setBindings(next.bindings || []);
-        if (workspaceBindingsDirtyRef.current !== true) setWorkspaceBindings(next.workspaceBindings || []);
+        setBindings((previous) => {
+          const incoming = orderBindings(next.bindings || []);
+          if (bindingsDirtyRef.current !== true) {
+            profileTouchedRef.current.clear();
+            return incoming;
+          }
+          // Keep the user's unsaved table, but reconcile rows whose profile no
+          // longer exists. The server already removed or remapped those rows;
+          // ignoring its snapshot would resend a dangling id and either drop
+          // the row or bind it to a profile that reused the id.
+          const byId = new Map(incoming.map((row) => [row.id, row]));
+          const alive = new Set((next.profiles || []).map((profile) => profile.id));
+          let changed = false;
+          const merged = [];
+          for (const row of previous) {
+            const server = byId.get(row.id);
+            let profile = row.profile;
+            if (!alive.has(profile)) {
+              changed = true;
+              profileTouchedRef.current.delete(row.id);
+              if (!server || !alive.has(server.profile)) continue;
+              profile = server.profile;
+            } else if (server && server.profile !== profile && !profileTouchedRef.current.has(row.id)) {
+              // The server owns the row and the user has not edited this field;
+              // adopt its mapping instead of resurrecting a stale reference.
+              changed = true;
+              profile = server.profile;
+            }
+            merged.push(profile === row.profile ? row : { ...row, profile });
+          }
+          return changed ? orderBindings(merged) : previous;
+        });
+        // A profile deleted elsewhere (or as part of a deleted subtree) must not
+        // keep a draft alive: applying it would silently recreate the profile.
+        setDrafts((previous) => {
+          const ids = Object.keys(previous);
+          if (ids.length === 0) return previous;
+          const alive = new Set((next.profiles || []).map((profile) => profile.id));
+          let changed = false;
+          const copy = {};
+          for (const id of ids) {
+            if (alive.has(id)) copy[id] = previous[id];
+            else changed = true;
+          }
+          return changed ? copy : previous;
+        });
         setSelectedId((current) => {
           if (current && (next.profiles || []).some((profile) => profile.id === current)) return current;
           const fallback = (next.profiles || []).find((profile) => profile.id === next.defaultProfile) || (next.profiles || [])[0];
@@ -887,8 +1423,27 @@ window.__ModuleLoader__.load({
 
       const profiles = state.profiles || [];
       const selected = profiles.find((profile) => profile.id === selectedId) || profiles[0];
-      const draft = drafts[selected.id] || selected;
-      const dirtyCount = Object.keys(drafts).length + (bindingsDirty ? 1 : 0) + (workspaceBindingsDirty ? 1 : 0);
+      const profilesById = new Map(profiles.map((profile) => [profile.id, profile]));
+      const profileIdList = [...profilesById.keys(), ...Object.keys(drafts)];
+      // Drafts are full effective configs. Resolving the chain on every render
+      // makes a parent draft visible to its children immediately, instead of
+      // waiting for the server's apply-time filter to silently drop the edit.
+      const draft = effectiveDraftProfile(selected.id, drafts, profilesById, profileIdList) || selected;
+      const selectedParentId = profileParent(selected, profileIdList);
+      const selectedParent = selectedParentId === null ? null : effectiveDraftProfile(selectedParentId, drafts, profilesById, profileIdList);
+      const isBranch = selectedParentId !== null && selectedParent !== null;
+      const deleteSubtree = profileSubtree(profiles, selected.id);
+      const deleteBranchCount = Math.max(0, deleteSubtree.length - 1);
+      const deleteBlocked = deleteSubtree.length >= profiles.length;
+      const deleteTitle = deleteBranchCount > 0
+        ? t("entries.deleteSubtreeTitle", { count: deleteBranchCount })
+        : t("entries.deleteTitle");
+      const lockedEntry = (channel, name) => {
+        if (!isBranch) return false;
+        const config = selectedParent[channel];
+        return !(config && config.mode === "except" && (config.names || []).indexOf(name) >= 0);
+      };
+      const dirtyCount = Object.keys(drafts).length + (bindingsDirty ? 1 : 0);
       // The main page is the global catalog; a session capture is never shown here.
       const capture = state.capture && state.capture.scope === "global" ? state.capture : null;
 
@@ -900,22 +1455,32 @@ window.__ModuleLoader__.load({
           return { ...previous, [selected.id]: copy };
         });
       };
+      const toggleEntry = (item) => {
+        if (item.locked) return;
+        editDraft((copy) => {
+          if (isBranch) setBranchEnabled(copy, selectedParent, item.row.channel, item.row.name, !item.on);
+          else setEnabled(copy, item.row.channel, item.row.name, !item.on);
+        });
+      };
+      const editableRows = (group) => group.rows.filter((item) => item.row.channel !== "messages" && !item.locked);
+      const groupAllOn = (group) => {
+        const list = editableRows(group);
+        return list.length > 0 && list.every((item) => item.on);
+      };
       const discardAll = () => {
         setDrafts({});
-        setBindings(state.bindings || []);
+        setBindings(orderBindings(state.bindings || []));
+        profileTouchedRef.current.clear();
         markBindingsDirty(false);
-        setWorkspaceBindings(state.workspaceBindings || []);
-        markWorkspaceBindingsDirty(false);
       };
       const applyAll = async () => {
         setBusy(true); setError(null);
         try {
           // One RPC, one lock/read/persist cycle, one snapshot response.
           const payload = { profiles: Object.values(drafts) };
-          if (bindingsDirty) payload.bindings = bindings;
-          if (workspaceBindingsDirty) payload.workspaceBindings = workspaceBindings;
+          if (bindingsDirty) { payload.bindings = bindings; payload.format = "unified"; }
           const next = await rpc("apply", payload);
-          setDrafts({}); markBindingsDirty(false); markWorkspaceBindingsDirty(false);
+          setDrafts({}); profileTouchedRef.current.clear(); markBindingsDirty(false);
           applyState(next);
         } catch (reason) { setError(String(reason && reason.message ? reason.message : reason)); } finally { setBusy(false); }
       };
@@ -923,6 +1488,121 @@ window.__ModuleLoader__.load({
       const notify = (message) => {
         setNotice(message);
         setTimeout(() => setNotice(null), 4000);
+      };
+
+      const deleteProfile = () => {
+        if (busy || deleteBlocked) return;
+        const label = selected.label || selected.id;
+        if (deleteBranchCount > 0 && typeof window !== "undefined" && typeof window.confirm === "function"
+          && !window.confirm(t("entries.deleteConfirm", { label, count: deleteBranchCount }))) return;
+        setBusy(true); setError(null);
+        rpc("delete-profile", { id: selected.id })
+          .then((next) => {
+            applyState(next);
+            notify(t(deleteBranchCount > 0 ? "notice.deletedTree" : "notice.deleted", { label, count: deleteBranchCount }));
+          })
+          .catch((reason) => setError(String(reason && reason.message ? reason.message : reason)))
+          .finally(() => setBusy(false));
+      };
+
+      const createFrom = (sourceId, mode) => {
+        if (busy) return;
+        const source = drafts[sourceId] || profiles.find((profile) => profile.id === sourceId) || draft;
+        const sourceKey = source.id || sourceId;
+        const ids = new Set([...profiles.map((profile) => profile.id), ...Object.keys(drafts)]);
+        const idList = [...ids];
+        const sourceParent = profileParent(source, idList);
+        // New branch inheritance follows the saved parent, so copy the source's
+        // pending draft chain in the same batch when it is needed. Otherwise a
+        // branch created from an unsaved parent would silently lose those edits.
+        const parentOfId = (id) => {
+          const profile = drafts[id] || profiles.find((entry) => entry.id === id);
+          return profile ? profileParent(profile, idList) : null;
+        };
+        // A pending ancestor only has to be written when it changes a channel
+        // the new branch inherits. Persona/label-only drafts are unrelated to
+        // inheritance and must not be committed by creating a sibling.
+        const affectsInheritance = (id) => {
+          const pending = drafts[id];
+          if (!pending) return false;
+          const saved = profiles.find((entry) => entry.id === id);
+          if (!saved) return false;
+          for (const channel of PROFILE_CHANNELS) {
+            if (JSON.stringify(pending[channel] || null) !== JSON.stringify(saved[channel] || null)) return true;
+          }
+          return false;
+        };
+        const draftAncestors = (includeSelf) => {
+          const chain = [];
+          const seen = new Set();
+          let cursor = sourceKey;
+          while (typeof cursor === "string" && !seen.has(cursor)) {
+            seen.add(cursor);
+            const self = cursor === sourceKey;
+            if (drafts[cursor] && ((includeSelf && self) || (!self && affectsInheritance(cursor)))) chain.push(drafts[cursor]);
+            cursor = parentOfId(cursor);
+          }
+          return chain;
+        };
+        const finish = (list, label, selectedProfileId, context = []) => {
+          const merged = new Map();
+          for (const profile of [...context, ...list]) merged.set(profile.id, profile);
+          const profilesToSave = [...merged.values()];
+          const clearedDraftIds = context.map((profile) => profile.id);
+          const createIds = list.map((profile) => profile.id);
+          setBusy(true);
+          const request = profilesToSave.length === 1
+            ? rpc("save-profile", { profile: profilesToSave[0], createOnly: createIds.length === 1 })
+            : rpc("apply", { profiles: profilesToSave, createIds });
+          request.then((next) => {
+            applyState(next);
+            if (clearedDraftIds.length > 0) {
+              setDrafts((previous) => {
+                const copy = { ...previous };
+                for (const id of clearedDraftIds) delete copy[id];
+                return copy;
+              });
+            }
+            setSelectedId(selectedProfileId);
+            const created = t("notice.created", { label, id: selectedProfileId });
+            const also = context.map((profile) => profile.label || profile.id);
+            notify(also.length > 0 ? created + " · " + t("notice.alsoSaved", { labels: also.join(", ") }) : created);
+          }).catch((reason) => {
+            setError(String(reason && reason.message ? reason.message : reason));
+          }).finally(() => setBusy(false));
+        };
+        if (mode === "sibling-tree") {
+          const subtree = profileSubtree(profiles, sourceKey);
+          if (subtree.length === 0) return;
+          const suffixes = subtree.slice(1).map(({ profile }) => profile.id.slice(sourceKey.length));
+          const newRootId = allocateSiblingRootId(ids, sourceKey, suffixes, sourceParent);
+          const clones = subtree.map(({ profile }) => {
+            const base = drafts[profile.id] || profiles.find((entry) => entry.id === profile.id) || profile;
+            const copy = JSON.parse(JSON.stringify(base));
+            copy.id = profile.id === sourceKey ? newRootId : newRootId + profile.id.slice(sourceKey.length);
+            const oldParent = profileParent(profile, idList);
+            copy.parentId = profile.id === sourceKey
+              ? sourceParent
+              : (typeof oldParent === "string" && (oldParent === sourceKey || oldParent.startsWith(sourceKey + "-"))
+                ? newRootId + oldParent.slice(sourceKey.length)
+                : newRootId);
+            if (profile.id === sourceKey) {
+              copy.label = t("entries.untitled");
+              if (sourceParent === null) delete copy.own;
+            }
+            return copy;
+          });
+          finish(clones, clones[0].label, newRootId, draftAncestors(false));
+          return;
+        }
+        const id = allocateProfileId(ids, sourceKey, mode, sourceParent);
+        const copy = JSON.parse(JSON.stringify(source));
+        copy.id = id;
+        copy.label = t("entries.untitled");
+        copy.parentId = mode === "branch" ? sourceKey : sourceParent;
+        if (copy.parentId === null) delete copy.own;
+        else if (mode === "branch") copy.own = emptyOwn();
+        finish([copy], copy.label, id, draftAncestors(mode === "branch"));
       };
 
       const exportProfile = () => {
@@ -936,10 +1616,10 @@ window.__ModuleLoader__.load({
       const importProfile = async (input) => {
         const incoming = parseShare(input);
         const copy = JSON.parse(JSON.stringify(incoming));
-        copy.id = uniqueId(slugId(incoming.id || incoming.label || "imported"), profiles);
+        copy.id = importedRootId(profiles, drafts);
         const label = typeof copy.label === "string" && copy.label.trim().length > 0 ? copy.label.trim() : copy.id;
         copy.label = label + t("entries.importedSuffix");
-        const next = await rpc("save-profile", { profile: copy });
+        const next = await rpc("save-profile", { profile: copy, createOnly: true });
         applyState(next);
         setSelectedId(copy.id);
         setShare(null);
@@ -974,9 +1654,10 @@ window.__ModuleLoader__.load({
           const haystack = (row.name + " " + (row.provider || "") + " " + (row.group || "") + " " + (row.channel || "")).toLowerCase();
           if (!haystack.includes(query.trim().toLowerCase())) continue;
         }
-        visible.push({ row, on, replaced });
+        visible.push({ row, on, replaced, locked: row.channel !== "messages" && lockedEntry(row.channel, row.name) });
       }
       const groups = groupRows(visible);
+      const visibleChars = visible.reduce((total, item) => total + (Number(item.row.chars) || 0), 0);
 
       // The overview is an estimate for the selected draft against the global
       // catalog; it deliberately carries no session or host measurement.
@@ -1034,7 +1715,6 @@ window.__ModuleLoader__.load({
 
       const dirtyParts = [];
       if (Object.keys(drafts).length > 0) dirtyParts.push(t("page.apply.drafts", { count: Object.keys(drafts).length }));
-      if (workspaceBindingsDirty) dirtyParts.push(t("page.apply.workspaceBindings"));
       if (bindingsDirty) dirtyParts.push(t("page.apply.bindings"));
 
       const header = h("div", null,
@@ -1048,7 +1728,7 @@ window.__ModuleLoader__.load({
         ),
         h("div", { className: "cp-sub" }, subtitle),
         h("div", { className: "cp-tabs" },
-          ["entries", "workspaces", "bindings", "overview"].map((key) => h("button", { key, className: "cp-tab" + (tab === key ? " active" : ""), onClick: () => setTab(key) },
+          ["entries", "bindings", "overview"].map((key) => h("button", { key, className: "cp-tab" + (tab === key ? " active" : ""), onClick: () => setTab(key) },
             t("page.tab." + key)))
         ),
         dirtyCount > 0 ? h("div", { className: "cp-apply" },
@@ -1062,8 +1742,12 @@ window.__ModuleLoader__.load({
 
       const settings = settingsOpen ? h("div", { className: "cp-card" },
         h("div", { className: "cp-card-head" }, t("entries.settings"), h("span", { className: "cp-badge" }, draft.id), h("span", { className: "cp-grow" }),
-          h("button", { className: "cp-btn", onClick: () => editDraft((copy) => { for (const key of PROFILE_CHANNELS) { copy[key].mode = "all"; copy[key].names = []; } }) }, t("entries.enableAll"))),
+          h("button", { className: "cp-btn", onClick: () => editDraft((copy) => {
+            if (isBranch) setBranchAllEnabled(copy, selectedParent);
+            else for (const key of PROFILE_CHANNELS) { copy[key].mode = "all"; copy[key].names = []; }
+          }) }, t("entries.enableAll"))),
         h("div", { className: "cp-muted" }, t("entries.settingsHint")),
+        isBranch ? h("div", { className: "cp-notice", style: { marginTop: 8 } }, t("entries.branchHint")) : null,
         h("label", { className: "cp-field" }, h("span", null, t("entries.name")), h("input", { className: "cp-input", value: draft.label || "", onChange: (event) => editDraft((copy) => { copy.label = event.target.value; }) })),
         h("label", { className: "cp-field" }, h("span", null, t("entries.description")), h("input", { className: "cp-input", value: draft.description || "", onChange: (event) => editDraft((copy) => { copy.description = event.target.value; }) })),
         h("label", { className: "cp-field" }, h("span", null, t("entries.prefix")), h("textarea", { className: "cp-textarea", value: draft.prompt.prefix || "", onChange: (event) => editDraft((copy) => { copy.prompt.prefix = event.target.value; }) })),
@@ -1079,19 +1763,18 @@ window.__ModuleLoader__.load({
       const entriesPanel = h("div", null,
         h("div", { className: "cp-toolbar" },
           h("span", { className: "cp-muted" }, t("entries.target")),
-          h("select", { className: "cp-select", value: selected.id, onChange: (event) => setSelectedId(event.target.value) },
-            ...profiles.map((profile) => h("option", { key: profile.id, value: profile.id }, (profile.label || profile.id) + (drafts[profile.id] !== undefined ? t("entries.unsaved") : "")))
-          ),
-          h("button", { className: "cp-btn", disabled: busy, onClick: () => {
-            let n = 1;
-            while (profiles.some((profile) => profile.id === "profile-" + n)) n += 1;
-            const copy = JSON.parse(JSON.stringify(draft));
-            copy.id = "profile-" + n;
-            copy.label = t("entries.copy", { label: draft.label || draft.id });
-            rpc("save-profile", { profile: copy }).then((next) => { applyState(next); setSelectedId(copy.id); }).catch((reason) => setError(String(reason && reason.message ? reason.message : reason)));
-          } }, t("entries.new")),
+          h(ProfileTreeSelect, {
+            profiles,
+            drafts,
+            selectedId: selected.id,
+            open: profileTreeOpen,
+            onToggle: () => setProfileTreeOpen((value) => !value),
+            onClose: () => setProfileTreeOpen(false),
+            onSelect: setSelectedId,
+            onCreate: createFrom,
+          }),
           h("button", { className: "cp-btn", disabled: busy || selected.id === state.defaultProfile, onClick: () => rpc("set-default", { id: selected.id }).then(applyState).catch((reason) => setError(String(reason && reason.message ? reason.message : reason))) }, t("entries.setDefault")),
-          h("button", { className: "cp-btn danger", disabled: busy || profiles.length <= 1, onClick: () => rpc("delete-profile", { id: selected.id }).then((next) => { applyState(next); setDrafts((previous) => { const copy = { ...previous }; delete copy[selected.id]; return copy; }); }).catch((reason) => setError(String(reason && reason.message ? reason.message : reason))) }, t("entries.delete")),
+          h("button", { className: "cp-btn danger", disabled: busy || deleteBlocked, title: deleteTitle, onClick: deleteProfile }, t("entries.delete")),
           h("button", { className: "cp-btn", onClick: () => setSettingsOpen((value) => !value) }, settingsOpen ? t("entries.settingsHide") : t("entries.settings")),
           h("button", { className: "cp-btn", onClick: exportProfile }, t("entries.export")),
           h("button", { className: "cp-btn", onClick: startImport }, t("entries.import"))
@@ -1115,7 +1798,7 @@ window.__ModuleLoader__.load({
           ),
           h("input", { className: "cp-input cp-search", placeholder: t("entries.search"), value: query, onChange: (event) => setQuery(event.target.value) }),
           h("span", { className: "cp-grow" }),
-          h("span", { className: "cp-muted" }, t("entries.count", { visible: visible.length, total: rows.length }))
+          h("span", { className: "cp-muted" }, t("entries.visibleChars", { chars: fmt(visibleChars) }) + " · " + t("entries.count", { visible: visible.length, total: rows.length }))
         ),
         !capture
           ? h("div", { className: "cp-empty" }, t("entries.empty.none"))
@@ -1130,13 +1813,30 @@ window.__ModuleLoader__.load({
                     h("span", null, group.label),
                     h("span", { className: "cp-badge" }, String(group.rows.length)),
                     h("span", { className: "cp-grow" }),
-                    h("span", { className: "cp-muted" }, charsOf(group.chars))
+                    h("span", { className: "cp-muted" }, charsOf(group.chars)),
+                    h("button", {
+                      className: "cp-btn",
+                      disabled: editableRows(group).length === 0,
+                      title: t("entries.groupToggleTitle"),
+                      onClick: (event) => {
+                        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+                        const list = editableRows(group);
+                        const enable = !groupAllOn(group);
+                        editDraft((copy) => {
+                          for (const item of list) {
+                            if (isBranch) setBranchEnabled(copy, selectedParent, item.row.channel, item.row.name, enable);
+                            else setEnabled(copy, item.row.channel, item.row.name, enable);
+                          }
+                        });
+                      },
+                    }, groupAllOn(group) ? t("entries.groupDisableAll") : t("entries.groupEnableAll"))
                   ),
                   collapsed[group.key] ? null : group.rows.map((item) => h("div", { key: item.row.channel + ":" + item.row.name + (item.row.step == null ? "" : ":" + item.row.step), className: "cp-row" },
-                    item.row.channel === "messages" ? h("span", { style: { width: 30, flex: "0 0 auto" } }) : h(Toggle, { on: item.on, onChange: () => editDraft((copy) => setEnabled(copy, item.row.channel, item.row.name, !item.on)) }),
+                    item.row.channel === "messages" ? h("span", { style: { width: 30, flex: "0 0 auto" } }) : h(Toggle, { on: item.on, disabled: item.locked, onChange: () => toggleEntry(item) }),
                     h("span", { className: "cp-name" }, item.row.name),
                     channel === "all" ? h("span", { className: "cp-badge" }, channelLabel(item.row.channel)) : null,
                     h("span", { className: "cp-badge" }, originText(item.row)),
+                    item.locked ? h("span", { className: "cp-badge", title: t("entries.inheritedTitle") }, t("entries.badge.inherited")) : null,
                     item.replaced ? h("span", { className: "cp-badge accent" }, t("entries.badge.overridden")) : null,
                     item.row.channel === "contexts" && item.row.risk === true && (!item.on || item.replaced)
                       ? h("span", { className: "cp-badge warn", title: t("entries.badge.riskTitle") }, t("entries.badge.risk"))
@@ -1145,65 +1845,93 @@ window.__ModuleLoader__.load({
                     item.row.step ? h("span", { className: "cp-badge" }, t("entries.step", { step: item.row.step })) : null,
                     h("span", { className: "cp-grow" }),
                     h("span", { className: "cp-size" }, charsOf(item.row.chars)),
-                    h("button", { className: "cp-link", onClick: () => setDrawer({ channel: item.row.channel, name: item.row.name, row: item.row, draft, session: capture ? capture.sessionId : null }) },
-                      item.row.channel === "sections" || item.row.channel === "contexts" ? t("entries.action.edit") : t("entries.action.view"))
+                    h("button", { className: "cp-link", onClick: () => setDrawer({ channel: item.row.channel, name: item.row.name, row: item.row, draft, locked: item.locked, session: capture ? capture.sessionId : null }) },
+                      item.locked ? t("entries.action.view") : (item.row.channel === "sections" || item.row.channel === "contexts" ? t("entries.action.edit") : t("entries.action.view")))
                   ))
                 ))
               )
       );
 
       const knownWorkspaces = state.workspaces || [];
-      const workspaceBindingsPanel = h("div", { className: "cp-card" },
-        h("div", { className: "cp-card-head" }, t("workspaceBindings.heading"), h("span", { className: "cp-grow" }),
-          h("button", { className: "cp-btn", onClick: () => {
-            const used = new Set((workspaceBindings || []).map((entry) => entry.path));
-            const candidate = knownWorkspaces.find((workspace) => !used.has(workspace.path));
-            setWorkspaceBindings([...(workspaceBindings || []), { id: "w" + Date.now().toString(36), path: candidate ? candidate.path : "", profile: state.defaultProfile }]);
-            markWorkspaceBindingsDirty(true);
-          } }, t("common.add"))),
-        h("div", { className: "cp-muted" }, t("workspaceBindings.hint")),
-        knownWorkspaces.length === 0
-          ? h("div", { className: "cp-muted", style: { marginTop: 6 } }, t("workspaceBindings.none"))
-          : h("datalist", { id: "cp-workspace-paths" },
-            ...knownWorkspaces.map((workspace) => h("option", { key: workspace.path, value: workspace.path }, workspace.title || workspace.path))),
-        h("table", { className: "cp-table" },
-          h("thead", null, h("tr", null, h("th", null, t("workspaceBindings.workspace")), h("th", null, t("bindings.profile")), h("th", null, ""))),
-          h("tbody", null,
-            ...(workspaceBindings || []).map((binding, index) => {
-              const known = knownWorkspaces.find((workspace) => workspace.path === binding.path);
-              return h("tr", { key: binding.id || String(index) },
-                h("td", null, h("input", {
-                  className: "cp-input",
-                  list: knownWorkspaces.length > 0 ? "cp-workspace-paths" : undefined,
-                  title: known ? (known.title || known.path) : binding.path,
-                  placeholder: t("workspaceBindings.placeholder"),
-                  value: binding.path,
-                  onChange: (event) => { const next = (workspaceBindings || []).slice(); next[index] = { ...binding, path: event.target.value }; setWorkspaceBindings(next); markWorkspaceBindingsDirty(true); },
-                })),
-                h("td", null, h("select", { className: "cp-select", value: binding.profile, onChange: (event) => { const next = (workspaceBindings || []).slice(); next[index] = { ...binding, profile: event.target.value }; setWorkspaceBindings(next); markWorkspaceBindingsDirty(true); } },
-                  ...profiles.map((profile) => h("option", { key: profile.id, value: profile.id }, profile.label || profile.id)))),
-                h("td", null, h("button", { className: "cp-btn", onClick: () => { setWorkspaceBindings((workspaceBindings || []).filter((entry, at) => at !== index)); markWorkspaceBindingsDirty(true); } }, t("common.remove")))
-              );
-            })
-          )
-        )
-      );
-
+      const bindingRows = orderBindings(bindings || []).map((binding, index, list) => ({ ...binding, invalid: bindingShadowed(list, index) }));
+      const updateBindings = (mutator) => {
+        const beforeProfiles = new Map((bindings || []).map((row) => [row.id, row.profile]));
+        const next = orderBindings(bindings || []).slice();
+        mutator(next);
+        const kept = new Set();
+        for (const row of next) {
+          kept.add(row.id);
+          if (beforeProfiles.has(row.id) && beforeProfiles.get(row.id) !== row.profile) profileTouchedRef.current.add(row.id);
+        }
+        for (const id of [...profileTouchedRef.current]) if (!kept.has(id)) profileTouchedRef.current.delete(id);
+        setBindings(orderBindings(next));
+        markBindingsDirty(true);
+      };
+      const canMove = (index, direction) => {
+        const rank = bindingRank(bindingRows[index]);
+        for (let at = index + direction; at >= 0 && at < bindingRows.length; at += direction) {
+          if (bindingRank(bindingRows[at]) === rank) return true;
+          if (bindingRank(bindingRows[at]) !== rank) return false;
+        }
+        return false;
+      };
       const bindingsPanel = h("div", { className: "cp-card" },
         h("div", { className: "cp-card-head" }, t("bindings.heading"), h("span", { className: "cp-grow" }),
-          h("button", { className: "cp-btn", onClick: () => { setBindings([...(bindings || []), { id: "b" + Date.now().toString(36), model: "*", profile: state.defaultProfile }]); markBindingsDirty(true); } }, t("common.add"))),
+          h("button", { className: "cp-btn", onClick: () => updateBindings((next) => {
+            next.push({ id: "b" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), workspace: "", model: "*", profile: state.defaultProfile });
+          }) }, t("common.add"))),
         h("div", { className: "cp-muted" }, t("bindings.hint")),
-        h("table", { className: "cp-table" },
-          h("thead", null, h("tr", null, h("th", null, t("bindings.model")), h("th", null, t("bindings.profile")), h("th", null, ""))),
-          h("tbody", null,
-            ...(bindings || []).map((binding, index) => h("tr", { key: binding.id || String(index) },
-              h("td", null, h("input", { className: "cp-input", placeholder: t("bindings.placeholder"), value: binding.model, onChange: (event) => { const next = (bindings || []).slice(); next[index] = { ...binding, model: event.target.value }; setBindings(next); markBindingsDirty(true); } })),
-              h("td", null, h("select", { className: "cp-select", value: binding.profile, onChange: (event) => { const next = (bindings || []).slice(); next[index] = { ...binding, profile: event.target.value }; setBindings(next); markBindingsDirty(true); } },
-                ...profiles.map((profile) => h("option", { key: profile.id, value: profile.id }, profile.label || profile.id)))),
-              h("td", null, h("button", { className: "cp-btn", onClick: () => { setBindings((bindings || []).filter((entry, at) => at !== index)); markBindingsDirty(true); } }, t("common.remove")))
-            ))
+        knownWorkspaces.length === 0
+          ? h("div", { className: "cp-muted", style: { marginTop: 6 } }, t("bindings.none"))
+          : h("datalist", { id: "cp-workspace-paths" },
+            ...knownWorkspaces.map((workspace) => h("option", { key: workspace.path, value: workspace.path }, workspace.title || workspace.path))),
+        bindingRows.length === 0
+          ? h("div", { className: "cp-muted", style: { marginTop: 10 } }, t("bindings.empty"))
+          : h("table", { className: "cp-table" },
+            h("thead", null, h("tr", null,
+              h("th", null, t("bindings.workspace")),
+              h("th", null, t("bindings.model")),
+              h("th", null, t("bindings.profile")),
+              h("th", null, ""))),
+            h("tbody", null,
+              ...bindingRows.map((binding, index) => {
+                const known = knownWorkspaces.find((workspace) => workspace.path === binding.workspace);
+                return h("tr", { key: binding.id || String(index), style: binding.invalid ? { opacity: .58 } : undefined },
+                  h("td", null, h("input", {
+                    className: "cp-input",
+                    list: knownWorkspaces.length > 0 ? "cp-workspace-paths" : undefined,
+                    title: known ? (known.title || known.path) : (binding.workspace || ""),
+                    placeholder: t("bindings.workspacePlaceholder"),
+                    value: binding.workspace || "",
+                    onChange: (event) => updateBindings((next) => { next[index] = { ...next[index], workspace: event.target.value }; }),
+                  })),
+                  h("td", null, h("input", {
+                    className: "cp-input",
+                    placeholder: t("bindings.modelPlaceholder"),
+                    value: binding.model || "",
+                    onChange: (event) => updateBindings((next) => { next[index] = { ...next[index], model: event.target.value }; }),
+                  })),
+                  h("td", null, h("select", {
+                    className: "cp-select",
+                    value: binding.profile,
+                    onChange: (event) => updateBindings((next) => { next[index] = { ...next[index], profile: event.target.value }; }),
+                  }, ...profiles.map((profile) => h("option", { key: profile.id, value: profile.id }, uniqueProfileLabel(profile, profiles))))),
+                  h("td", null, h("div", { className: "cp-binding-actions" },
+                    binding.invalid ? h("span", { className: "cp-badge warn", title: t("bindings.invalidTitle") }, t("bindings.invalid")) : null,
+                    h("button", { className: "cp-btn", disabled: !canMove(index, -1), title: t("bindings.moveUp"), onClick: () => {
+                      updateBindings((next) => { const moved = moveBinding(next, index, -1); next.splice(0, next.length, ...moved); });
+                    } }, "↑"),
+                    h("button", { className: "cp-btn", disabled: !canMove(index, 1), title: t("bindings.moveDown"), onClick: () => {
+                      updateBindings((next) => { const moved = moveBinding(next, index, 1); next.splice(0, next.length, ...moved); });
+                    } }, "↓"),
+                    h("button", { className: "cp-btn", onClick: () => {
+                      updateBindings((next) => next.splice(index, 1));
+                    } }, t("common.remove"))
+                  ))
+                );
+              })
+            )
           )
-        )
       );
 
       const overviewPanel = capture ? h("div", null,
@@ -1237,9 +1965,8 @@ window.__ModuleLoader__.load({
       ) : h("div", { className: "cp-empty" }, t("overview.empty"));
 
       const body = tab === "entries" ? entriesPanel
-        : tab === "workspaces" ? workspaceBindingsPanel
-          : tab === "bindings" ? bindingsPanel
-            : overviewPanel;
+        : tab === "bindings" ? bindingsPanel
+          : overviewPanel;
 
       return h("div", { className: "cp-page" },
         h(Styles),
@@ -1250,10 +1977,14 @@ window.__ModuleLoader__.load({
         drawer ? h(Drawer, {
           target: drawer,
           onClose: () => setDrawer(null),
-          onStage: (value) => editDraft((copy) => {
+          onStage: drawer.locked ? undefined : (value) => editDraft((copy) => {
             const ch = copy[drawer.channel];
-            if (value === null || value === undefined) delete ch.replace[drawer.name];
-            else ch.replace[drawer.name] = value;
+            if (value === null || value === undefined) {
+              delete ch.replace[drawer.name];
+            } else {
+              ch.replace[drawer.name] = value;
+              if (isBranch) setBranchEnabled(copy, selectedParent, drawer.channel, drawer.name, true);
+            }
           }),
         }) : null,
         share ? h(ShareDialog, { mode: share.mode, initialText: share.text, error: share.error, onClose: () => setShare(null), onImport: importProfile }) : null
@@ -1363,6 +2094,7 @@ window.__ModuleLoader__.load({
         visible.push({ row: item.row, on: item.status === "on", status: item.status, replaced: item.row.overridden === true });
       }
       const groups = groupRows(visible);
+      const visibleChars = visible.reduce((total, item) => total + (Number(item.row.chars) || 0), 0);
       // PTC sends one run_code schema; tool definitions live in tools:sdk, so
       // do not count the individual tool rows again in the content total.
       const ptc = sessionCapture !== null && sessionCapture.ptc === true;
@@ -1423,7 +2155,7 @@ window.__ModuleLoader__.load({
               ),
               h("input", { className: "cp-input cp-search", placeholder: tr("entries.search"), value: query, onChange: (event) => setQuery(event.target.value) }),
               h("span", { className: "cp-grow" }),
-              h("span", { className: "cp-muted" }, tr("entries.count", { visible: visible.length, total: merged.length }))
+              h("span", { className: "cp-muted" }, tr("entries.visibleChars", { chars: fmt(visibleChars) }) + " · " + tr("entries.count", { visible: visible.length, total: merged.length }))
             ),
             visible.length === 0
               ? h("div", { className: "cp-empty" }, tr("entries.empty.filtered"))
@@ -1580,7 +2312,7 @@ window.__ModuleLoader__.load({
         ? snapshot.profiles.find((entry) => entry.id === snapshot.workspaceBinding)
         : null;
       const followsWorkspace = Boolean(workspaceProfile) && (!snapshot.sessionPinned || snapshot.sessionProfile === snapshot.workspaceBinding);
-      const label = profile ? profile.label || profile.id : t("chip.auto");
+      const label = profile ? uniqueProfileLabel(profile, snapshot.profiles) : t("chip.auto");
       const statusText = !snapshot
         ? ""
         : snapshot.sessionPinned
@@ -1631,7 +2363,7 @@ window.__ModuleLoader__.load({
             ? h("div", { style: { padding: "4px 8px", fontSize: 12, opacity: .8 } }, t("chip.notConnected"))
             : h("div", { style: { padding: "2px 8px", fontSize: 11, opacity: .7 } }, t("chip.session", { id: shortId(sessionId), status: statusText })),
           sessionId && snapshot && snapshot.sessionMode === "auto" && workspaceProfile && (!snapshot.sessionPinned || followsWorkspace)
-            ? h("div", { style: { padding: "2px 8px", fontSize: 11, opacity: .7 } }, t("chip.workspaceBinding", { label: workspaceProfile.label || workspaceProfile.id }))
+            ? h("div", { style: { padding: "2px 8px", fontSize: 11, opacity: .7 } }, t("chip.workspaceBinding", { label: uniqueProfileLabel(workspaceProfile, snapshot.profiles) }))
             : null,
           sessionId ? h("button", {
             type: "button",
@@ -1652,7 +2384,7 @@ window.__ModuleLoader__.load({
             onClick: () => choose(entry.id),
           },
             h("span", { style: { width: 14 } }, snapshot.sessionMode === "manual" && snapshot.sessionProfile === entry.id ? "●" : ""),
-            h("span", { style: { flex: 1 } }, entry.label || entry.id),
+            h("span", { style: { flex: 1 } }, uniqueProfileLabel(entry, snapshot.profiles)),
             entry.id === snapshot.defaultProfile ? h("span", { style: { fontSize: 11, opacity: .6 } }, t("chip.default")) : null
           )) : []),
           h("div", { style: { padding: "4px 8px", fontSize: 11, opacity: .65 } }, footerText),
@@ -1663,6 +2395,29 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       bridge = (endpoint, payload) => ctx.connection.rpc.call(RPC_CHANNEL, endpoint, payload);
+      // Normal forks carry no parentSession. The session controller knows the
+      // source id at fork time, so forward it once the child exists; this also
+      // covers a source that is no longer live.
+      if (typeof ctx.inject === "function") ctx.inject(["sessions"], (scope) => {
+        try {
+          const sessions = scope.sessions;
+          if (!sessions || typeof sessions.fork !== "function") return;
+          sessions.__dshContextPresetsForkBridge = bridge;
+          if (sessions.fork.__dshContextPresetsForkHook === true) return;
+          const original = sessions.fork;
+          const wrapped = async function (options) {
+            const childId = await original.call(this, options);
+            const parentId = options && typeof options.sessionId === "string" ? options.sessionId : null;
+            const forward = (this && this.__dshContextPresetsForkBridge) || sessions.__dshContextPresetsForkBridge;
+            if (parentId !== null && typeof childId === "string" && childId.length > 0 && typeof forward === "function") {
+              try { await forward("inherit-session", { parent: parentId, child: childId }); } catch (error) { /* inheritance is best-effort */ }
+            }
+            return childId;
+          };
+          wrapped.__dshContextPresetsForkHook = true;
+          sessions.fork = wrapped;
+        } catch (error) { /* the fork hook is optional */ }
+      });
       if (ctx.locale && typeof ctx.locale.register === "function") {
         ctx.effect(() => ctx.locale.register(LOCALE_NS, { zh: ZH, en: EN }), "context-presets: dictionaries");
         t = ctx.locale.bind(LOCALE_NS);
@@ -1710,7 +2465,7 @@ window.__ModuleLoader__.load({
       }, SessionPresetsView));
     }
 
-    const inject = ["slots", "connection", "modelDirectories", "locale"];
+    const inject = ["slots", "connection", "modelDirectories", "locale", "sessions"];
 
     exports.apply = apply;
     exports.inject = inject;

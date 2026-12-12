@@ -1,15 +1,15 @@
 // Offline smoke test: fake cordis context + fake web request/reply.
 // Isolated data home so a real user's profiles are never touched.
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 const testHome = fileURLToPath(new URL('./.test-home', import.meta.url))
 process.env.DSH_HOME = testHome
 // Keep the catalog debounce short so the persistence assertions stay fast.
 process.env.DSH_CONTEXT_PRESETS_PERSIST_MS = '30'
 rmSync(process.env.DSH_HOME, { recursive: true, force: true })
-mkdirSync(testHome + '/context-presets', { recursive: true })
+mkdirSync(testHome + '/storages/context-presets', { recursive: true })
 // A catalog left by a previous run, in the shipped format (version 1).
-writeFileSync(testHome + '/context-presets/catalog.json', JSON.stringify({
+writeFileSync(testHome + '/storages/context-presets/catalog.json', JSON.stringify({
   version: 1, at: Date.now() - 1000, global: null,
   sessions: {
     'session-persisted': {
@@ -192,12 +192,12 @@ const fakeRequire = (name) => {
 }
 await import(new URL('./client.js', import.meta.url).href)
 const client = globalThis.__clientDef.factory(fakeRequire)
-if (client.inject.length !== 4) throw new Error('client inject missing')
+if (client.inject.length !== 5) throw new Error('client inject missing')
 
 const registrations = []
 let rpcHandler = async () => ({ ok: true, value: {} })
 const slotCtx = {
-  inject(deps, callback) { callback({ slots: this.slots, connection: this.connection }) },
+  inject(deps, callback) { callback({ slots: this.slots, connection: this.connection, sessions: this.sessions }) },
   effect(fn) { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
   locale: {
     register() { return () => {} },
@@ -212,9 +212,19 @@ const slotCtx = {
     register(options, component) { registrations.push({ name: options.name, id: options.id, key: options.key, label: options.label, component }); return () => {} },
   },
   connection: { rpc: { call: (...args) => rpcHandler(...args) } },
+  sessions: { fork: async () => 'session-fork-child' },
 }
 client.apply(slotCtx)
 if (registrations.length !== 4) throw new Error('slot registrations: ' + registrations.length)
+const forkInheritanceCalls = []
+const originalClientRpc = slotCtx.connection.rpc.call
+slotCtx.connection.rpc.call = (...args) => { forkInheritanceCalls.push(args); return Promise.resolve({ ok: true, value: {} }) }
+const forkChild = await slotCtx.sessions.fork({ sessionId: 'session-fork-source' })
+slotCtx.connection.rpc.call = originalClientRpc
+if (forkChild !== 'session-fork-child') throw new Error('client fork hook changed the child id: ' + forkChild)
+if (!forkInheritanceCalls.some(([, endpoint, payload]) => endpoint === 'inherit-session' && payload.parent === 'session-fork-source' && payload.child === 'session-fork-child')) {
+  throw new Error('client fork hook did not forward the source session')
+}
 console.log('SLOTS OK', JSON.stringify(registrations))
 
 const { apply, version } = await import(new URL('./index.js', import.meta.url).href)
@@ -224,6 +234,7 @@ const handlers = new Map()
 const on = (event, fn) => { const list = handlers.get(event) || []; list.push(fn); handlers.set(event, list); return () => {} }
 const agents = new Map()
 const restrictedSkills = []
+const restrictedTools = []
 const disposedFibers = []
 const shadowedContexts = []
 let mounted = null
@@ -242,8 +253,8 @@ const ctx = {
     layers: { merge: () => new Map([['working-directory:current', { order: 10, required: true, text: 'cwd' }]]) },
     assemble: async (context = {}) => ({
       sections: context.scope
-        ? [{ name: 'context:file-reference', text: 'files' }, { name: 'tools:sdk', text: 'sdk' }]
-        : [{ name: 'harness:identity', text: 'global identity' }, { name: 'tools:sdk', text: 'sdk' }],
+        ? [{ name: 'context:file-reference', text: 'files' }, { name: 'tool:read', text: 'Use the read tool.', order: 1100 }, { name: 'tools:sdk', text: 'sdk' }]
+        : [{ name: 'harness:identity', text: 'global identity' }, { name: 'tool:read', text: 'Use the read tool.', order: 1100 }, { name: 'tools:sdk', text: 'sdk' }],
       contexts: [{ name: 'working-directory:current', text: 'cwd C:/tmp' }],
       tools: [{ name: 'run_code', description: 'run', parameters: { type: 'object' } }],
       variables: {},
@@ -266,6 +277,8 @@ const ctx = {
         { name: 'run_code', description: 'run', parameters: { type: 'object' } },
         { name: 'pwsh', description: 'shell', parameters: { type: 'object' } },
         { name: 'conditional_tool', description: 'conditional', parameters: { type: 'object' } },
+        { name: 'mcp__playwright__browser_click', description: 'click', parameters: { type: 'object' } },
+        { name: 'mcp__codegraph__search', description: 'search', parameters: { type: 'object' } },
       ]
       // Registered globally but absent from the agent preset: disabling it is
       // not an ineffective toggle.
@@ -285,7 +298,7 @@ const agent = {
   ctx: {
     on(event, fn) { const list = handlers.get('agent:' + event) || []; list.push(fn); handlers.set('agent:' + event, list); return () => {} },
     effect(fn) { fn(); return () => {} },
-    inject(deps, callback) { callback({ tools: { definitions: () => [{ name: 'run_code' }, { name: 'pwsh' }, { name: 'conditional_tool' }], restrict: ({ deny }) => { const blocked = (deny || []).filter((name) => name === 'pwsh'); if (blocked.length > 0) throw new Error('tools.restrict() names unknown global tool "pwsh"; known global tools: run_code'); return () => {} } }, skills: { register: (skill) => { restrictedSkills.push(skill.name); return () => {} } }, systemPrompt: { layers: { merge: () => new Map([['working-directory:current', { order: 10, required: true, text: 'cwd' }], ['harness:source', { order: 30, required: false, text: 'source', interpolate: false }], ['app:web-surface', { order: 40, required: false, text: 'web' }]]) }, context: (entry) => { shadowedContexts.push(entry); return () => {} } } }); return { dispose: async () => { disposedFibers.push(deps.join('+')) } } },
+    inject(deps, callback) { callback({ tools: { definitions: () => [{ name: 'run_code' }, { name: 'pwsh' }, { name: 'conditional_tool' }], restrict: ({ deny }) => { restrictedTools.push(...(deny || [])); const blocked = (deny || []).filter((name) => name === 'pwsh'); if (blocked.length > 0) throw new Error('tools.restrict() names unknown global tool "pwsh"; known global tools: run_code'); return () => {} } }, skills: { register: (skill) => { restrictedSkills.push(skill.name); return () => {} } }, systemPrompt: { layers: { merge: () => new Map([['working-directory:current', { order: 10, required: true, text: 'cwd' }], ['harness:source', { order: 30, required: false, text: 'source', interpolate: false }], ['app:web-surface', { order: 40, required: false, text: 'web' }]]) }, context: (entry) => { shadowedContexts.push(entry); return () => {} } } }); return { dispose: async () => { disposedFibers.push(deps.join('+')) } } },
   },
 }
 agents.set('session-test', agent)
@@ -293,6 +306,7 @@ agents.set('session-test', agent)
 const otherAgent = { session: { id: 'session-other', header: { cwd: 'C:/other' } }, model: { current: () => ({ provider: 'cpa', model: 'deepseek-flash' }) }, ctx: { on() { return () => {} }, effect(fn) { fn(); return () => {} }, inject() { return { dispose: async () => {} } } } }
 agents.set('session-other', otherAgent)
 const baseSkillList = ctx.get('skills').list
+const sessionStore = new Map()
 ctx.get = (name) => {
   if (name === 'skills') return { list: async (options = {}) => {
     skillListCalls += 1
@@ -300,10 +314,11 @@ ctx.get = (name) => {
     return [{ name: 'office', description: 'Create Office files', provider: 'dsh-office' }]
   } }
   if (name === 'agents') return { get: (id) => agents.get(id), list: () => [...agents.values()] }
+  if (name === 'sessions') return { get: (id) => sessionStore.get(id), list: () => [...sessionStore.values()] }
   if (name === 'workspaceRegistry') return {
     list: () => [
       { id: 'w-alpha', path: 'C:/workspace-alpha', title: 'Alpha' },
-      { id: 'w-beta', path: 'C:/workspace-beta', title: 'Beta' },
+      { id: 'w-beta', path: 'C:/workspace-beta', title: 'Beta', sessionIds: ['session-registry-member'] },
     ],
     resolveByPath: async (path) => {
       const key = String(path || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
@@ -437,7 +452,7 @@ const profile = {
 }
 const saved = await call('save-profile', { profile })
 if (!saved.ok) throw new Error('save-profile failed')
-const bound = await call('apply', { bindings: [{ id: 'b1', provider: 'cpa', model: 'deepseek-flash', profile: 'codex' }, { id: 'b2', model: 'gpt-6.2-*', profile: 'codex' }] })
+const bound = await call('apply', { format: 'unified', bindings: [{ id: 'b1', provider: 'cpa', model: 'deepseek-flash', profile: 'codex' }, { id: 'b2', model: 'gpt-6.2-*', profile: 'codex' }] })
 if (!bound.ok) throw new Error('apply bindings failed')
 const auto = await call('set-session', { session: 'session-test', profile: 'auto' })
 if (!auto.ok) throw new Error('set-session auto failed')
@@ -460,7 +475,7 @@ const agent2 = {
   ctx: {
     on(event, fn) { const list = handlers.get('agent:' + event) || []; list.push(fn); handlers.set('agent:' + event, list); return () => {} },
     effect(fn) { fn(); return () => {} },
-    inject(deps, callback) { callback({ tools: { definitions: () => [{ name: 'run_code' }, { name: 'pwsh' }, { name: 'conditional_tool' }], restrict: ({ deny }) => { const blocked = (deny || []).filter((name) => name === 'pwsh'); if (blocked.length > 0) throw new Error('tools.restrict() names unknown global tool "pwsh"; known global tools: run_code'); return () => {} } }, skills: { register: (skill) => { restrictedSkills.push(skill.name); return () => {} } }, systemPrompt: { layers: { merge: () => new Map([['working-directory:current', { order: 10, required: true, text: 'cwd' }], ['harness:source', { order: 30, required: false, text: 'source', interpolate: false }], ['app:web-surface', { order: 40, required: false, text: 'web' }]]) }, context: (entry) => { shadowedContexts.push(entry); return () => {} } } }); return { dispose: async () => { disposedFibers.push(deps.join('+')) } } },
+    inject(deps, callback) { callback({ tools: { definitions: () => [{ name: 'run_code' }, { name: 'pwsh' }, { name: 'conditional_tool' }], restrict: ({ deny }) => { restrictedTools.push(...(deny || [])); const blocked = (deny || []).filter((name) => name === 'pwsh'); if (blocked.length > 0) throw new Error('tools.restrict() names unknown global tool "pwsh"; known global tools: run_code'); return () => {} } }, skills: { register: (skill) => { restrictedSkills.push(skill.name); return () => {} } }, systemPrompt: { layers: { merge: () => new Map([['working-directory:current', { order: 10, required: true, text: 'cwd' }], ['harness:source', { order: 30, required: false, text: 'source', interpolate: false }], ['app:web-surface', { order: 40, required: false, text: 'web' }]]) }, context: (entry) => { shadowedContexts.push(entry); return () => {} } } }); return { dispose: async () => { disposedFibers.push(deps.join('+')) } } },
   },
 }
 agents.set('session-new', agent2)
@@ -505,7 +520,7 @@ const solState = await call('state', { session: 'session-new', selection: { prov
 if (solState.value.sessionProfile !== 'codex') throw new Error('live model lost to stale projection: ' + solState.value.sessionProfile)
 
 // --- 'state' is a pure read; 'sync-selection' is the explicit write path --------
-const stateFileEarly = testHome + '/context-presets/state.json'
+const stateFileEarly = testHome + '/storages/context-presets/state.json'
 await new Promise((resolve) => setTimeout(resolve, 60))
 const sessionsBefore = JSON.parse(readFileSync(stateFileEarly, 'utf8')).sessions
 const pureState = await call('state', { session: 'session-new', selection: { provider: 'cpa', model: 'other-model' } })
@@ -548,10 +563,11 @@ const wsSaved = await call('apply', { workspaceBindings: [
   { id: 'w2', path: 'C:/workspace-beta', profile: 'codex' },
 ] })
 if (!wsSaved.ok) throw new Error('workspace binding save failed: ' + JSON.stringify(wsSaved.error))
-const wsFile = JSON.parse(readFileSync(testHome + '/context-presets/state.json', 'utf8'))
-if (!Array.isArray(wsFile.workspaceBindings) || wsFile.workspaceBindings[0].path !== 'C:/workspace-alpha') {
-  throw new Error('workspace binding did not normalize/persist: ' + JSON.stringify(wsFile.workspaceBindings))
+const wsFile = JSON.parse(readFileSync(testHome + '/storages/context-presets/state.json', 'utf8'))
+if (!Array.isArray(wsFile.bindings) || wsFile.bindings[0].workspace !== 'C:/workspace-alpha' || wsFile.bindings[0].model !== '') {
+  throw new Error('workspace binding did not normalize/persist: ' + JSON.stringify(wsFile.bindings))
 }
+if (wsFile.workspaceBindings !== undefined) throw new Error('legacy workspaceBindings leaked into state.json')
 const wsPreview = await call('state', { session: 'session-workspace', selection: { provider: 'cpa', model: 'deepseek-flash' } })
 if (wsPreview.value.workspace !== 'C:/workspace-alpha') throw new Error('session workspace not resolved: ' + wsPreview.value.workspace)
 if (wsPreview.value.workspaceBinding !== 'default') throw new Error('workspace binding not resolved: ' + wsPreview.value.workspaceBinding)
@@ -586,6 +602,57 @@ const wsFallback = await call('set-session', { session: 'session-workspace', pro
 if (wsFallback.value.sessionProfile !== 'codex') throw new Error('model binding did not apply without a workspace binding: ' + wsFallback.value.sessionProfile)
 console.log('WORKSPACE BINDING OK')
 
+// --- a binding added after the session was pinned still takes effect ------------
+// The old implementation kept the pinned profile name until the model changed,
+// so a new workspace binding looked inert. Applying bindings must re-resolve
+// auto sessions immediately.
+const lateSession = { id: 'session-workspace-late', header: { cwd: 'C:/workspace-late/' }, seq: 0, surface: { nodes: [] }, eventAt: () => undefined }
+const lateAgent = {
+  session: lateSession,
+  model: { current: () => ({ provider: 'cpa', model: 'other-model' }) },
+  ctx: {
+    on(event, fn) { const list = handlers.get('agent:' + event) || []; list.push(fn); handlers.set('agent:' + event, list); return () => {} },
+    effect(fn) { fn(); return () => {} },
+    inject() { return { dispose: async () => {} } },
+  },
+}
+agents.set('session-workspace-late', lateAgent)
+for (const fn of handlers.get('agent/created') || []) await fn({ agent: lateAgent, source: 'startup' })
+const latePre = (handlers.get('agent:agent/pre-step') || []).slice(-1)[0]
+const lateMessages = [{ id: 'late-u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello late workspace' }] }]
+await latePre({ step: 1, messages: lateMessages, modelSelection: { provider: 'cpa', model: 'other-model' } }, async () => ({ kind: 'enter', messages: lateMessages }))
+const lateBefore = await call('state', { session: 'session-workspace-late', selection: { provider: 'cpa', model: 'other-model' } })
+if (lateBefore.value.sessionProfile !== 'default') throw new Error('late session did not start on the default: ' + lateBefore.value.sessionProfile)
+const liveBindings = (await call('state', {})).value.bindings.map((binding) => ({ id: binding.id, workspace: binding.workspace, model: binding.model, profile: binding.profile }))
+liveBindings.push({ id: 'wlate', workspace: 'C:/workspace-late', model: '', profile: 'codex' })
+const lateSaved = await call('apply', { format: 'unified', bindings: liveBindings })
+if (!lateSaved.ok) throw new Error('late binding save failed: ' + JSON.stringify(lateSaved.error))
+const lateAfter = await call('state', { session: 'session-workspace-late', selection: { provider: 'cpa', model: 'other-model' } })
+if (lateAfter.value.sessionProfile !== 'codex') throw new Error('new binding did not repin an existing auto session: ' + lateAfter.value.sessionProfile)
+const lateDoc = JSON.parse(readFileSync(stateFileEarly, 'utf8'))
+if (!lateDoc.sessions['session-workspace-late'] || lateDoc.sessions['session-workspace-late'].profile !== 'codex') throw new Error('late binding was not persisted for the session')
+console.log('LATE WORKSPACE BINDING OK', JSON.stringify(lateAfter.value.resolved))
+
+// --- the session store is a fallback when the agent registry misses a live id ---
+// A plugin reload can leave the agent registry scoped differently; the session
+// store still carries the header (and cwd), so workspace binding must resolve.
+const registryFallbackId = 'session-sessions-fallback'
+sessionStore.set(registryFallbackId, { id: registryFallbackId, header: { cwd: 'C:/workspace-late' }, surface: { nodes: [] }, eventAt: () => undefined })
+const fallbackSnapshot = await call('state', { session: registryFallbackId, selection: { provider: 'cpa', model: 'other-model' } })
+if (fallbackSnapshot.value.workspace !== 'C:/workspace-late') throw new Error('session-store fallback did not resolve the workspace: ' + fallbackSnapshot.value.workspace)
+if (fallbackSnapshot.value.resolved !== 'codex') throw new Error('session-store fallback lost the workspace binding: ' + fallbackSnapshot.value.resolved)
+console.log('SESSION STORE WORKSPACE FALLBACK OK', JSON.stringify({ workspace: fallbackSnapshot.value.workspace, resolved: fallbackSnapshot.value.resolved }))
+
+// Even without any session object, workspace-registry membership by session id
+// is enough to resolve the workspace binding (the host indexes session cwds).
+const registryMemberSnapshot = await call('state', { session: 'session-registry-member', selection: { provider: 'cpa', model: 'other-model' } })
+if (registryMemberSnapshot.value.workspace !== 'C:/workspace-beta') throw new Error('registry membership fallback did not resolve the workspace: ' + registryMemberSnapshot.value.workspace)
+if (registryMemberSnapshot.value.resolved !== 'codex') throw new Error('registry membership fallback lost the workspace binding: ' + registryMemberSnapshot.value.resolved)
+console.log('REGISTRY MEMBERSHIP FALLBACK OK', JSON.stringify({ workspace: registryMemberSnapshot.value.workspace, resolved: registryMemberSnapshot.value.resolved }))
+
+
+
+
 // --- subagent sessions keep their own composition -------------------------------
 const subSession = { id: 'session-sub', header: { origin: 'subagent', parentSession: 'session-test' }, surface: { nodes: [] }, eventAt: () => undefined }
 const subAgent = {
@@ -599,6 +666,92 @@ const subOut = await waterfall(assembly, subContext, async () => assembly)
 if (subOut !== assembly) throw new Error('subagent assembly was modified')
 if (JSON.parse(readFileSync(stateFileEarly, 'utf8')).sessions['session-sub']) throw new Error('subagent took a session slot')
 console.log('SUBAGENT SKIP OK')
+
+// --- a normal fork inherits the source session's preset ------------------------
+// Normal forks have no parentSession in the header, so the plugin compares the
+// copied event prefix with the live sessions. A unique unseeded source wins.
+const forkPrefix = [
+  { type: 'permission/preset', seq: 0, time: 1, data: { preset: 'danger-full-access' } },
+  { type: 'user/message', seq: 1, time: 2, data: { id: 'fork-source-message', source: { kind: 'user' } } },
+]
+const forkSourceSession = {
+  id: 'fork-source',
+  header: { id: 'fork-source', cwd: 'C:/tmp', isSeeded: false },
+  surface: { nodes: [] },
+  eventAt: () => undefined,
+  inheritedEventCount: 0,
+  snapshotEvents: (from = 0, to = forkPrefix.length) => forkPrefix.slice(from, to),
+}
+const forkChildSession = {
+  id: 'fork-child',
+  header: { id: 'fork-child', cwd: 'C:/tmp', isSeeded: true },
+  surface: { nodes: [] },
+  eventAt: () => undefined,
+  inheritedEventCount: forkPrefix.length,
+  snapshotEvents: (from = 0, to = forkPrefix.length) => forkPrefix.slice(from, to),
+}
+sessionStore.set('fork-source', forkSourceSession)
+sessionStore.set('fork-child', forkChildSession)
+await call('set-session', { session: 'fork-source', profile: 'codex' })
+const forkChildAgent = {
+  session: forkChildSession,
+  model: { current: () => ({ provider: 'cpa', model: 'deepseek-flash' }) },
+  ctx: { on() { return () => {} }, effect(fn) { fn(); return () => {} }, inject() { return { dispose: async () => {} } } },
+}
+for (const fn of handlers.get('agent/created') || []) await fn({ agent: forkChildAgent, source: 'startup' })
+const forkState = JSON.parse(readFileSync(stateFileEarly, 'utf8'))
+if (forkState.sessions['fork-child']?.profile !== 'codex') throw new Error('normal fork did not inherit the source profile: ' + JSON.stringify(forkState.sessions['fork-child']))
+if (forkState.sessions['fork-child']?.mode !== 'manual') throw new Error('normal fork did not inherit the manual mode')
+const forkOut = await waterfall(assembly, { agent: forkChildAgent, scope: forkChildAgent, modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => assembly)
+if (forkOut === assembly) throw new Error('normal fork assemble was skipped')
+console.log('NORMAL FORK INHERITANCE OK')
+
+const rpcInherit = await call('inherit-session', { parent: 'fork-source', child: 'fork-child-rpc' })
+if (!rpcInherit.ok || rpcInherit.value.profile !== 'codex') throw new Error('inherit-session RPC did not copy the parent: ' + JSON.stringify(rpcInherit))
+const rpcInheritState = JSON.parse(readFileSync(stateFileEarly, 'utf8'))
+if (rpcInheritState.sessions['fork-child-rpc']?.profile !== 'codex') throw new Error('inherit-session RPC did not persist the child pin')
+console.log('FORK RPC INHERITANCE OK')
+
+// A resume / plugin reload must not overwrite a fork's own later manual choice.
+const resumedForkSession = { ...forkChildSession, id: 'fork-child-resumed' }
+sessionStore.set('fork-child-resumed', resumedForkSession)
+const debugResumePin = await call('set-session', { session: 'fork-child-resumed', profile: 'default' })
+if (!debugResumePin.ok) throw new Error('fork resume pin setup failed: ' + JSON.stringify(debugResumePin.error))
+const resumedForkAgent = { ...forkChildAgent, session: resumedForkSession }
+for (const fn of handlers.get('agent/created') || []) await fn({ agent: resumedForkAgent, source: 'resume' })
+const resumedForkState = JSON.parse(readFileSync(stateFileEarly, 'utf8'))
+if (resumedForkState.sessions['fork-child-resumed']?.profile !== 'default') throw new Error('resume overwrote the fork manual choice')
+if (resumedForkState.sessions['fork-child-resumed']?.mode !== 'manual') throw new Error('resume changed the fork mode')
+// A seeded child with no recorded choice (a fork from before this fix, or a
+// restored state) can still inherit its parent on resume.
+const resumedEmptySession = { ...forkChildSession, id: 'fork-child-resumed-empty' }
+sessionStore.set('fork-child-resumed-empty', resumedEmptySession)
+const resumedEmptyAgent = { ...forkChildAgent, session: resumedEmptySession }
+for (const fn of handlers.get('agent/created') || []) await fn({ agent: resumedEmptyAgent, source: 'resume' })
+const resumedEmptyState = JSON.parse(readFileSync(stateFileEarly, 'utf8'))
+if (resumedEmptyState.sessions['fork-child-resumed-empty']?.profile !== 'codex') throw new Error('resume did not repair a fork with no recorded choice')
+console.log('FORK RESUME NO REINHERIT OK')
+
+// --- a seeded subagent fork inherits the parent session's preset --------------
+await call('set-session', { session: 'fork-parent-sub', profile: 'codex' })
+const subForkSession = {
+  id: 'fork-sub',
+  header: { id: 'fork-sub', cwd: 'C:/tmp', origin: 'subagent', isSeeded: true, parentSession: 'fork-parent-sub' },
+  surface: { nodes: [] },
+  eventAt: () => undefined,
+}
+const subForkAgent = {
+  session: subForkSession,
+  model: { current: () => ({ provider: 'cpa', model: 'deepseek-flash' }) },
+  ctx: { on() { return () => {} }, effect(fn) { fn(); return () => {} }, inject() { return { dispose: async () => {} } } },
+}
+for (const fn of handlers.get('agent/created') || []) await fn({ agent: subForkAgent, source: 'startup' })
+const subForkState = JSON.parse(readFileSync(stateFileEarly, 'utf8'))
+if (subForkState.sessions['fork-sub']?.profile !== 'codex') throw new Error('seeded subagent fork did not inherit the parent profile: ' + JSON.stringify(subForkState.sessions['fork-sub']))
+if (subForkState.sessions['fork-sub']?.mode !== 'manual') throw new Error('seeded subagent fork did not inherit the manual mode')
+const subForkOut = await waterfall(assembly, { agent: subForkAgent, scope: subForkAgent, modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => assembly)
+if (subForkOut === assembly) throw new Error('seeded subagent fork assemble was skipped')
+console.log('SUBAGENT FORK INHERITANCE OK')
 
 // --- global rescan ------------------------------------------------------------
 const scan = await call('rescan', {})
@@ -627,6 +780,19 @@ if (restrictedSkills.indexOf('office') < 0) throw new Error('skill shadow not re
 if (!cat.sections.every((row) => row.origin && row.provider)) throw new Error('origin missing')
 console.log('MID OK', JSON.stringify({ messages: cat.messages.map((m) => m.name), skills: cat.skills.map((s) => s.name), group: cat.sections.map((s) => s.group) }))
 
+// The global catalog lists injection kinds, not conversation bodies.
+const midScan = await call('rescan', {})
+const midGlobalMessages = midScan.value.capture.messages || []
+if (midGlobalMessages.some((row) => row.preview !== '')) throw new Error('global catalog stored a session message body')
+const midGlobalNames = midGlobalMessages.map((row) => row.name)
+if (!midGlobalNames.includes('runtime-context')) throw new Error('global catalog lost a message kind')
+// A step with no injected messages clears the previous step instead of
+// leaving stale rows in the session capture.
+await pre({ step: 3, modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => ({ kind: 'enter', messages: [] }))
+const clearedMessages = await call('state', { session: 'session-test' })
+if (!clearedMessages.value.capture || clearedMessages.value.capture.messages.length !== 0) throw new Error('stale messages survived an empty step')
+console.log('MESSAGE CAPTURE GUARD OK')
+
 console.log('PROFILE OK', JSON.stringify({
   sections: out2.sections.map((section) => section.name),
   resolved: state2.value.capture.profileId,
@@ -647,6 +813,9 @@ const savedToolset = await call('save-profile', { profile: toolset })
 if (!savedToolset.ok) throw new Error('toolset profile save failed')
 const pinnedToolset = await call('set-session', { session: 'session-test', profile: 'toolset' })
 if (pinnedToolset.value.sessionProfile !== 'toolset') throw new Error('manual pin failed')
+// The RPC refreshes the live agent eagerly because tools.resolve() runs before
+// agent/pre-step. The restriction must exist before the next step starts.
+if (!restrictedTools.includes('run_code')) throw new Error('set-session did not apply tool restrictions eagerly')
 await pre({ step: 9, messages: [], modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => ({ kind: 'enter', messages: [] }))
 if (disposedFibers.length === 0) throw new Error('stale restriction fibers were never disposed')
 const shadowSource = shadowedContexts.find((entry) => entry.name === 'harness:source')
@@ -663,6 +832,11 @@ const runCodeRow = toolRows.find((row) => row.name === 'run_code')
 const pwshRow = toolRows.find((row) => row.name === 'pwsh')
 const officeRow = toolRows.find((row) => row.name === 'office_convert')
 if (!runCodeRow || !pwshRow || !officeRow) throw new Error('tool rows missing: ' + JSON.stringify(toolRows.map((row) => row.name)))
+const playwrightRow = toolRows.find((row) => row.name === 'mcp__playwright__browser_click')
+const codegraphRow = toolRows.find((row) => row.name === 'mcp__codegraph__search')
+if (!playwrightRow || !codegraphRow) throw new Error('MCP tool rows missing: ' + JSON.stringify(toolRows.map((row) => row.name)))
+if (playwrightRow.group !== 'playwright' || playwrightRow.provider !== 'playwright') throw new Error('playwright MCP row not attributed to its server: ' + JSON.stringify(playwrightRow))
+if (codegraphRow.group !== 'codegraph' || codegraphRow.provider !== 'codegraph') throw new Error('codegraph MCP row not attributed to its server: ' + JSON.stringify(codegraphRow))
 if (runCodeRow.on !== false) throw new Error('restricted tool state wrong: ' + JSON.stringify(runCodeRow))
 if (pwshRow.on !== true) throw new Error('unrestrictable tool must report the real state: ' + JSON.stringify(pwshRow))
 if (officeRow.on !== false) throw new Error('global-only tool must not report as on: ' + JSON.stringify(officeRow))
@@ -688,7 +862,7 @@ const midAssembly = Object.assign({}, assembly, {
 await waterfall(midAssembly, context, async () => midAssembly)
 await call('state', { session: 'session-test' })
 await new Promise((resolve) => setTimeout(resolve, 150))
-const midCatalog = JSON.parse(readFileSync(testHome + '/context-presets/catalog.json', 'utf8'))
+const midCatalog = JSON.parse(readFileSync(testHome + '/storages/context-presets/catalog.json', 'utf8'))
 const midSessions = Object.values(midCatalog.sessions).filter((item) => item && item.scope === 'session' && Array.isArray(item.sections)).sort((a, b) => Number(b.at) - Number(a.at))
 const midCapture = midSessions[0]
 if (!midCapture) throw new Error('mid capture missing')
@@ -705,9 +879,10 @@ const hugeAssembly = Object.assign({}, assembly, {
 await waterfall(hugeAssembly, context, async () => hugeAssembly)
 await call('state', { session: 'session-test' })
 await new Promise((resolve) => setTimeout(resolve, 150))
-const rawCatalog = readFileSync(testHome + '/context-presets/catalog.json', 'utf8')
+const rawCatalog = readFileSync(testHome + '/storages/context-presets/catalog.json', 'utf8')
 const rawCatalogBytes = Buffer.byteLength(rawCatalog, 'utf8')
 if (rawCatalogBytes > 900000) throw new Error('catalog not bounded: ' + rawCatalogBytes + ' bytes')
+if (!rawCatalog.startsWith('{\n  "version": 1,\n') || !rawCatalog.endsWith('\n')) throw new Error('catalog.json is not pretty-printed with a trailing newline')
 const parsedCatalog = JSON.parse(rawCatalog)
 if (parsedCatalog.version !== 1 || !parsedCatalog.sessions) throw new Error('catalog shape: ' + parsedCatalog.version)
 const persistedList = Object.values(parsedCatalog.sessions).filter((item) => item && item.scope === 'session' && Array.isArray(item.sections)).sort((a, b) => Number(b.at) - Number(a.at))
@@ -727,12 +902,15 @@ const contextOnly = {
   tools: { mode: 'all', names: [], replace: {} },
   prompt: { prefix: '', suffix: '' },
 }
+// The RPC now refreshes live agents eagerly (tools resolve before pre-step), so
+// the shadow is registered by set-session itself rather than by the next pre-step.
+const shadowsBefore = shadowedContexts.length
 await call('save-profile', { profile: contextOnly })
 await call('set-session', { session: 'session-test', profile: 'ctx-only' })
-const shadowsBefore = shadowedContexts.length
-await pre({ step: 10, messages: [], modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => ({ kind: 'enter', messages: [] }))
 const registered = shadowedContexts.slice(shadowsBefore)
 if (!registered.some((entry) => entry.name === 'harness:source' && entry.text === '')) throw new Error('context-only profile did not register its shadow')
+await pre({ step: 10, messages: [], modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => ({ kind: 'enter', messages: [] }))
+if (shadowedContexts.length !== shadowsBefore + 1) throw new Error('context shadow re-registered on the next pre-step')
 const disposalsAfterFirst = disposedFibers.length
 // Same tools/skills, contexts back to "all": the old shadow must be disposed and no
 // new one registered, even though the tool/skill signature did not change.
@@ -818,7 +996,7 @@ const batched = await call('apply', {
 if (!batched.ok) throw new Error('apply failed: ' + JSON.stringify(batched.error))
 const batchedIds = batched.value.profiles.map((entry) => entry.id)
 if (batchedIds.indexOf('batched-a') < 0 || batchedIds.indexOf('batched-b') < 0) throw new Error('apply did not save every profile: ' + batchedIds.join(','))
-const batchedFile = JSON.parse(readFileSync(testHome + '/context-presets/state.json', 'utf8'))
+const batchedFile = JSON.parse(readFileSync(testHome + '/storages/context-presets/state.json', 'utf8'))
 if (!batchedFile.profiles['batched-a'] || !batchedFile.profiles['batched-b']) throw new Error('apply did not persist')
 const badApply = await call('apply', { profiles: [{ id: 'bad id', label: 'x' }] })
 if (badApply.ok !== false) throw new Error('apply accepted an invalid profile id')
@@ -827,7 +1005,7 @@ const atomicApply = await call('apply', { profiles: [{ ...profile, id: 'atomic-o
 if (atomicApply.ok !== false) throw new Error('partial apply was accepted')
 const afterAtomic = await call('state', {})
 if (afterAtomic.value.profiles.some((entry) => entry.id === 'atomic-ok')) throw new Error('partial apply leaked into memory')
-if (JSON.parse(readFileSync(testHome + '/context-presets/state.json', 'utf8')).profiles['atomic-ok']) throw new Error('partial apply leaked to disk')
+if (JSON.parse(readFileSync(testHome + '/storages/context-presets/state.json', 'utf8')).profiles['atomic-ok']) throw new Error('partial apply leaked to disk')
 console.log('APPLY BATCH OK')
 
 // --- 0.1-only channel modes and wildcards degrade safely ------------------------
@@ -861,6 +1039,9 @@ const panelLabel = registrations.find((entry) => entry.name === 'sidebar.panelli
 if (typeof panelLabel !== 'string' || panelLabel.length === 0) throw new Error('panel label thunk failed')
 mount(panelComponent, { size: 16 }).unmount()
 
+// A numeric root for the profile-tree test: branches and siblings derive their
+// ids from this node.
+await call('save-profile', { profile: { ...profile, id: 'profile-1', label: 'clean', description: 'tree source' } })
 const previousDefault = (await call('state', {})).value.defaultProfile
 const pageDefault = await call('set-default', { id: 'toolset' })
 if (!pageDefault.ok) throw new Error('page default setup failed')
@@ -868,6 +1049,7 @@ let page = mount(pageComponent, {})
 await settle()
 let tree = page.tree()
 if (!textOf(tree).includes('harness:identity')) throw new Error('page did not render capture rows')
+if (!textOf(tree).includes('entries.visibleChars')) throw new Error('page did not show the visible character total')
 if (!textOf(tree).includes('page.tab.entries') || !textOf(tree).includes('page.tab.overview')) throw new Error('page tabs missing')
 // The main page is the global catalog, not a session view.
 if (textOf(tree).includes('page.subtitle.session') || textOf(tree).includes('page.subtitle.host')) throw new Error('main page leaked session info')
@@ -878,24 +1060,132 @@ if (textOf(tree).includes('origin.message')) throw new Error('main page still of
 // actually receives: a profile toggle must not be called ineffective there.
 if (textOf(tree).includes('entries.badge.ineffective')) throw new Error('global capture claimed an ineffective toggle')
 
-const workspacesTab = findAll(tree, (node) => node.type === 'button' && textOf(node) === 'page.tab.workspaces')[0]
-if (!workspacesTab) throw new Error('workspace bindings tab missing')
-workspacesTab.props.onClick()
+// --- the target selector is a profile tree with sibling/branch creation -------
+const treeTrigger = findAll(tree, (node) => node.type === 'button' && node.props && node.props.className === 'cp-btn cp-profile-trigger')[0]
+if (!treeTrigger) throw new Error('profile tree trigger missing')
+const openProfileTree = async () => {
+  const trigger = findAll(page.tree(), (node) => node.type === 'button' && node.props && node.props.className === 'cp-btn cp-profile-trigger')[0]
+  trigger.props.onClick()
+  await settle()
+}
+const profileRow = (id) => findAll(page.tree(), (node) => node.props && node.props.className === 'cp-profile-row')
+  .find((row) => findAll(row, (node) => node.props && node.props.className === 'cp-profile-id' && textOf(node) === id).length > 0)
+const clickProfileAction = async (id, glyph) => {
+  await openProfileTree()
+  const row = profileRow(id)
+  if (!row) throw new Error('profile tree row missing: ' + id)
+  const button = findAll(row, (node) => node.type === 'button' && textOf(node) === glyph)[0]
+  if (!button) throw new Error('profile tree action missing: ' + id + ' ' + glyph)
+  button.props.onClick()
+  await settle()
+}
+await clickProfileAction('profile-1', '↳')
+const afterBranch = await call('state', {})
+const branchProfile = afterBranch.value.profiles.find((entry) => entry.id === 'profile-1-1')
+if (!branchProfile) throw new Error('branch profile-1-1 was not created: ' + afterBranch.value.profiles.map((entry) => entry.id).join(','))
+if (branchProfile.label !== 'entries.untitled') throw new Error('branch profile was not unnamed: ' + branchProfile.label)
+if (JSON.stringify(branchProfile.sections) !== JSON.stringify(profile.sections)) throw new Error('branch profile did not clone its source config')
+await clickProfileAction('profile-1', '+')
+const afterSibling = await call('state', {})
+if (!afterSibling.value.profiles.some((entry) => entry.id === 'profile-2')) throw new Error('root sibling profile-2 was not created')
+await clickProfileAction('profile-1-1', '+')
+const afterBranchSibling = await call('state', {})
+if (!afterBranchSibling.value.profiles.some((entry) => entry.id === 'profile-1-2')) throw new Error('branch sibling profile-1-2 was not created')
+await clickProfileAction('profile-1-1', '↳')
+const afterNestedBranch = await call('state', {})
+if (!afterNestedBranch.value.profiles.some((entry) => entry.id === 'profile-1-1-1')) throw new Error('nested branch profile-1-1-1 was not created')
+await clickProfileAction('profile-1-1', '⧉')
+const afterSubtreeClone = await call('state', {})
+if (!afterSubtreeClone.value.profiles.some((entry) => entry.id === 'profile-1-3')) throw new Error('subtree sibling profile-1-3 was not created')
+if (!afterSubtreeClone.value.profiles.some((entry) => entry.id === 'profile-1-3-1')) throw new Error('subtree sibling did not clone profile-1-1-1')
+await openProfileTree()
+const finalTree = findAll(page.tree(), (node) => node.props && node.props.className === 'cp-profile-row').map((row) => textOf(row))
+if (!finalTree.some((label) => label.includes('profile-1-1-1'))) throw new Error('nested branch missing from the tree: ' + JSON.stringify(finalTree))
+const rootRow = profileRow('profile-1')
+const rootPick = findAll(rootRow, (node) => node.type === 'button' && node.props.role === 'treeitem')[0]
+if (!rootPick) throw new Error('profile-1 tree item missing')
+rootPick.props.onClick()
+await settle()
+console.log('PROFILE TREE OK', JSON.stringify(afterSubtreeClone.value.profiles.map((entry) => entry.id).filter((id) => id.startsWith('profile-1') || id === 'profile-2')))
+tree = page.tree()
+
+// #9: a parent draft that enables a saved-disabled entry must lock it in the
+// branch immediately, not only after the parent draft is applied.
+const entryRow = (name) => findAll(page.tree(), (node) => node.props && node.props.className === 'cp-row')
+  .find((row) => findAll(row, (node) => node.props && node.props.className === 'cp-name' && textOf(node) === name).length > 0)
+const entrySwitch = (row) => findAll(row, (node) => node.type === 'button' && node.props.role === 'switch')[0]
+const selectProfile = async (id) => {
+  await openProfileTree()
+  const row = profileRow(id)
+  if (!row) throw new Error('profile tree row missing: ' + id)
+  const pick = findAll(row, (node) => node.type === 'button' && node.props.role === 'treeitem')[0]
+  if (!pick) throw new Error('profile tree item missing: ' + id)
+  pick.props.onClick()
+  await settle()
+}
+const parentToolRead = entryRow('tool:read')
+if (!parentToolRead) throw new Error('tool:read row missing on the parent')
+const parentToolSwitch = entrySwitch(parentToolRead)
+if (!parentToolSwitch || parentToolSwitch.props['aria-checked'] !== false) throw new Error('parent fixture did not start with tool:read disabled')
+parentToolSwitch.props.onClick()
+await settle()
+await selectProfile('profile-1-1')
+const branchToolRead = entryRow('tool:read')
+if (!branchToolRead) throw new Error('tool:read row missing on the branch')
+const branchToolSwitch = entrySwitch(branchToolRead)
+if (!branchToolSwitch || branchToolSwitch.props.disabled !== true) throw new Error('branch did not lock the entry the parent draft enabled')
+if (!textOf(branchToolRead).includes('entries.badge.inherited')) throw new Error('branch did not mark the parent-draft entry as inherited')
+await selectProfile('profile-1')
+const reverted = entrySwitch(entryRow('tool:read'))
+if (!reverted) throw new Error('tool:read switch missing after returning to the parent')
+reverted.props.onClick()
+await settle()
+console.log('CLIENT DRAFT INHERITANCE OK')
+
+const bindingsTab = findAll(tree, (node) => node.type === 'button' && textOf(node) === 'page.tab.bindings')[0]
+if (!bindingsTab) throw new Error('bindings tab missing')
+bindingsTab.props.onClick()
 await settle()
 tree = page.tree()
-if (!textOf(tree).includes('workspaceBindings.heading')) throw new Error('workspace bindings panel did not render')
-if (!textOf(tree).includes('workspaceBindings.hint')) throw new Error('workspace bindings hint missing')
+if (!textOf(tree).includes('bindings.heading')) throw new Error('bindings panel did not render')
+if (!textOf(tree).includes('bindings.hint')) throw new Error('bindings hint missing')
 if (!textOf(tree).includes('Alpha') || !textOf(tree).includes('Beta')) throw new Error('known workspaces missing from the picker')
 const workspaceInputs = findAll(tree, (node) => node.type === 'input' && node.props.value === 'C:/workspace-beta')
 if (workspaceInputs.length === 0) throw new Error('workspace binding row missing')
-if (!textOf(tree).includes('page.tab.bindings')) throw new Error('model bindings tab missing')
+const modelInputs = findAll(tree, (node) => node.type === 'input' && node.props.value === 'deepseek-flash')
+if (modelInputs.length === 0) throw new Error('model binding row missing')
+const wildcardInput = modelInputs[0]
+wildcardInput.props.onChange({ target: { value: '*' } })
+await settle()
+tree = page.tree()
+if (!textOf(tree).includes('bindings.invalid')) throw new Error('shadowed binding row was not marked')
+const invalidBadges = findAll(tree, (node) => node.props && node.props.className === 'cp-badge warn' && textOf(node) === 'bindings.invalid')
+if (invalidBadges.length === 0) throw new Error('shadowed binding badge missing')
+const bindingTable = findAll(tree, (node) => node.props && node.props.className === 'cp-table')[0]
+if (!bindingTable) throw new Error('binding table missing')
+if (!textOf(tree).includes('page.tab.entries') || textOf(tree).includes('page.tab.workspaces')) throw new Error('old bindings tabs survived')
 const backToEntries = findAll(tree, (node) => node.type === 'button' && textOf(node) === 'page.tab.entries')[0]
 backToEntries.props.onClick()
 await settle()
 tree = page.tree()
 
-const groupLabels = (value) => findAll(value, (node) => node.props && node.props.className === 'cp-group-head').map((node) => textOf(node))
+const groupLabels = (value) => findAll(value, (node) => node.props && node.props.className === 'cp-group-head').map((node) => textOf(node.children && node.children[1] ? node.children[1] : node))
 const orderBefore = groupLabels(tree)
+// MCP entries from different servers must be separate groups, and each group
+// has a select-all control that does not also collapse the group.
+const mcpHeads = findAll(tree, (node) => node.props && node.props.className === 'cp-group-head' && textOf(node).includes('origin.mcpText'))
+if (mcpHeads.length < 2) throw new Error('MCP servers were not split into separate groups: ' + JSON.stringify(groupLabels(tree)))
+const mcpGroup = findAll(tree, (node) => node.props && node.props.className === 'cp-group' && textOf(node).includes('origin.mcpText'))[0]
+const groupSelect = findAll(mcpGroup, (node) => node.type === 'button' && (textOf(node) === 'entries.groupEnableAll' || textOf(node) === 'entries.groupDisableAll'))[0]
+if (!groupSelect) throw new Error('group select-all button missing')
+const toggledToEnable = textOf(groupSelect) === 'entries.groupDisableAll'
+groupSelect.props.onClick()
+await settle()
+tree = page.tree()
+const selectedMcpHead = findAll(tree, (node) => node.props && node.props.className === 'cp-group-head' && textOf(node).includes('origin.mcpText'))[0]
+if (!selectedMcpHead || textOf(selectedMcpHead).includes('▸')) throw new Error('group select-all also collapsed the group')
+if (!textOf(tree).includes(toggledToEnable ? 'entries.groupEnableAll' : 'entries.groupDisableAll')) throw new Error('group select-all did not toggle the group')
+if (!textOf(tree).includes('page.apply.unsaved')) throw new Error('group select-all did not mark the page dirty')
 const firstToggle = findAll(tree, (node) => node.type === 'button' && node.props.role === 'switch')[0]
 if (!firstToggle) throw new Error('entry toggle missing')
 firstToggle.props.onClick()
@@ -926,12 +1216,60 @@ if (textOf(tree).includes('harness:identity')) throw new Error('channel filter k
 if (!textOf(tree).includes('page.apply.unsaved')) throw new Error('draft did not mark the page dirty')
 page.unmount()
 
+// --- client: a branch created from a pending draft applies that draft ----------
+const clientDraftRootProfile = {
+  id: 'draft-src', label: 'Draft source', description: '',
+  sections: { mode: 'all', names: [], replace: {} },
+  contexts: { mode: 'all', names: [], replace: {} },
+  skills: { mode: 'all', names: [], replace: {} },
+  tools: { mode: 'all', names: [], replace: {} },
+  prompt: { prefix: '', suffix: '' },
+}
+if (!(await call('save-profile', { profile: clientDraftRootProfile })).ok) throw new Error('draft source save failed')
+page = mount(pageComponent, {})
+await settle()
+openProfileTree()
+await settle()
+const clientDraftPick = findAll(profileRow('draft-src'), (node) => node.type === 'button' && node.props.role === 'treeitem')[0]
+if (!clientDraftPick) throw new Error('draft source tree row missing')
+clientDraftPick.props.onClick()
+await settle()
+let clientDraftTree = page.tree()
+const clientDraftRow = findAll(clientDraftTree, (node) => node.props && node.props.className === 'cp-row' && textOf(node).includes('channel.sections'))[0]
+if (!clientDraftRow) throw new Error('no section row for the draft branch test')
+const clientDraftSwitch = findAll(clientDraftRow, (node) => node.type === 'button' && node.props.role === 'switch')[0]
+const clientDraftName = findAll(clientDraftRow, (node) => node.props && node.props.className === 'cp-name')[0]
+if (!clientDraftSwitch || !clientDraftName) throw new Error('draft row controls missing')
+const clientDraftEntry = textOf(clientDraftName)
+const clientDraftWasOn = clientDraftSwitch.props['aria-checked'] === true
+clientDraftSwitch.props.onClick()
+await settle()
+if (!textOf(page.tree()).includes('page.apply.unsaved')) throw new Error('draft toggle did not mark the page dirty')
+await clickProfileAction('draft-src', '↳')
+await settle()
+clientDraftTree = page.tree()
+if (textOf(clientDraftTree).includes('page.apply.unsaved')) throw new Error('source draft was not cleared after branch creation')
+const clientDraftResult = await call('state', {})
+const clientDraftSourceState = clientDraftResult.value.profiles.find((entry) => entry.id === 'draft-src')
+const clientDraftBranchState = clientDraftResult.value.profiles.find((entry) => entry.id === 'draft-src-1')
+if (!clientDraftSourceState || !clientDraftBranchState) throw new Error('draft branch was not created: ' + clientDraftResult.value.profiles.map((entry) => entry.id).join(','))
+if (clientDraftSourceState.sections.names.includes(clientDraftEntry) !== clientDraftWasOn) throw new Error('source draft was not applied: ' + JSON.stringify(clientDraftSourceState.sections))
+if (clientDraftBranchState.parentId !== 'draft-src') throw new Error('draft branch parentId is wrong: ' + clientDraftBranchState.parentId)
+if (clientDraftBranchState.sections.names.includes(clientDraftEntry) !== clientDraftSourceState.sections.names.includes(clientDraftEntry)) throw new Error('draft branch did not inherit the applied toggle')
+page.unmount()
+if (!(await call('delete-profile', { id: 'draft-src' })).ok) throw new Error('draft branch cleanup failed')
+console.log('CLIENT BRANCH DRAFT OK', clientDraftEntry)
+
 // Re-stage session-test under the toolset profile so the session view has a
-// capture whose profile matches the selected draft.
+// capture whose profile matches the selected draft. The host resolves tools and
+// assembles the prompt before agent/pre-step, so the test follows that order.
 await call('set-session', { session: 'session-test', profile: 'toolset' })
-await pre({ step: 30, messages: [], modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => ({ kind: 'enter', messages: [] }))
 const stepToolSet = { view: () => new Map([['run_code', {}], ['pwsh', {}]]) }
 await waterfall(assembly, { ...context, toolSet: stepToolSet }, async () => assembly)
+await pre({ step: 30, messages: [], modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => ({
+  kind: 'enter',
+  messages: [{ source: { kind: 'runtime-context' }, content: 'step 30 context' }],
+}))
 const stagedState = await call('state', { session: 'session-test' })
 const stagedConditional = stagedState.value.capture.tools.find((row) => row.name === 'conditional_tool')
 if (!stagedConditional || stagedConditional.on !== false || stagedConditional.present !== true || stagedConditional.blocked !== false) {
@@ -944,6 +1282,7 @@ const sessionView = mount(sessionViewComponent, { sessionId: 'session-test' })
 await settle()
 tree = sessionView.tree()
 if (!textOf(tree).includes('sessionView.title')) throw new Error('session view did not render')
+if (!textOf(tree).includes('entries.visibleChars')) throw new Error('session view did not show the visible character total')
 if (!textOf(tree).includes('sessionView.status.on')) throw new Error('session view lost enabled rows')
 if (!textOf(tree).includes('sessionView.status.off')) throw new Error('session view lost disabled rows')
 if (!textOf(tree).includes('sessionView.status.absent')) throw new Error('session view lost not-included rows')
@@ -968,6 +1307,136 @@ if (!textOf(menu).includes('chip.session')) throw new Error('chip menu lost its 
 if (!textOf(menu).includes('Batched A')) throw new Error('chip menu lost the profile list: ' + textOf(menu))
 chip.unmount()
 console.log('RENDER INTERACTION OK', JSON.stringify({ slots: registrations.map((entry) => entry.name) }))
+
+// --- branch inheritance: parent enabled/modified entries sync, branch owns only parent-disabled ---
+const inheritanceState = await call('state', {})
+const rootBefore = inheritanceState.value.profiles.find((entry) => entry.id === 'profile-1')
+const branchBefore = inheritanceState.value.profiles.find((entry) => entry.id === 'profile-1-1')
+if (!rootBefore || !branchBefore) throw new Error('inheritance fixtures missing')
+if (!rootBefore.sections.names.includes('tool:read')) throw new Error('parent fixture no longer disables tool:read')
+const branchEdit = {
+  ...branchBefore,
+  label: 'branch own',
+  sections: { mode: 'all', names: [], replace: { 'harness:identity': 'branch override', 'tool:read': 'branch read' } },
+  skills: { mode: 'all', names: [], replace: {} },
+  own: { sections: ['tool:read'], contexts: [], skills: ['office'], tools: [] },
+}
+const branchSaved = await call('save-profile', { profile: branchEdit })
+if (!branchSaved.ok) throw new Error('branch own save failed: ' + JSON.stringify(branchSaved.error))
+const afterBranchEdit = await call('state', {})
+const branchOwned = afterBranchEdit.value.profiles.find((entry) => entry.id === 'profile-1-1')
+if (!branchOwned) throw new Error('branch profile lost')
+if (branchOwned.sections.names.includes('tool:read')) throw new Error('branch could not enable a parent-disabled section')
+if (branchOwned.sections.replace['tool:read'] !== 'branch read') throw new Error('branch replacement on a parent-disabled section was lost')
+if (branchOwned.sections.replace['harness:identity'] !== 'You are Codex.') throw new Error('branch overrode a parent-modified section: ' + branchOwned.sections.replace['harness:identity'])
+if (branchOwned.skills.names.includes('office')) throw new Error('branch could not enable a parent-disabled skill')
+const rootEdit = {
+  ...rootBefore,
+  sections: { mode: 'except', names: ['tool:read', 'harness:source'], replace: { 'harness:identity': 'Parent v2' } },
+}
+await call('save-profile', { profile: rootEdit })
+const afterParentEdit = await call('state', {})
+const branchSynced = afterParentEdit.value.profiles.find((entry) => entry.id === 'profile-1-1')
+if (!branchSynced) throw new Error('branch profile lost after parent edit')
+if (!branchSynced.sections.names.includes('harness:source')) throw new Error('newly disabled parent section did not sync to the branch')
+if (branchSynced.sections.names.includes('tool:read')) throw new Error('branch-owned section was not preserved')
+if (branchSynced.sections.replace['harness:identity'] !== 'Parent v2') throw new Error('parent replacement did not sync to the branch')
+if (branchSynced.sections.replace['tool:read'] !== 'branch read') throw new Error('branch-owned replacement was not preserved')
+const rootEnabled = {
+  ...rootBefore,
+  sections: { mode: 'all', names: [], replace: { 'harness:identity': 'Parent v3' } },
+}
+await call('save-profile', { profile: rootEnabled })
+const afterParentEnable = await call('state', {})
+const branchDropped = afterParentEnable.value.profiles.find((entry) => entry.id === 'profile-1-1')
+if (!branchDropped) throw new Error('branch profile lost after parent enable')
+if (branchDropped.sections.names.includes('tool:read')) throw new Error('branch left a now-parent-enabled section disabled')
+if (branchDropped.sections.replace['tool:read'] !== undefined) throw new Error('branch replacement survived a parent-controlled section')
+if (branchDropped.own.sections.includes('tool:read')) throw new Error('branch ownership survived a parent-controlled section')
+if (branchDropped.sections.replace['harness:identity'] !== 'Parent v3') throw new Error('latest parent replacement did not sync')
+console.log('BRANCH INHERITANCE OK', JSON.stringify({ sections: branchDropped.sections, skills: branchDropped.skills, own: branchDropped.own }))
+
+// Disabling the same entry again must not resurrect the ownership the branch
+// already lost when the parent re-enabled it. The stored delta is cleaned on
+// the parent write, not just filtered when the snapshot is rendered.
+const rootDisabledAgain = {
+  ...rootBefore,
+  sections: { mode: 'except', names: ['tool:read'], replace: { 'harness:identity': 'Parent v4' } },
+}
+await call('save-profile', { profile: rootDisabledAgain })
+const afterSecondDisable = await call('state', {})
+const branchSecond = afterSecondDisable.value.profiles.find((entry) => entry.id === 'profile-1-1')
+if (!branchSecond) throw new Error('branch lost after second parent disable')
+if (branchSecond.sections.replace['tool:read'] !== undefined) throw new Error('stale branch replacement resurrected')
+if (branchSecond.own.sections.includes('tool:read')) throw new Error('stale branch ownership resurrected')
+const persistedBranch = JSON.parse(readFileSync(testHome + '/storages/context-presets/state.json', 'utf8')).profiles['profile-1-1']
+if (persistedBranch.sections.replace['tool:read'] !== undefined || persistedBranch.own.sections.includes('tool:read')) {
+  throw new Error('stale branch state was not cleaned on disk')
+}
+const branchReload = makeHostCtx()
+apply(branchReload.ctx)
+const reloadedBranchState = await branchReload.call('state', {})
+const reloadedBranch = reloadedBranchState.value.profiles.find((entry) => entry.id === 'profile-1-1')
+if (!reloadedBranch || reloadedBranch.sections.replace['tool:read'] !== undefined || reloadedBranch.own.sections.includes('tool:read')) {
+  throw new Error('branch ownership changed across a reload')
+}
+console.log('BRANCH OWNERSHIP PERSIST OK')
+
+// --- a branch created together with its parent draft inherits that draft --------
+const draftParent = {
+  ...rootBefore,
+  label: 'parent with draft',
+  sections: { mode: 'except', names: ['tool:read', 'harness:source'], replace: { 'harness:identity': 'Parent draft' } },
+}
+const draftBranch = {
+  ...branchBefore,
+  id: 'profile-1-9',
+  label: 'draft branch',
+  sections: { mode: 'all', names: [], replace: {} },
+  own: { sections: [], contexts: [], skills: [], tools: [] },
+}
+const draftBatch = await call('apply', { profiles: [draftParent, draftBranch] })
+if (!draftBatch.ok) throw new Error('parent draft + branch batch failed: ' + JSON.stringify(draftBatch.error))
+const draftBranchState = draftBatch.value.profiles.find((entry) => entry.id === 'profile-1-9')
+const draftParentState = draftBatch.value.profiles.find((entry) => entry.id === 'profile-1')
+if (!draftParentState.sections.names.includes('harness:source')) throw new Error('parent draft was not applied with the branch')
+if (!draftBranchState.sections.names.includes('harness:source')) throw new Error('new branch did not inherit the parent draft: ' + JSON.stringify(draftBranchState.sections))
+if (draftBranchState.sections.replace['harness:identity'] !== 'Parent draft') throw new Error('new branch did not inherit the draft replacement')
+if (draftBranchState.own.sections.length !== 0) throw new Error('new branch owned a parent-controlled entry')
+await call('delete-profile', { id: 'profile-1-9' })
+console.log('BRANCH WITH DRAFT OK')
+
+// --- deleting a profile deletes its branches; the rest of the state survives ---
+const deleteRoot = { ...profile, id: 'del-root', label: 'Delete root' }
+const deleteOwn = { sections: [], contexts: [], skills: [], tools: [] }
+await call('save-profile', { profile: deleteRoot })
+await call('save-profile', { profile: { ...deleteRoot, id: 'del-root-1', label: 'Delete child', own: deleteOwn } })
+await call('save-profile', { profile: { ...deleteRoot, id: 'del-root-1-1', label: 'Delete grandchild', own: deleteOwn } })
+await call('save-profile', { profile: { ...deleteRoot, id: 'del-root-2', label: 'Delete sibling', own: deleteOwn } })
+await call('save-profile', { profile: { ...deleteRoot, id: 'keep-root', label: 'Keep root' } })
+await call('apply', {
+  format: 'unified',
+  bindings: [
+    { id: 'del-b1', workspace: '/tmp/del-root-1', model: '', profile: 'del-root-1' },
+    { id: 'del-b2', workspace: '', model: 'del-model', profile: 'del-root-1-1' },
+    { id: 'del-b3', workspace: '', model: 'keep-model', profile: 'keep-root' },
+  ],
+})
+await call('set-session', { session: 'del-session', profile: 'del-root-1-1' })
+const deletedTree = await call('delete-profile', { id: 'del-root' })
+if (!deletedTree.ok) throw new Error('delete subtree failed: ' + JSON.stringify(deletedTree.error))
+const deletedIds = deletedTree.value.profiles.map((entry) => entry.id)
+for (const gone of ['del-root', 'del-root-1', 'del-root-1-1', 'del-root-2']) {
+  if (deletedIds.includes(gone)) throw new Error('deleted subtree member survived: ' + gone)
+}
+if (!deletedIds.includes('keep-root')) throw new Error('deleting a subtree removed an unrelated root')
+const deletedState = await call('state', {})
+if (deletedState.value.bindings.some((row) => row.profile.startsWith('del-root'))) throw new Error('binding still targets a deleted subtree member')
+const keptBinding = deletedState.value.bindings.find((row) => row.id === 'del-b3')
+if (!keptBinding || keptBinding.profile !== 'keep-root') throw new Error('unrelated binding was dropped')
+const deletedDoc = JSON.parse(readFileSync(testHome + '/storages/context-presets/state.json', 'utf8'))
+if (deletedDoc.sessions['del-session']) throw new Error('session still points at a deleted subtree member')
+console.log('PROFILE DELETE SUBTREE OK', JSON.stringify({ profiles: deletedIds, bindings: deletedState.value.bindings.map((row) => row.profile) }))
 
 // --- two instances sharing one state.json do not clobber each other ---------------
 function makeHostCtx() {
@@ -998,7 +1467,7 @@ function makeHostCtx() {
   }
   return { ctx: hostCtx, call: callOn }
 }
-const stateFile = testHome + '/context-presets/state.json'
+const stateFile = testHome + '/storages/context-presets/state.json'
 const mergedBefore = JSON.parse(readFileSync(stateFile, 'utf8'))
 if (!mergedBefore.profiles['no-sdk']) throw new Error('first instance lost its own profile')
 const second = makeHostCtx()
@@ -1018,12 +1487,13 @@ const mergedFinal = JSON.parse(readFileSync(stateFile, 'utf8'))
 if (!mergedFinal.profiles['second-only'] || !mergedFinal.profiles['first-only']) throw new Error('first instance clobbered the second instance state')
 console.log('MULTI INSTANCE OK', JSON.stringify(Object.keys(mergedFinal.profiles).sort()))
 
-// --- a v1 document is migrated to profile-name references --------------------
+// --- a v3 document merges workspace and model bindings into one table ---------
 writeFileSync(stateFile, JSON.stringify({
-  version: 1,
+  version: 3,
   defaultProfile: 'default',
   profiles: { default: { id: 'default', label: 'Default' } },
-  bindings: [],
+  bindings: [{ id: 'm1', model: 'deepseek-flash', profile: 'default' }],
+  workspaceBindings: [{ id: 'w1', path: 'C:/tmp/', profile: 'default' }],
   sessions: {
     'session-old': {
       profile: 'default', mode: 'auto', at: Date.now(),
@@ -1034,24 +1504,226 @@ writeFileSync(stateFile, JSON.stringify({
 const migratedHost = makeHostCtx()
 apply(migratedHost.ctx)
 const migratedState = await migratedHost.call('state', {})
-if (!migratedState.ok) throw new Error('v1 migration state failed')
+if (!migratedState.ok) throw new Error('v3 migration state failed')
 await new Promise((resolve) => setTimeout(resolve, 80))
 const migratedDoc = JSON.parse(readFileSync(stateFile, 'utf8'))
-if (migratedDoc.version !== 3) throw new Error('v1 state was not migrated: ' + migratedDoc.version)
+if (migratedDoc.version !== 5) throw new Error('v3 state was not migrated: ' + migratedDoc.version)
 if (migratedDoc.sessions['session-old'] && migratedDoc.sessions['session-old'].snapshot) throw new Error('v1 snapshot survived migration')
-if (!Array.isArray(migratedDoc.workspaceBindings)) throw new Error('migrated state lacks workspaceBindings')
-console.log('STATE MIGRATION OK', JSON.stringify({ version: migratedDoc.version, session: migratedDoc.sessions['session-old'] }))
+if (migratedDoc.workspaceBindings !== undefined) throw new Error('workspaceBindings survived migration')
+if (!Array.isArray(migratedDoc.bindings) || migratedDoc.bindings.length !== 2) throw new Error('bindings were not merged: ' + JSON.stringify(migratedDoc.bindings))
+if (migratedDoc.bindings[0].workspace !== 'C:/tmp' || migratedDoc.bindings[0].model !== '') throw new Error('workspace binding was not migrated first: ' + JSON.stringify(migratedDoc.bindings[0]))
+if (migratedDoc.bindings[1].model !== 'deepseek-flash' || migratedDoc.bindings[1].workspace !== '') throw new Error('model binding lost: ' + JSON.stringify(migratedDoc.bindings[1]))
+console.log('STATE MIGRATION OK', JSON.stringify({ version: migratedDoc.version, bindings: migratedDoc.bindings }))
+
+// --- a v3 root whose id looks like a branch keeps its own config ----------------
+writeFileSync(stateFile, JSON.stringify({
+  version: 3,
+  defaultProfile: 'codex',
+  profiles: {
+    codex: { id: 'codex', label: 'Codex' },
+    'codex-2': {
+      id: 'codex-2', label: 'Codex copy',
+      sections: { mode: 'all', names: [], replace: { 'harness:identity': 'copy text' } },
+      contexts: { mode: 'all', names: [], replace: {} },
+      skills: { mode: 'all', names: [], replace: {} },
+      tools: { mode: 'all', names: [], replace: {} },
+    },
+  },
+  bindings: [{ id: 'copy-b', model: 'copy-model', profile: 'codex-2' }],
+  sessions: { 'session-copy': { profile: 'codex-2', mode: 'auto', at: Date.now() } },
+}))
+const legacyRootHost = makeHostCtx()
+apply(legacyRootHost.ctx)
+const legacyRootState = await legacyRootHost.call('state', {})
+const legacyCopy = legacyRootState.value.profiles.find((entry) => entry.id === 'codex-2')
+if (!legacyCopy) throw new Error('legacy root profile was lost')
+if (legacyCopy.parentId !== null) throw new Error('legacy root was re-parented by its id: ' + legacyCopy.parentId)
+if (legacyCopy.sections.replace['harness:identity'] !== 'copy text') throw new Error('legacy root config was truncated: ' + JSON.stringify(legacyCopy.sections))
+await new Promise((resolve) => setTimeout(resolve, 80))
+const legacyRootDoc = JSON.parse(readFileSync(stateFile, 'utf8'))
+if (legacyRootDoc.version !== 5) throw new Error('legacy root state was not migrated')
+if (legacyRootDoc.profiles['codex-2'].parentId !== null) throw new Error('migrated legacy root lost its explicit root edge')
+if (legacyRootDoc.profiles['codex-2'].sections.replace['harness:identity'] !== 'copy text') throw new Error('migrated legacy root config was rewritten')
+console.log('LEGACY ROOT ID OK', JSON.stringify({ parentId: legacyCopy.parentId }))
+
+// --- v4 full branch configs are still reduced to an own delta -------------------
+writeFileSync(stateFile, JSON.stringify({
+  version: 4,
+  defaultProfile: 'p',
+  profiles: {
+    p: {
+      id: 'p', label: 'Parent',
+      sections: { mode: 'except', names: ['X'], replace: { Y: 'parent text' } },
+      contexts: { mode: 'all', names: [], replace: {} },
+      skills: { mode: 'all', names: [], replace: {} },
+      tools: { mode: 'all', names: [], replace: {} },
+    },
+    'p-1': {
+      id: 'p-1', label: 'Branch',
+      sections: { mode: 'all', names: [], replace: { Y: 'branch text' } },
+      contexts: { mode: 'all', names: [], replace: {} },
+      skills: { mode: 'all', names: [], replace: {} },
+      tools: { mode: 'all', names: [], replace: {} },
+    },
+  },
+  bindings: [], sessions: {},
+}))
+const v4Host = makeHostCtx()
+apply(v4Host.ctx)
+const v4State = await v4Host.call('state', {})
+const v4Branch = v4State.value.profiles.find((entry) => entry.id === 'p-1')
+if (!v4Branch || v4Branch.parentId !== 'p') throw new Error('v4 branch was not migrated to parentId: ' + JSON.stringify(v4Branch && v4Branch.parentId))
+if (!v4Branch.own.sections.includes('X')) throw new Error('v4 branch own delta was not derived: ' + JSON.stringify(v4Branch.own))
+if (v4Branch.sections.replace.Y !== 'parent text') throw new Error('v4 branch kept a parent-controlled replacement')
+// A 0.3-style save (no own marker) must stay a root even though "p-2" looks
+// like a child of "p".
+const legacySave = { ...profile, id: 'p-2', label: 'Legacy save' }
+const legacySaved = await v4Host.call('save-profile', { profile: legacySave })
+if (!legacySaved.ok) throw new Error('legacy-style save failed: ' + JSON.stringify(legacySaved.error))
+const legacySavedProfile = legacySaved.value.profiles.find((entry) => entry.id === 'p-2')
+if (!legacySavedProfile || legacySavedProfile.parentId !== null) throw new Error('legacy-style root was attached to a branch: ' + JSON.stringify(legacySavedProfile && legacySavedProfile.parentId))
+await new Promise((resolve) => setTimeout(resolve, 80))
+const legacySavedDoc = JSON.parse(readFileSync(stateFile, 'utf8'))
+if (legacySavedDoc.profiles['p-2'].parentId !== null) throw new Error('legacy-style root edge was not persisted')
+console.log('V4 BRANCH MIGRATION OK', JSON.stringify({ own: v4Branch.own.sections, parentId: v4Branch.parentId }))
 
 // --- a newer state format is never overwritten -----------------------------------
-writeFileSync(stateFile, JSON.stringify({ version: 4, defaultProfile: 'future', profiles: { future: { id: 'future', label: 'Future' } }, bindings: [], workspaceBindings: [], sessions: {} }))
+writeFileSync(stateFile, JSON.stringify({ version: 6, defaultProfile: 'future', profiles: { future: { id: 'future', label: 'Future' } }, bindings: [], sessions: {} }))
 const third = makeHostCtx()
 apply(third.ctx)
 const thirdState = await third.call('state', {})
 if (!thirdState.ok || thirdState.value.profiles.length !== 1 || thirdState.value.profiles[0].id !== 'default') throw new Error('newer state document was loaded')
 const refused = await third.call('save-profile', { profile: { id: 'nope', label: 'Nope', sections: { mode: 'all' }, contexts: { mode: 'all' }, skills: { mode: 'all' }, tools: { mode: 'all' } } })
 if (refused.ok !== false) throw new Error('newer state document was overwritten')
-if (JSON.parse(readFileSync(stateFile, 'utf8')).version !== 4) throw new Error('newer state document was replaced')
+if (JSON.parse(readFileSync(stateFile, 'utf8')).version !== 6) throw new Error('newer state document was replaced')
 console.log('STATE VERSION GUARD OK')
 
+// --- a state file under the old $DSH_HOME/context-presets path is migrated --------
+rmSync(stateFile, { force: true })
+rmSync(testHome + '/context-presets', { recursive: true, force: true })
+mkdirSync(testHome + '/context-presets', { recursive: true })
+writeFileSync(testHome + '/context-presets/state.json', JSON.stringify({
+  version: 5,
+  defaultProfile: 'legacy',
+  profiles: { legacy: { id: 'legacy', label: 'Legacy' } },
+  bindings: [{ id: 'legacy-b', workspace: 'C:/tmp', model: '', profile: 'legacy' }],
+  sessions: {},
+}))
+const legacyHost = makeHostCtx()
+apply(legacyHost.ctx)
+const legacyState = await legacyHost.call('state', {})
+if (!legacyState.ok || !legacyState.value.profiles.some((profile) => profile.id === 'legacy')) throw new Error('legacy state path was not read')
+await new Promise((resolve) => setTimeout(resolve, 80))
+const migratedFromLegacy = JSON.parse(readFileSync(stateFile, 'utf8'))
+if (migratedFromLegacy.version !== 5 || !migratedFromLegacy.profiles.legacy) throw new Error('legacy state was not migrated to storages/context-presets')
+if (migratedFromLegacy.bindings[0].workspace !== 'C:/tmp') throw new Error('legacy state bindings were lost during migration')
+const legacyDelete = await legacyHost.call('delete-profile', { id: 'legacy' })
+if (legacyDelete.ok !== false) throw new Error('deleting the only remaining profile tree was allowed')
+console.log('LEGACY STORAGE MIGRATION OK', JSON.stringify(migratedFromLegacy.bindings))
 
 
+
+
+// --- a corrupt primary state is never replaced by defaults -----------------------
+const corruptText = '{ "version": 5, "profiles": '
+writeFileSync(stateFile, corruptText)
+const corruptHost = makeHostCtx()
+apply(corruptHost.ctx)
+const corruptRead = await corruptHost.call('state', {})
+if (!corruptRead.ok) throw new Error('corrupt state did not stay readable')
+const corruptWrite = await corruptHost.call('save-profile', {
+  profile: { id: 'corrupt-write', label: 'Corrupt write', sections: { mode: 'all', names: [], replace: {} }, contexts: { mode: 'all', names: [], replace: {} }, skills: { mode: 'all', names: [], replace: {} }, tools: { mode: 'all', names: [], replace: {} }, prompt: { prefix: '', suffix: '' } },
+})
+if (corruptWrite.ok !== false || !/could not be read/.test(corruptWrite.error.message)) throw new Error('corrupt state was overwritten: ' + JSON.stringify(corruptWrite))
+if (readFileSync(stateFile, 'utf8') !== corruptText) throw new Error('corrupt state bytes changed')
+console.log('CORRUPT STATE GUARD OK')
+
+// --- a corrupt legacy state is not migrated into defaults -----------------------
+rmSync(stateFile, { force: true })
+rmSync(testHome + '/context-presets', { recursive: true, force: true })
+mkdirSync(testHome + '/context-presets', { recursive: true })
+writeFileSync(testHome + '/context-presets/state.json', corruptText)
+const corruptLegacyHost = makeHostCtx()
+apply(corruptLegacyHost.ctx)
+await new Promise((resolve) => setTimeout(resolve, 80))
+if (existsSync(stateFile)) throw new Error('corrupt legacy state produced a default primary')
+if (readFileSync(testHome + '/context-presets/state.json', 'utf8') !== corruptText) throw new Error('corrupt legacy state was renamed or rewritten')
+console.log('CORRUPT LEGACY GUARD OK')
+
+// --- a v3 document with 200 workspace + 1 model row migrates in full ------------
+const manyBindings = {
+  version: 3,
+  defaultProfile: 'p',
+  profiles: { p: { id: 'p', label: 'P' } },
+  workspaceBindings: [],
+  bindings: [{ id: 'm1', model: 'deepseek-flash', profile: 'p' }],
+  sessions: {},
+}
+for (let index = 0; index < 200; index += 1) manyBindings.workspaceBindings.push({ id: 'w' + index, path: '/w/' + index, profile: 'p' })
+writeFileSync(stateFile, JSON.stringify(manyBindings))
+const capacityHost = makeHostCtx()
+apply(capacityHost.ctx)
+const capacityState = await capacityHost.call('state', {})
+if (capacityState.value.bindings.length !== 201) throw new Error('v3 bindings truncated on load: ' + capacityState.value.bindings.length)
+if (!capacityState.value.bindings.some((row) => row.model === 'deepseek-flash')) throw new Error('v3 model binding was lost')
+await new Promise((resolve) => setTimeout(resolve, 80))
+const capacityFile = JSON.parse(readFileSync(stateFile, 'utf8'))
+if (capacityFile.bindings.length !== 201) throw new Error('v3 bindings truncated on persist: ' + capacityFile.bindings.length)
+console.log('BINDING MIGRATION CAPACITY OK', capacityFile.bindings.length)
+
+// --- a normal edit over the cap is rejected, not silently truncated ------------
+const overCapacity = await capacityHost.call('apply', {
+  format: 'unified',
+  bindings: Array.from({ length: 401 }, (_, index) => ({ id: 'over-' + index, model: 'm' + index, profile: 'p' })),
+})
+if (overCapacity.ok !== false || !/too many bindings/.test(overCapacity.error.message)) throw new Error('over-cap binding edit was not rejected: ' + JSON.stringify(overCapacity))
+if (JSON.parse(readFileSync(stateFile, 'utf8')).bindings.length !== 201) throw new Error('over-cap edit changed the persisted table')
+console.log('BINDING CAPACITY GUARD OK')
+
+// --- an old client that sends both arrays keeps both halves --------------------
+await capacityHost.call('apply', {
+  format: 'unified',
+  bindings: [
+    { id: 'seed-w', workspace: '/seed', model: '', profile: 'p' },
+    { id: 'seed-m', workspace: '', model: 'seed-model', profile: 'p' },
+  ],
+})
+const dualApply = await capacityHost.call('apply', {
+  workspaceBindings: [{ id: 'legacy-w', path: '/legacy', profile: 'p' }],
+  bindings: [{ id: 'legacy-m', model: 'legacy-model', profile: 'p' }],
+})
+if (!dualApply.ok) throw new Error('dual legacy apply failed: ' + JSON.stringify(dualApply.error))
+const dualIds = dualApply.value.bindings.map((row) => row.id)
+if (!dualIds.includes('legacy-w') || !dualIds.includes('legacy-m')) throw new Error('dual legacy apply lost a half: ' + JSON.stringify(dualIds))
+if (dualIds.includes('seed-w') || dualIds.includes('seed-m')) throw new Error('dual legacy apply kept replaced rows: ' + JSON.stringify(dualIds))
+console.log('LEGACY DUAL ARRAY OK', JSON.stringify(dualIds))
+
+// --- createOnly rejects a second browser that chose the same id ----------------
+const createProfile = { id: 'race', label: 'Race', sections: { mode: 'all', names: [], replace: {} }, contexts: { mode: 'all', names: [], replace: {} }, skills: { mode: 'all', names: [], replace: {} }, tools: { mode: 'all', names: [], replace: {} }, prompt: { prefix: '', suffix: '' } }
+const firstCreate = await capacityHost.call('save-profile', { profile: createProfile, createOnly: true })
+if (!firstCreate.ok) throw new Error('first create failed: ' + JSON.stringify(firstCreate.error))
+const secondCreate = await capacityHost.call('save-profile', { profile: { ...createProfile, label: 'Race 2' }, createOnly: true })
+if (secondCreate.ok !== false || !/already exists/.test(secondCreate.error.message)) throw new Error('createOnly did not reject a duplicate id: ' + JSON.stringify(secondCreate))
+if (JSON.parse(readFileSync(stateFile, 'utf8')).profiles.race.label !== 'Race') throw new Error('createOnly overwrote the first profile')
+console.log('CREATE ONLY OK')
+
+// --- an offline session keeps its saved workspace on a model switch ------------
+writeFileSync(stateFile, JSON.stringify({
+  version: 5,
+  defaultProfile: 'default',
+  profiles: {
+    default: { id: 'default', label: 'Default' },
+    other: { id: 'other', label: 'Other' },
+  },
+  bindings: [{ id: 'b1', workspace: '/saved', model: 'm*', profile: 'other' }],
+  sessions: { s1: { profile: 'other', mode: 'auto', model: 'm1', workspace: '/saved', at: 1 } },
+}))
+const offlineHost = makeHostCtx()
+apply(offlineHost.ctx)
+const offlineSwitch = await offlineHost.call('sync-selection', { session: 's1', selection: { model: 'm2' } })
+if (!offlineSwitch.ok) throw new Error('offline model switch failed: ' + JSON.stringify(offlineSwitch.error))
+if (offlineSwitch.value.resolved !== 'other') throw new Error('offline model switch fell back to ' + offlineSwitch.value.resolved)
+if (offlineSwitch.value.workspace !== '/saved') throw new Error('offline model switch lost its workspace: ' + offlineSwitch.value.workspace)
+const offlineFile = JSON.parse(readFileSync(stateFile, 'utf8'))
+if (offlineFile.sessions.s1.workspace !== '/saved') throw new Error('offline model switch erased the saved workspace')
+console.log('OFFLINE WORKSPACE REPIN OK')

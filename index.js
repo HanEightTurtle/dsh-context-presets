@@ -3,8 +3,9 @@
 // A profile is one complete recipe for a request: which sections, runtime
 // contexts and tool schemas are kept, which are removed, which texts are
 // replaced, plus an optional persona prefix/suffix. On every model step the
-// profile is resolved for the session (manual override -> workspace binding ->
-// model binding -> default) and applied in the system-prompt waterfall.
+// profile is resolved for the session (manual override -> the first matching
+// row of the merged workspace/model binding table -> default) and applied in the
+// system-prompt waterfall.
 //
 // Captures are diagnostic only. The waterfall stages the assembly it just
 // produced (one object, no measurement) and materializes a catalog row set only
@@ -16,19 +17,25 @@ import { dirname, join, resolve as resolvePath } from 'node:path'
 
 export const name = 'context-presets'
 export const inject = ['tools', 'systemPrompt', 'webServer']
-export const version = '0.3.1'
+export const version = '0.4.0'
 
 const RPC_PATH = '/context-presets-rpc'
 // state.json and catalog.json are the only documents that outlive the process,
 // so they are the only two that carry a format version.
-const STATE_VERSION = 3
+const STATE_VERSION = 5
 const CATALOG_VERSION = 1
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 const MAX_TEXT = 200000
 const MAX_NAMES = 200
 const MAX_REPLACE = 200
 const MAX_PROFILES = 100
-const MAX_BINDINGS = 200
+// v3 kept up to MAX_BINDINGS workspace rows and MAX_BINDINGS model rows in two
+// arrays, so the merged table must accept their sum instead of silently
+// dropping the second array during migration.
+const MAX_BINDINGS = 400
+// A hard safety cap for reading a hand-edited or foreign document. It is not a
+// user-facing limit: a normal edit above MAX_BINDINGS is rejected explicitly.
+const MAX_BINDINGS_LOAD = 1000
 const MAX_WORKSPACE_PATH = 2000
 const MAX_SESSION_ENTRIES = 60
 const MAX_SESSION_ID = 200
@@ -45,6 +52,7 @@ const SKILLS_TTL_MS = 30000
 // catalog written by an older process forever.
 const INVENTORY_TTL_MS = 30000
 const RISK_CONTEXTS = new Set(['working-directory:current', 'sandbox:policy', 'approval:policy'])
+const PROFILE_CHANNELS = ['sections', 'contexts', 'skills', 'tools']
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 
@@ -84,6 +92,27 @@ const readSelection = (agent) => {
     if (agent && agent.model && typeof agent.model.current === 'function') return agent.model.current()
   } catch (error) { /* model service is optional */ }
   return null
+}
+
+const usableSelection = (selection) => isObject(selection) && typeof selection.model === 'string' && selection.model.length > 0
+  ? selection
+  : null
+
+/** The model a session last resolved, used when no live agent/registry exists. */
+const storedSelection = (entry) => isObject(entry) && typeof entry.model === 'string' && entry.model.length > 0
+  ? { model: entry.model, provider: typeof entry.provider === 'string' ? entry.provider : undefined }
+  : null
+
+/**
+ * Stable identity for a copied event prefix. Message ids are the strongest
+ * witness: a fork seed copies the source events verbatim, so the same id at the
+ * same position proves the prefix came from that session.
+ */
+function eventSignature(events) {
+  return events.map((event) => {
+    if (event && typeof event.id === 'string' && event.id.length > 0) return event.id
+    return String(event && event.type) + ':' + String(event && event.seq) + ':' + String(event && event.time)
+  }).join('|')
 }
 
 function hasHumanMessages(messages) {
@@ -147,11 +176,31 @@ function interpolate(text, variables) {
   })
 }
 
+// MCP entries carry their server in the registered name, not in the host's
+// provenance API. Derive it once so sections, contexts and tools from the same
+// server share a group instead of piling every MCP entry into one bucket.
+function mcpServerOf(channel, name) {
+  if (channel === 'tools') {
+    if (!name.startsWith('mcp__')) return ''
+    const rest = name.slice(5)
+    const end = rest.indexOf('__')
+    return end > 0 ? rest.slice(0, end) : (rest.split('_')[0] || 'mcp')
+  }
+  if (name.startsWith('mcp:')) {
+    const rest = name.slice(4)
+    const end = rest.indexOf(':')
+    return end >= 0 ? rest.slice(0, end) : rest
+  }
+  if (name === 'mcp-resource-servers') return 'resource-servers'
+  return ''
+}
+
 function groupOf(channel, name) {
   if (channel === 'messages') return name
   if (channel === 'skills') return 'skills'
+  const server = mcpServerOf(channel, name)
+  if (server.length > 0) return server
   if (channel === 'tools') {
-    if (name.startsWith('mcp__')) return 'mcp'
     const head = name.split('_')[0]
     return head.length > 0 ? head : 'core'
   }
@@ -186,15 +235,12 @@ function originOf(channel, name) {
   if (channel === 'messages') return { origin: 'message', provider: name }
   if (channel === 'skills') return { origin: 'skill', provider: 'skill catalog' }
   if (channel === 'tools') {
-    if (name.startsWith('mcp__')) {
-      const rest = name.slice(5)
-      const end = rest.indexOf('__')
-      return { origin: 'mcp', provider: end > 0 ? rest.slice(0, end) : rest.split('_')[0] }
-    }
+    const server = mcpServerOf(channel, name)
+    if (server.length > 0) return { origin: 'mcp', provider: server }
     return { origin: 'builtin', provider: 'host' }
   }
-  if (name.startsWith('mcp:')) return { origin: 'mcp', provider: name.slice(4) }
-  if (name === 'mcp-resource-servers') return { origin: 'mcp', provider: 'mcp' }
+  const server = mcpServerOf(channel, name)
+  if (server.length > 0) return { origin: 'mcp', provider: server }
   const head = name.split(':')[0]
   return HOST_NAMESPACES.has(head) ? { origin: 'builtin', provider: 'host' } : { origin: 'plugin', provider: head || 'plugin' }
 }
@@ -217,6 +263,10 @@ function messageRows(decision, step) {
   for (const message of list) {
     const source = message && message.source
     if (!source || typeof source.kind !== 'string') continue
+    // A prompt is user content, not a session injection. Keeping it here both
+    // mislabels it in the "会话注入" channel and copies conversation text into
+    // the global catalog, where it can surface under another session.
+    if (source.kind === 'user' || source.kind === 'assistant') continue
     const text = messageText(message)
     if (text.trim().length === 0) continue
     rows.push({
@@ -303,7 +353,246 @@ function normalizeProfile(raw, fallbackId) {
     if (typeof raw.prompt.prefix === 'string') profile.prompt.prefix = clampText(raw.prompt.prefix)
     if (typeof raw.prompt.suffix === 'string') profile.prompt.suffix = clampText(raw.prompt.suffix)
   }
+  const own = normalizeOwn(raw.own)
+  if (own !== null) profile.own = own
+  // v5 records the tree edge explicitly so a legacy root whose id merely looks
+  // like "codex-2" cannot be mistaken for a branch of "codex" on a later load.
+  if (Object.prototype.hasOwnProperty.call(raw, 'parentId')) {
+    const parentId = typeof raw.parentId === 'string' ? raw.parentId.trim() : ''
+    profile.parentId = parentId.length > 0 && parentId !== id && parentId.length <= 200 ? parentId : null
+  }
   return profile
+}
+
+/** Empty branch-owned entry set. Only parent-disabled entries can appear here. */
+function emptyOwn() {
+  const own = {}
+  for (const channel of PROFILE_CHANNELS) own[channel] = []
+  return own
+}
+
+function normalizeOwn(raw) {
+  if (!isObject(raw)) return null
+  const own = emptyOwn()
+  for (const channel of PROFILE_CHANNELS) {
+    const names = Array.isArray(raw[channel]) ? raw[channel] : []
+    const seen = new Set()
+    for (const name of names) {
+      if (typeof name !== 'string') continue
+      const trimmed = name.trim()
+      if (trimmed.length === 0 || trimmed.length > 200 || seen.has(trimmed)) continue
+      seen.add(trimmed)
+      own[channel].push(trimmed)
+      if (own[channel].length >= MAX_NAMES) break
+    }
+  }
+  return own
+}
+
+/** Parent is the longest existing profile id followed by one numeric segment. */
+function profileParentId(id, ids) {
+  let parent = null
+  if (typeof id !== 'string') return null
+  for (const candidate of ids) {
+    if (candidate === id || !id.startsWith(candidate + '-')) continue
+    const rest = id.slice(candidate.length + 1)
+    if (!/^\d+$/.test(rest)) continue
+    if (parent === null || candidate.length > parent.length) parent = candidate
+  }
+  return parent
+}
+
+/**
+ * The persisted tree edge. v5 stores `parentId` directly; older documents fall
+ * back to the id convention (only v4 is migrated that way, see normalizeState).
+ * A missing parent resolves to null so a deleted parent cannot keep a branch
+ * dangling.
+ */
+function profileParentOf(profiles, id) {
+  const profile = isObject(profiles) ? profiles[id] : null
+  if (!isObject(profile)) return null
+  if (Object.prototype.hasOwnProperty.call(profile, 'parentId')) {
+    return typeof profile.parentId === 'string' && profile.parentId.length > 0
+      && profile.parentId !== id && isObject(profiles[profile.parentId])
+      ? profile.parentId
+      : null
+  }
+  return profileParentId(id, Object.keys(profiles))
+}
+
+/** Every profile id in the subtree rooted at `rootId`, root included. */
+function profileSubtreeIds(profiles, rootId) {
+  const ids = new Set(Object.keys(profiles))
+  if (!ids.has(rootId)) return []
+  const result = []
+  for (const id of ids) {
+    let cursor = id
+    const seen = new Set()
+    while (typeof cursor === 'string' && ids.has(cursor) && !seen.has(cursor)) {
+      seen.add(cursor)
+      if (cursor === rootId) {
+        result.push(id)
+        break
+      }
+      cursor = profileParentOf(profiles, cursor)
+    }
+  }
+  return result
+}
+
+function profileDepth(id, ids, seen = new Set()) {
+  if (seen.has(id)) return 0
+  const parent = profileParentId(id, ids)
+  if (parent === null) return 0
+  seen.add(id)
+  return 1 + profileDepth(parent, ids, seen)
+}
+
+/** Depth through the persisted edge, not the id convention. */
+function profileTreeDepth(profiles, id, seen = new Set()) {
+  if (seen.has(id)) return 0
+  const parent = profileParentOf(profiles, id)
+  if (parent === null) return 0
+  seen.add(id)
+  return 1 + profileTreeDepth(profiles, parent, seen)
+}
+
+/**
+ * Re-apply the inheritance contract to every descendant after an ancestor was
+ * written. effectiveProfile() only filters stale ownership at read time; without
+ * this pass the stored `own` and replacement come back the next time an
+ * ancestor disables that entry (or when no reload happens between edits).
+ */
+function renormalizeDescendants(state, rootId) {
+  if (!isObject(state.profiles[rootId])) return
+  const descendants = profileSubtreeIds(state.profiles, rootId)
+    .filter((id) => id !== rootId)
+    .sort((left, right) => profileTreeDepth(state.profiles, left) - profileTreeDepth(state.profiles, right))
+  for (const id of descendants) {
+    const profile = state.profiles[id]
+    if (!isObject(profile)) continue
+    const parentId = profileParentOf(state.profiles, id)
+    if (parentId === null) {
+      delete profile.own
+      profile.parentId = null
+      continue
+    }
+    if (!isObject(profile.own)) profile.own = deriveOwn(effectiveProfile(state, parentId), profile)
+    state.profiles[id] = normalizeBranchProfile(state, profile, parentId)
+  }
+}
+
+/**
+ * Effective branch channel: the parent controls every entry it enables or
+ * rewrites; a branch can only enable or rewrite entries the parent disables.
+ */
+function mergeBranchChannel(parentChannel, branchChannel, ownNames) {
+  const parent = normalizeChannel(parentChannel)
+  const branch = normalizeChannel(branchChannel)
+  const parentNames = parent.mode === 'except' ? parent.names : []
+  const own = new Set(Array.isArray(ownNames) ? ownNames : [])
+  const names = []
+  const replace = {}
+  for (const [name, text] of Object.entries(parent.replace)) {
+    if (!parentNames.includes(name)) replace[name] = text
+  }
+  for (const name of parentNames) {
+    if (!own.has(name)) {
+      names.push(name)
+      continue
+    }
+    const ownText = branch.replace[name]
+    if (typeof ownText === 'string') replace[name] = ownText
+  }
+  return { mode: names.length > 0 ? 'except' : 'all', names, replace }
+}
+
+function filterOwn(parent, rawOwn) {
+  const own = emptyOwn()
+  const candidate = normalizeOwn(rawOwn) || emptyOwn()
+  for (const channel of PROFILE_CHANNELS) {
+    const parentNames = isObject(parent[channel]) && parent[channel].mode === 'except' ? parent[channel].names : []
+    for (const name of candidate[channel]) {
+      if (parentNames.includes(name)) own[channel].push(name)
+    }
+  }
+  return own
+}
+
+function effectiveProfile(state, id, seen = new Set()) {
+  const stored = state && state.profiles ? state.profiles[id] : null
+  if (!stored) return null
+  if (seen.has(id)) {
+    const root = { ...stored, parentId: null }
+    delete root.own
+    return root
+  }
+  const parentId = profileParentOf(state.profiles, id)
+  if (parentId === null) {
+    const root = { ...stored, parentId: null }
+    delete root.own
+    return root
+  }
+  const parent = effectiveProfile(state, parentId, new Set([...seen, id]))
+  if (!parent) {
+    const root = { ...stored, parentId: null }
+    delete root.own
+    return root
+  }
+  const own = filterOwn(parent, stored.own)
+  return {
+    ...stored,
+    parentId,
+    own,
+    sections: mergeBranchChannel(parent.sections, stored.sections, own.sections),
+    contexts: mergeBranchChannel(parent.contexts, stored.contexts, own.contexts),
+    skills: mergeBranchChannel(parent.skills, stored.skills, own.skills),
+    tools: mergeBranchChannel(parent.tools, stored.tools, own.tools),
+  }
+}
+
+function deriveOwn(parent, stored) {
+  const own = emptyOwn()
+  for (const channel of PROFILE_CHANNELS) {
+    const parentChannel = parent ? parent[channel] : null
+    const parentNames = isObject(parentChannel) && parentChannel.mode === 'except' ? parentChannel.names : []
+    const branchChannel = stored[channel]
+    const branchNames = isObject(branchChannel) && branchChannel.mode === 'except' ? branchChannel.names : []
+    const branchReplace = isObject(branchChannel) && isObject(branchChannel.replace) ? branchChannel.replace : {}
+    for (const name of parentNames) {
+      const enabled = !isObject(branchChannel) || branchChannel.mode !== 'except' || !branchNames.includes(name)
+      const replaced = typeof branchReplace[name] === 'string'
+      if (enabled || replaced) own[channel].push(name)
+      if (own[channel].length >= MAX_NAMES) break
+    }
+  }
+  return own
+}
+
+/** Store a branch as its effective config plus the entries it owns. */
+function normalizeBranchProfile(state, submitted, parentId) {
+  const parent = effectiveProfile(state, parentId)
+  if (!parent) return submitted
+  const own = filterOwn(parent, submitted.own)
+  const result = { ...submitted, parentId, own }
+  for (const channel of PROFILE_CHANNELS) {
+    result[channel] = mergeBranchChannel(parent[channel], submitted[channel], own[channel])
+  }
+  return result
+}
+
+/**
+ * The parent a submitted profile should get. Existing profiles keep their
+ * stored edge; a new profile becomes a branch only when it carries `own`. That
+ * marker keeps a 0.3 client (or an imported root) from turning a root id such
+ * as "codex-2" into a branch of "codex".
+ */
+function parentForSubmission(state, profile, ids) {
+  const existing = state.profiles[profile.id]
+  if (isObject(existing)) return profileParentOf(state.profiles, profile.id)
+  if (!isObject(profile.own)) return null
+  const parentId = profileParentId(profile.id, ids)
+  return parentId !== null && isObject(state.profiles[parentId]) ? parentId : null
 }
 
 const EMPTY_TOTALS = { sections: 0, contexts: 0, tools: 0, skills: 0, messages: 0, all: 0 }
@@ -323,45 +612,143 @@ function normalizeCapture(raw) {
   return capture
 }
 
-function normalizeBindings(raw, profiles) {
-  const bindings = []
-  if (!Array.isArray(raw)) return bindings
-  for (const binding of raw) {
-    if (!isObject(binding)) continue
-    const model = typeof binding.model === 'string' && binding.model.trim().length > 0 ? binding.model.trim().slice(0, 500) : '*'
-    const profile = typeof binding.profile === 'string' ? binding.profile.trim() : ''
-    if (profile.length === 0 || !profiles[profile]) continue
-    bindings.push({
-      id: typeof binding.id === 'string' && binding.id.length > 0 ? binding.id : 'b' + Math.random().toString(36).slice(2, 10),
-      model,
-      profile,
-    })
-    if (bindings.length >= MAX_BINDINGS) break
-  }
-  return bindings
+function normalizeBindingModel(value) {
+  if (typeof value !== 'string') return ''
+  const model = value.trim()
+  return model.length > 0 ? model.slice(0, 500) : ''
 }
 
-function normalizeWorkspaceBindings(raw, profiles) {
+/** Rows touching both workspace and model are the specific ones. */
+function bindingRank(binding) {
+  return binding.workspace.length > 0 && binding.model.length > 0 ? 2 : 1
+}
+
+/**
+ * Single-field rows are fallbacks, so they render and resolve after every
+ * both-field row while keeping their relative order. The sort is stable.
+ */
+function orderBindings(bindings) {
+  return bindings.slice().sort((left, right) => bindingRank(right) - bindingRank(left))
+}
+
+function normalizeBinding(raw, profiles, usedIds) {
+  if (!isObject(raw)) return null
+  const workspace = normalizeWorkspacePath(
+    typeof raw.workspace === 'string' ? raw.workspace : (typeof raw.path === 'string' ? raw.path : ''),
+  )
+  const model = normalizeBindingModel(raw.model)
+  if (workspace.length === 0 && model.length === 0) return null
+  const profile = typeof raw.profile === 'string' ? raw.profile.trim() : ''
+  if (profile.length === 0 || !profiles[profile]) return null
+  let id = typeof raw.id === 'string' && raw.id.length > 0 ? raw.id : 'b' + Math.random().toString(36).slice(2, 10)
+  if (usedIds.has(id)) id = 'b' + Math.random().toString(36).slice(2, 10)
+  usedIds.add(id)
+  return { id, workspace, model, profile }
+}
+
+function normalizeBindings(raw, profiles, limit = MAX_BINDINGS) {
   const bindings = []
-  if (!Array.isArray(raw)) return bindings
+  // `dropped` counts valid rows that did not fit. User edits turn that into an
+  // error; loading a document only warns, so a foreign file is never rewritten
+  // with rows the user never chose to delete.
+  let dropped = 0
+  if (!Array.isArray(raw)) return { bindings, dropped }
+  const usedIds = new Set()
   const seen = new Set()
-  for (const binding of raw) {
-    if (!isObject(binding)) continue
-    const path = normalizeWorkspacePath(binding.path)
-    if (path.length === 0) continue
-    const key = workspacePathKey(path)
+  for (const row of raw) {
+    const binding = normalizeBinding(row, profiles, usedIds)
+    if (binding === null) continue
+    // A duplicate workspace/model pair can never be reached because the first
+    // one matches; the old workspace table deduped by path, so keep that shape.
+    const key = workspacePathKey(binding.workspace) + '\u0000' + binding.model
     if (seen.has(key)) continue
-    const profile = typeof binding.profile === 'string' ? binding.profile.trim() : ''
-    if (profile.length === 0 || !profiles[profile]) continue
     seen.add(key)
-    bindings.push({
-      id: typeof binding.id === 'string' && binding.id.length > 0 ? binding.id : 'w' + Math.random().toString(36).slice(2, 10),
-      path,
-      profile,
-    })
-    if (bindings.length >= MAX_BINDINGS) break
+    if (bindings.length >= limit) {
+      dropped += 1
+      continue
+    }
+    bindings.push(binding)
   }
-  return bindings
+  return { bindings: orderBindings(bindings), dropped }
+}
+
+/** v3 and older kept workspace and model bindings in two arrays. */
+function rawBindingsOf(raw) {
+  if (!isObject(raw)) return []
+  const version = Number(raw.version)
+  if (Number.isFinite(version) && version >= STATE_VERSION) return Array.isArray(raw.bindings) ? raw.bindings : []
+  const list = []
+  if (Array.isArray(raw.workspaceBindings)) {
+    for (const row of raw.workspaceBindings) {
+      if (!isObject(row)) continue
+      list.push({ ...row, workspace: typeof row.path === 'string' ? row.path : '' })
+    }
+  }
+  if (Array.isArray(raw.bindings)) {
+    for (const row of raw.bindings) {
+      if (!isObject(row)) continue
+      // v3 model bindings defaulted a missing/blank model to "*". Preserve
+      // that when they are folded into the merged table.
+      if ((typeof row.workspace !== 'string' || row.workspace.trim().length === 0)
+        && (typeof row.model !== 'string' || row.model.trim().length === 0)) {
+        list.push({ ...row, model: '*' })
+      } else {
+        list.push(row)
+      }
+    }
+  }
+  return list
+}
+
+function modelCovers(earlier, later) {
+  if (!earlier) return true
+  if (!later) return earlier === '*'
+  if (earlier === '*' || earlier === later) return true
+  if (earlier.endsWith('*')) return later.startsWith(earlier.slice(0, -1))
+  return false
+}
+
+function workspaceCovers(earlier, later) {
+  if (!earlier) return true
+  if (!later) return false
+  return workspacePathKey(earlier) === workspacePathKey(later)
+}
+
+/**
+ * A row is unreachable when an earlier row matches every session this row
+ * matches. The panel dims these rows so a shadowed fallback is visible instead
+ * of silently doing nothing.
+ */
+function bindingShadowed(bindings, index) {
+  const later = bindings[index]
+  if (!isObject(later)) return false
+  for (let at = 0; at < index; at += 1) {
+    const earlier = bindings[at]
+    if (!isObject(earlier)) continue
+    if (!workspaceCovers(earlier.workspace, later.workspace)) continue
+    if (!modelCovers(earlier.model, later.model)) continue
+    return true
+  }
+  return false
+}
+
+function modelMatches(pattern, model) {
+  if (typeof pattern !== 'string' || pattern.length === 0 || pattern === '*') return true
+  if (typeof model !== 'string' || model.length === 0) return false
+  if (pattern.endsWith('*')) return model.startsWith(pattern.slice(0, -1))
+  return pattern === model
+}
+
+/** One row matches when every field it fills matches the session. */
+function bindingMatches(binding, selection, workspacePath) {
+  if (!isObject(binding)) return false
+  const workspace = typeof binding.workspace === 'string' ? binding.workspace : ''
+  const model = typeof binding.model === 'string' ? binding.model : ''
+  if (workspace.length > 0) {
+    const key = workspacePathKey(workspacePath)
+    if (key.length === 0 || key !== workspacePathKey(workspace)) return false
+  }
+  return model.length === 0 || modelMatches(model, isObject(selection) ? selection.model : '')
 }
 
 /** One retention policy for the pinned-session map. */
@@ -373,7 +760,7 @@ function trimSessions(state) {
 }
 
 function normalizeState(raw) {
-  const state = { version: STATE_VERSION, defaultProfile: 'default', profiles: {}, bindings: [], workspaceBindings: [], sessions: {} }
+  const state = { version: STATE_VERSION, defaultProfile: 'default', profiles: {}, bindings: [], sessions: {} }
   // Refuse a state document from a newer plugin instead of silently coercing it
   // back to this format on the next write.
   const version = isObject(raw) ? Number(raw.version) : NaN
@@ -391,11 +778,63 @@ function normalizeState(raw) {
   if (Object.keys(state.profiles).length === 0) {
     state.profiles.default = emptyProfile('default', 'Default')
   }
-  if (isObject(raw) && Array.isArray(raw.bindings)) {
-    state.bindings = normalizeBindings(raw.bindings, state.profiles)
+  // Resolve the tree before normalizing branches. v5 stores parentId
+  // explicitly; only v4 used the id convention for full branch configs, and
+  // its profiles are reduced to an `own` delta. v1-v3 had no branches at all,
+  // so a legacy root such as "codex-2" must stay a root instead of being
+  // merged into "codex" on upgrade.
+  const profileIds = Object.keys(state.profiles)
+  const inferBranches = Number.isFinite(version) && Math.floor(version) === 4
+  const parentById = new Map()
+  for (const id of profileIds) {
+    const profile = state.profiles[id]
+    let parentId = null
+    if (Object.prototype.hasOwnProperty.call(profile, 'parentId')) {
+      parentId = typeof profile.parentId === 'string' && profile.parentId.length > 0
+        && profile.parentId !== id && isObject(state.profiles[profile.parentId])
+        ? profile.parentId
+        : null
+    } else if (inferBranches || isObject(profile.own)) {
+      // v4 stored full branch configs without `own`; a pre-release v5 build
+      // wrote `own` before parentId existed. Both can still be inferred from id.
+      parentId = profileParentId(id, profileIds)
+    }
+    parentById.set(id, parentId)
   }
-  if (isObject(raw) && Array.isArray(raw.workspaceBindings)) {
-    state.workspaceBindings = normalizeWorkspaceBindings(raw.workspaceBindings, state.profiles)
+  const depthById = new Map()
+  const depthOf = (id, seen = new Set()) => {
+    if (depthById.has(id)) return depthById.get(id)
+    if (seen.has(id)) return 0
+    const parentId = parentById.get(id) || null
+    if (parentId === null) return 0
+    seen.add(id)
+    const depth = 1 + depthOf(parentId, seen)
+    depthById.set(id, depth)
+    return depth
+  }
+  // Write every edge first: effectiveProfile() reads parentId, so a child must
+  // never observe an ancestor that has not recorded its own edge yet.
+  for (const id of profileIds) state.profiles[id].parentId = parentById.get(id) || null
+  const orderedProfiles = profileIds.slice().sort((left, right) => depthOf(left) - depthOf(right))
+  for (const id of orderedProfiles) {
+    const profile = state.profiles[id]
+    const parentId = parentById.get(id) || null
+    if (parentId === null) {
+      delete profile.own
+      continue
+    }
+    if (!isObject(profile.own)) profile.own = deriveOwn(effectiveProfile(state, parentId), profile)
+    state.profiles[id] = normalizeBranchProfile(state, profile, parentId)
+  }
+  if (isObject(raw) && (Array.isArray(raw.bindings) || Array.isArray(raw.workspaceBindings))) {
+    // Load beyond the user-facing cap so a valid v3 document (200 workspace +
+    // 200 model rows) is not truncated. A later edit above the cap is rejected
+    // explicitly instead of being persisted short.
+    const normalized = normalizeBindings(rawBindingsOf(raw), state.profiles, MAX_BINDINGS_LOAD)
+    state.bindings = normalized.bindings
+    if (normalized.dropped > 0) {
+      console.warn('[context-presets] state has ' + normalized.dropped + ' binding rows beyond the load limit; keeping the first ' + MAX_BINDINGS_LOAD)
+    }
   }
   if (isObject(raw) && isObject(raw.sessions)) {
     for (const [sessionId, value] of Object.entries(raw.sessions)) {
@@ -407,13 +846,13 @@ function normalizeState(raw) {
       const entry = { profile: value.profile, mode: value.mode === 'manual' ? 'manual' : 'auto', at: Number.isFinite(value.at) ? value.at : Date.now() }
       if (typeof value.provider === 'string' && value.provider.length > 0) entry.provider = value.provider.slice(0, 200)
       if (typeof value.model === 'string' && value.model.length > 0) entry.model = value.model.slice(0, 500)
+      if (typeof value.workspace === 'string' && value.workspace.length > 0) entry.workspace = normalizeWorkspacePath(value.workspace)
       state.sessions[sessionId] = entry
     }
   }
   if (typeof raw?.defaultProfile === 'string' && state.profiles[raw.defaultProfile]) state.defaultProfile = raw.defaultProfile
   else state.defaultProfile = Object.keys(state.profiles)[0]
   for (const binding of state.bindings) if (!state.profiles[binding.profile]) binding.profile = state.defaultProfile
-  for (const binding of state.workspaceBindings) if (!state.profiles[binding.profile]) binding.profile = state.defaultProfile
   for (const [sessionId, value] of Object.entries(state.sessions)) {
     if (value.profile !== 'auto' && !state.profiles[value.profile]) delete state.sessions[sessionId]
   }
@@ -500,7 +939,83 @@ function dataHome() {
   return join(homedir(), '.dsh')
 }
 
-const statePath = () => join(dataHome(), 'context-presets', 'state.json')
+// Persisted plugin state lives beside the other DSH storages. Older releases
+// wrote directly under $DSH_HOME/context-presets; that path is still read once
+// and migrated on the next write, but never written again.
+const storageRoot = () => join(dataHome(), 'storages', name)
+const legacyRoot = () => join(dataHome(), 'context-presets')
+const statePath = () => join(storageRoot(), 'state.json')
+const legacyStatePath = () => join(legacyRoot(), 'state.json')
+const catalogPath = () => join(storageRoot(), 'catalog.json')
+const legacyCatalogPath = () => join(legacyRoot(), 'catalog.json')
+
+async function readStorageFileInfo(primary, legacy) {
+  try {
+    return { text: await readFile(primary, 'utf8'), path: primary }
+  } catch (error) {
+    if (!error || error.code !== 'ENOENT' || typeof legacy !== 'string') throw error
+    try {
+      return { text: await readFile(legacy, 'utf8'), path: legacy }
+    } catch (fallback) {
+      if (fallback && fallback.code === 'ENOENT') return null
+      throw fallback
+    }
+  }
+}
+
+async function statStorageFile(paths) {
+  for (const path of paths) {
+    try {
+      return { path, info: await stat(path) }
+    } catch (error) {
+      // A missing file is the only condition that may fall through to the
+      // legacy path. Every other failure (EACCES, EIO) must be reported: the
+      // caller then refuses to replace an unreadable state with defaults.
+      if (!error || error.code === 'ENOENT') continue
+      console.warn('[context-presets] state stat failed', error)
+      return { error }
+    }
+  }
+  return null
+}
+
+/**
+ * Keep the migrated copy under a different name instead of deleting it. This
+ * avoids leaving a stale one-line catalog.json that looks like the live file.
+ */
+async function retireLegacyFile(path) {
+  try {
+    await rename(path, path + '.migrated')
+  } catch (error) {
+    if (error && error.code !== 'ENOENT') console.warn('[context-presets] legacy file cleanup failed', error)
+  }
+}
+
+/**
+ * Once the storage copies exist, the old $DSH_HOME/context-presets files are
+ * stale. State is only retired after the primary parsed successfully: an
+ * unreadable primary must not make the last readable copy disappear.
+ */
+async function retireLegacyStorage(store) {
+  if (store && store.primaryValid === true) {
+    try {
+      const [primary, legacy] = await Promise.all([stat(statePath()), stat(legacyStatePath())])
+      // A newer legacy file means a downgrade wrote there; keep it recoverable
+      // instead of deleting the newer copy just because the storage path exists.
+      if (legacy.mtimeMs <= primary.mtimeMs) {
+        await retireLegacyFile(legacyStatePath())
+        await retireLegacyFile(legacyStatePath() + '.bak')
+      } else {
+        console.warn('[context-presets] legacy state.json is newer than storages; leaving it in place')
+      }
+    } catch (error) { /* no authoritative state yet */ }
+  }
+  try {
+    const [primary, legacy] = await Promise.all([stat(catalogPath()), stat(legacyCatalogPath())])
+    if (legacy.mtimeMs <= primary.mtimeMs) await retireLegacyFile(legacyCatalogPath())
+    else console.warn('[context-presets] legacy catalog.json is newer than storages; leaving it in place')
+  } catch (error) { /* no authoritative catalog yet */ }
+}
 const LOCK_STALE_MS = 10000
 const LOCK_ATTEMPTS = 12
 
@@ -512,6 +1027,14 @@ class Store {
     this.chain = Promise.resolve()
     this.stamp = null
     this.futureVersion = false
+    this.fromLegacy = false
+    // Set when state.json exists but could not be stat'ed, read or parsed.
+    // Every write is refused until a later refresh succeeds, so a transient
+    // read failure can never be replaced by an in-memory default state.
+    this.loadFailed = false
+    // True only when the authoritative storage copy (not the legacy path) was
+    // parsed this session. retireLegacyStorage() depends on it.
+    this.primaryValid = false
     this.rev = 0
     // A session's workspace never changes, and resolving it through the
     // workspace registry costs a realpath; keep the successful answer.
@@ -546,14 +1069,22 @@ class Store {
    * keeps one instance from replacing the other's edits with stale memory.
    */
   async refresh() {
-    const path = statePath()
-    let info = null
-    try {
-      info = await stat(path)
-    } catch (error) {
-      if (error && error.code !== 'ENOENT') console.warn('[context-presets] state stat failed', error)
+    const found = await statStorageFile([statePath(), legacyStatePath()])
+    if (found === null) {
+      this.stamp = null
+      this.loadFailed = false
+      this.primaryValid = false
+      if (this.state === null) {
+        this.state = normalizeState(null)
+        this.bump()
+      }
+      return
     }
-    if (info === null) {
+    if (found.error) {
+      // The file may exist but cannot be inspected. Keep the last good state
+      // (or a read-only default) and refuse to write until it is readable.
+      this.loadFailed = true
+      this.primaryValid = false
       this.stamp = null
       if (this.state === null) {
         this.state = normalizeState(null)
@@ -561,20 +1092,45 @@ class Store {
       }
       return
     }
-    const stamp = info.mtimeMs + ':' + info.size
-    if (this.state !== null && this.stamp === stamp) return
-    let raw = null
+    const stamp = found.path + ':' + found.info.mtimeMs + ':' + found.info.size
+    if (this.state !== null && !this.loadFailed && this.stamp === stamp) return
+    let raw
     try {
-      raw = JSON.parse(await readFile(path, 'utf8'))
+      // Read the exact path that was stat'ed. readStorageFileInfo's legacy
+      // fallback would hide which file produced the document, and a stale
+      // legacy copy must never silently replace the authoritative one.
+      raw = JSON.parse(await readFile(found.path, 'utf8'))
     } catch (error) {
       console.warn('[context-presets] state read failed', error)
-      raw = null
+      this.loadFailed = true
+      this.primaryValid = false
+      this.stamp = null
+      if (this.state === null) {
+        this.state = normalizeState(null)
+        this.bump()
+      }
+      return
     }
-    const version = isObject(raw) ? Number(raw.version) : NaN
+    if (!isObject(raw)) {
+      // A readable file that is not a state document is corruption, not an
+      // empty state. Treat it like a parse failure and never migrate it.
+      console.warn('[context-presets] state.json is not an object; refusing to overwrite it')
+      this.loadFailed = true
+      this.primaryValid = false
+      this.stamp = null
+      if (this.state === null) {
+        this.state = normalizeState(null)
+        this.bump()
+      }
+      return
+    }
+    const version = Number(raw.version)
     if (Number.isFinite(version) && version > STATE_VERSION) {
       // Never coerce a newer document back to this format on the next write.
       this.futureVersion = true
       this.stamp = stamp
+      this.primaryValid = found.path === statePath()
+      this.loadFailed = false
       console.warn('[context-presets] state.json version ' + version + ' is newer than ' + STATE_VERSION + '; refusing to overwrite it')
       if (this.state === null) {
         this.state = normalizeState(null)
@@ -583,15 +1139,21 @@ class Store {
       return
     }
     this.futureVersion = false
-    const needsMigration = isObject(raw) && (Number(raw.version) < STATE_VERSION
+    this.loadFailed = false
+    const fromLegacy = found.path !== statePath()
+    this.fromLegacy = fromLegacy
+    this.primaryValid = !fromLegacy
+    const needsMigration = fromLegacy || (Number(raw.version) < STATE_VERSION
       || Object.values(isObject(raw.sessions) ? raw.sessions : {}).some((value) => isObject(value) && isObject(value.snapshot)))
     this.state = normalizeState(raw)
     this.stamp = stamp
     this.bump()
     if (needsMigration) {
       // Rewrite an older document (frozen v1 snapshots, v2 without workspace
-      // bindings) as v3 without waiting for the next panel edit. The lock/refresh
-      // in mutate() keeps this safe when two DSH instances share the file.
+      // bindings, v3 with two binding arrays) as v5 without waiting for the next
+      // panel edit. The lock/refresh in mutate() keeps this safe when two DSH
+      // instances share the file. Only a successfully parsed document reaches
+      // this point, so a corrupt legacy file is never replaced by defaults.
       setTimeout(() => { this.mutate(() => {}).catch((error) => console.warn('[context-presets] state migration failed', error)) }, 0)
     }
   }
@@ -642,7 +1204,8 @@ class Store {
       try {
         await this.refresh()
         if (this.futureVersion) throw new Error('state.json was written by a newer dsh-context-presets; refusing to overwrite it')
-        const result = fn(this.state)
+        if (this.loadFailed) throw new Error('state.json could not be read; refusing to overwrite it')
+        const result = await fn(this.state)
         await this.persist()
         this.bump()
         return result
@@ -657,6 +1220,7 @@ class Store {
 
   async persist() {
     if (this.futureVersion) throw new Error('state.json was written by a newer dsh-context-presets; refusing to overwrite it')
+    if (this.loadFailed) throw new Error('state.json could not be read; refusing to overwrite it')
     const path = statePath()
     await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     const text = JSON.stringify(this.state, null, 2) + '\n'
@@ -668,9 +1232,15 @@ class Store {
     }
     await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 })
     await rename(temporary, path)
+    this.primaryValid = true
+    if (this.fromLegacy) {
+      this.fromLegacy = false
+      await retireLegacyFile(legacyStatePath())
+      await retireLegacyFile(legacyStatePath() + '.bak')
+    }
     try {
       const info = await stat(path)
-      this.stamp = info.mtimeMs + ':' + info.size
+      this.stamp = path + ':' + info.mtimeMs + ':' + info.size
     } catch (error) {
       this.stamp = null
     }
@@ -681,8 +1251,22 @@ class Store {
     try {
       const registry = this.ctx && this.ctx.agents ? this.ctx.agents : (typeof this.ctx.get === 'function' ? this.ctx.get('agents') : null)
       const agent = registry && typeof registry.get === 'function' ? registry.get(sessionId) : null
-      return agent && agent.session ? agent.session : null
+      if (agent && agent.session) return agent.session
     } catch (error) { /* registry is optional */ }
+    // The agent registry can be empty or scoped differently after a plugin
+    // reload; the durable session store still exposes the header (and cwd).
+    try {
+      const sessions = this.ctx && typeof this.ctx.get === 'function' ? this.ctx.get('sessions') : null
+      if (sessions && typeof sessions.get === 'function') {
+        const session = sessions.get(sessionId)
+        if (session) return session
+      }
+      if (sessions && typeof sessions.list === 'function') {
+        const session = sessions.list().find((entry) => isObject(entry)
+          && (entry.id === sessionId || (isObject(entry.header) && entry.header.id === sessionId)))
+        if (session) return session
+      }
+    } catch (error) { /* sessions are optional */ }
     return null
   }
 
@@ -694,30 +1278,40 @@ class Store {
   async workspacePathFor(sessionId, session) {
     const key = typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : ''
     if (key.length > 0 && this.workspacePaths.has(key)) return this.workspacePaths.get(key)
-    const target = isObject(session) ? session : this.sessionFor(key)
-    const header = target && isObject(target.header) ? target.header : null
-    const cwd = header && typeof header.cwd === 'string' ? header.cwd.trim() : ''
-    if (cwd.length === 0) return null
-    let path = normalizeWorkspacePath(cwd)
-    let canonical = false
     const registry = (() => {
       try { return this.ctx && typeof this.ctx.get === 'function' ? this.ctx.get('workspaceRegistry') : null } catch (error) { return null }
     })()
+    let workspaces = null
     try {
-      if (registry && typeof registry.list === 'function') {
-        // Membership survives a temporarily missing directory, and a workspace
-        // path is already canonical, so prefer the registry's own records.
-        const workspaces = registry.list()
-        const pathKey = workspacePathKey(cwd)
-        const workspace = workspaces.find((entry) => isObject(entry) && key.length > 0 && Array.isArray(entry.sessionIds) && entry.sessionIds.includes(key))
-          || workspaces.find((entry) => isObject(entry) && workspacePathKey(entry.path) === pathKey)
-        const known = workspace && typeof workspace.path === 'string' ? normalizeWorkspacePath(workspace.path) : ''
-        if (known.length > 0) {
-          path = known
-          canonical = true
-        }
-      }
+      if (registry && typeof registry.list === 'function') workspaces = registry.list()
     } catch (error) { /* registry listing is optional */ }
+    // The workspace registry indexes sessions by cwd. Trust that membership even
+    // when the live agent/session lookup is unavailable (for example right after
+    // a plugin reload), because it is the host's durable source of truth.
+    const member = Array.isArray(workspaces) && key.length > 0
+      ? workspaces.find((entry) => isObject(entry) && Array.isArray(entry.sessionIds) && entry.sessionIds.includes(key))
+      : null
+    const memberPath = member && typeof member.path === 'string' ? normalizeWorkspacePath(member.path) : ''
+    const target = isObject(session) ? session : this.sessionFor(key)
+    const header = target && isObject(target.header) ? target.header : null
+    const cwd = header && typeof header.cwd === 'string' ? header.cwd.trim() : ''
+    if (cwd.length === 0) {
+      if (memberPath.length === 0) return null
+      this.cacheWorkspacePath(key, memberPath)
+      return memberPath
+    }
+    let path = normalizeWorkspacePath(cwd)
+    let canonical = false
+    if (Array.isArray(workspaces)) {
+      const pathKey = workspacePathKey(cwd)
+      const workspace = member
+        || workspaces.find((entry) => isObject(entry) && workspacePathKey(entry.path) === pathKey)
+      const known = workspace && typeof workspace.path === 'string' ? normalizeWorkspacePath(workspace.path) : ''
+      if (known.length > 0) {
+        path = known
+        canonical = true
+      }
+    }
     try {
       if (!canonical && registry && typeof registry.resolveByPath === 'function') {
         const workspace = await registry.resolveByPath(cwd)
@@ -731,54 +1325,81 @@ class Store {
     if (path.length === 0) return null
     // Cache only a registry answer: an unregistered directory's header spelling
     // may differ from the realpath a later registration would produce.
-    if (key.length > 0 && canonical) {
-      this.workspacePaths.set(key, path)
-      if (this.workspacePaths.size > MAX_SESSION_ENTRIES * 4) this.workspacePaths.delete(this.workspacePaths.keys().next().value)
-    }
+    if (canonical) this.cacheWorkspacePath(key, path)
     return path
   }
 
-  /** The profile a workspace binding selects, or null when this directory has none. */
-  workspaceBindingFor(workspacePath) {
-    const path = normalizeWorkspacePath(workspacePath)
-    if (path.length === 0) return null
-    const key = workspacePathKey(path)
+  cacheWorkspacePath(key, path) {
+    if (typeof key !== 'string' || key.length === 0) return
+    this.workspacePaths.set(key, path)
+    if (this.workspacePaths.size > MAX_SESSION_ENTRIES * 4) this.workspacePaths.delete(this.workspacePaths.keys().next().value)
+  }
+
+  /** The first binding row matching this session, in table order. */
+  bindingFor(selection, workspacePath) {
     const state = this.state
-    const bindings = state && Array.isArray(state.workspaceBindings) ? state.workspaceBindings : []
-    const binding = bindings.find((entry) => workspacePathKey(entry.path) === key)
-    if (!binding || !state.profiles[binding.profile]) return null
-    return binding.profile
+    const bindings = state && Array.isArray(state.bindings) ? state.bindings : []
+    for (const binding of bindings) {
+      if (bindingMatches(binding, selection, workspacePath) && state.profiles[binding.profile]) return binding
+    }
+    return null
   }
 
   /**
-   * Resolution order: manual override is applied by the caller, then the
-   * workspace binding, then the provider/model binding, then the default.
+   * Resolution order: manual override is applied by the caller, then the first
+   * matching workspace/model row, then the default profile.
    */
   resolveFor(selection, workspacePath) {
-    const byWorkspace = this.workspaceBindingFor(workspacePath)
-    if (byWorkspace !== null) return byWorkspace
-    return this.resolveByBinding(selection)
-  }
-
-  /** Auto resolution for one session, including its workspace binding. */
-  async resolveAuto(sessionId, selection) {
-    await this.ready()
-    const workspacePath = await this.workspacePathFor(sessionId)
-    return this.resolveFor(selection, workspacePath)
-  }
-
-  resolveByBinding(selection) {
     const state = this.state
-    if (isObject(selection) && typeof selection.model === 'string') {
-      const model = selection.model
-      const exact = state.bindings.find((binding) => binding.model === model)
-      if (exact && state.profiles[exact.profile]) return exact.profile
-      const prefix = state.bindings.find((binding) => binding.model.length > 1 && binding.model.endsWith('*') && model.startsWith(binding.model.slice(0, -1)))
-      if (prefix && state.profiles[prefix.profile]) return prefix.profile
-      const any = state.bindings.find((binding) => binding.model === '*')
-      if (any && state.profiles[any.profile]) return any.profile
-    }
+    const binding = this.bindingFor(selection, workspacePath)
+    if (binding && state.profiles[binding.profile]) return binding.profile
     return state.defaultProfile
+  }
+
+  /**
+   * Re-resolve every auto session after a binding table edit. Without this a
+   * session pinned under the old table would keep its profile until the model
+   * changes, which made new workspace bindings look inert.
+   */
+  async rebindAutoSessions() {
+    await this.ready()
+    const paths = new Map()
+    for (const [sessionId, entry] of Object.entries(this.state.sessions)) {
+      if (!isObject(entry) || entry.mode === 'manual' || typeof entry.profile !== 'string') continue
+      const live = await this.workspacePathFor(sessionId)
+      const path = live || (typeof entry.workspace === 'string' && entry.workspace.length > 0 ? entry.workspace : null)
+      // Without a workspace the row cannot be matched correctly (or the
+      // directory is gone); leave an offline session alone instead of silently
+      // dropping it to the default because a workspace row exists.
+      if (path !== null) paths.set(sessionId, path)
+    }
+    if (paths.size === 0) return
+    let changed = false
+    for (const [sessionId, path] of paths) {
+      const entry = this.state.sessions[sessionId]
+      const selection = typeof entry.model === 'string' && entry.model.length > 0
+        ? { model: entry.model, provider: entry.provider }
+        : selectionForSession(this.ctx, sessionId)
+      const profileId = this.resolveFor(selection, path)
+      if (this.state.profiles[profileId] && (entry.profile !== profileId || entry.workspace !== path)) {
+        changed = true
+        break
+      }
+    }
+    if (!changed) return
+    await this.mutate((state) => {
+      for (const [sessionId, path] of paths) {
+        const entry = state.sessions[sessionId]
+        if (!isObject(entry) || entry.mode === 'manual' || typeof entry.profile !== 'string') continue
+        const selection = typeof entry.model === 'string' && entry.model.length > 0
+          ? { model: entry.model, provider: entry.provider }
+          : selectionForSession(this.ctx, sessionId)
+        const profileId = this.resolveFor(selection, path)
+        if (!state.profiles[profileId]) continue
+        entry.profile = profileId
+        entry.workspace = path
+      }
+    })
   }
 
   /** The live profile a session follows, or the profile a first send would resolve. */
@@ -786,10 +1407,92 @@ class Store {
     await this.ready()
     const state = this.state
     const session = typeof sessionId === 'string' && sessionId.length > 0 ? state.sessions[sessionId] : undefined
-    if (isObject(session) && typeof session.profile === 'string' && state.profiles[session.profile]) return state.profiles[session.profile]
-    const path = workspacePath === undefined ? await this.workspacePathFor(sessionId) : workspacePath
-    const id = this.resolveFor(selection, path)
-    return state.profiles[id] || state.profiles[state.defaultProfile]
+    if (isObject(session) && typeof session.profile === 'string' && state.profiles[session.profile]) {
+      return effectiveProfile(state, session.profile) || state.profiles[session.profile]
+    }
+    const currentSelection = usableSelection(selection) || storedSelection(session)
+    const path = workspacePath === undefined
+      ? (await this.workspacePathFor(sessionId) || (isObject(session) && typeof session.workspace === 'string' && session.workspace.length > 0 ? session.workspace : null))
+      : workspacePath
+    const id = this.resolveFor(currentSelection, path)
+    return effectiveProfile(state, id)
+      || effectiveProfile(state, state.defaultProfile)
+      || state.profiles[state.defaultProfile]
+  }
+
+  /**
+   * The session a fork was seeded from. Subagent forks record the parent in the
+   * header; a normal fork does not, so compare the copied event prefix with the
+   * live sessions. A unique unseeded match is the source; anything ambiguous
+   * falls back to normal binding resolution instead of guessing.
+   */
+  inferForkParent(session) {
+    if (!isObject(session) || !isObject(session.header) || session.header.isSeeded !== true) return null
+    if (session.header.origin === 'subagent') {
+      return typeof session.header.parentSession === 'string' && session.header.parentSession.length > 0
+        ? session.header.parentSession
+        : null
+    }
+    const inherited = Number(session.inheritedEventCount)
+    if (!Number.isSafeInteger(inherited) || inherited <= 0) return null
+    let childEvents
+    try { childEvents = session.snapshotEvents(0, inherited) } catch (error) { return null }
+    if (!Array.isArray(childEvents) || childEvents.length !== inherited) return null
+    const childSignature = eventSignature(childEvents)
+    const candidates = new Map()
+    const collect = (registry) => {
+      let items = []
+      try { items = registry && typeof registry.list === 'function' ? registry.list() : [] } catch (error) { items = [] }
+      for (const item of items) {
+        const candidate = item && item.session ? item.session : item
+        if (!isObject(candidate) || typeof candidate.id !== 'string' || candidate.id === session.id) continue
+        candidates.set(candidate.id, candidate)
+      }
+    }
+    collect(this.ctx && typeof this.ctx.get === 'function' ? this.ctx.get('sessions') : null)
+    collect(this.ctx && typeof this.ctx.get === 'function' ? this.ctx.get('agents') : null)
+    const matches = []
+    for (const candidate of candidates.values()) {
+      if (typeof candidate.snapshotEvents !== 'function') continue
+      let events
+      try { events = candidate.snapshotEvents(0, inherited) } catch (error) { continue }
+      if (!Array.isArray(events) || events.length !== inherited) continue
+      if (eventSignature(events) === childSignature) matches.push(candidate)
+    }
+    // The original source is normally unseeded; sibling forks are seeded too.
+    // Prefer unseeded candidates so two forks of one source stay unambiguous.
+    const unseeded = matches.filter((candidate) => !isObject(candidate.header) || candidate.header.isSeeded !== true)
+    const pool = unseeded.length > 0 ? unseeded : matches
+    return pool.length === 1 ? pool[0].id : null
+  }
+
+  /**
+   * Copy the parent session's resolved preset to a forked child. A manual pin
+   * stays manual; an auto pin keeps the model/workspace that produced it. When
+   * the parent was never pinned, resolve its effective preset and store that.
+   */
+  async inheritSession(childSessionId, parentSessionId) {
+    if (typeof childSessionId !== 'string' || childSessionId.length === 0) return null
+    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0 || parentSessionId === childSessionId) return null
+    await this.ready()
+    const selection = usableSelection(selectionForSession(this.ctx, parentSessionId))
+    const livePath = await this.workspacePathFor(parentSessionId)
+    return this.mutate((state) => {
+      const parent = state.sessions[parentSessionId]
+      const parentProfile = isObject(parent) && typeof parent.profile === 'string' && state.profiles[parent.profile] ? parent.profile : null
+      const profileId = parentProfile || this.resolveFor(selection, livePath)
+      if (!state.profiles[profileId]) return null
+      state.sessions[childSessionId] = {
+        profile: profileId,
+        mode: isObject(parent) && parent.mode === 'manual' ? 'manual' : 'auto',
+        provider: isObject(parent) && typeof parent.provider === 'string' ? parent.provider : (selection && typeof selection.provider === 'string' ? selection.provider : null),
+        model: isObject(parent) && typeof parent.model === 'string' ? parent.model : (selection && typeof selection.model === 'string' ? selection.model : null),
+        workspace: isObject(parent) && typeof parent.workspace === 'string' && parent.workspace.length > 0 ? parent.workspace : (livePath || null),
+        at: Date.now(),
+      }
+      trimSessions(state)
+      return effectiveProfile(state, profileId) || state.profiles[profileId]
+    })
   }
 
   /**
@@ -797,15 +1500,24 @@ class Store {
    * switch immediately, so a step never runs with the preset of the model it
    * just left; the async session/event handler only keeps the UI and later steps current.
    */
-  async profileForStep(sessionId, selection) {
+  async profileForStep(sessionId, selection, session) {
     await this.ready()
-    const session = typeof sessionId === 'string' && sessionId.length > 0 ? this.state.sessions[sessionId] : undefined
-    if (isObject(session) && session.mode === 'auto'
-      && isObject(selection) && typeof selection.model === 'string'
-      && typeof session.model === 'string' && session.model !== selection.model) {
-      return this.repin(sessionId, selection)
+    const entry = typeof sessionId === 'string' && sessionId.length > 0 ? this.state.sessions[sessionId] : undefined
+    const currentSelection = usableSelection(selection) || storedSelection(entry)
+    const modelChanged = isObject(entry) && entry.mode === 'auto'
+      && usableSelection(selection)
+      && typeof entry.model === 'string' && entry.model !== selection.model
+    if (isObject(entry) && entry.mode === 'auto' && currentSelection) {
+      const livePath = await this.workspacePathFor(sessionId, session)
+      const path = livePath || (typeof entry.workspace === 'string' && entry.workspace.length > 0 ? entry.workspace : null)
+      if (path !== null) {
+        const target = this.resolveFor(currentSelection, path)
+        if (target !== entry.profile || modelChanged || entry.workspace !== path) return this.repin(sessionId, currentSelection, path)
+      } else if (modelChanged) {
+        return this.repin(sessionId, currentSelection)
+      }
     }
-    return this.profileFor(sessionId, selection)
+    return this.profileFor(sessionId, currentSelection)
   }
 
   /** Re-resolve an auto session after an explicit model switch; manual stays fixed. */
@@ -814,49 +1526,61 @@ class Store {
     const existing = this.state.sessions[sessionId]
     if (!isObject(existing) || typeof existing.profile !== 'string') return this.profileFor(sessionId, selection)
     if (existing.mode === 'manual') return this.profileFor(sessionId, selection)
-    const path = workspacePath === undefined ? await this.workspacePathFor(sessionId) : workspacePath
+    const livePath = workspacePath === undefined ? await this.workspacePathFor(sessionId) : workspacePath
+    const initialSelection = usableSelection(selection) || storedSelection(existing)
     return this.mutate((state) => {
       const current = state.sessions[sessionId]
       if (!isObject(current) || typeof current.profile !== 'string' || current.mode === 'manual') {
-        return isObject(current) && state.profiles[current.profile] ? state.profiles[current.profile] : state.profiles[state.defaultProfile]
+        if (isObject(current) && state.profiles[current.profile]) return effectiveProfile(state, current.profile) || state.profiles[current.profile]
+        return effectiveProfile(state, state.defaultProfile) || state.profiles[state.defaultProfile]
       }
-      const profileId = this.resolveFor(selection, path)
+      // Offline sessions have no live agent and no workspace registry. Falling
+      // back to the saved workspace keeps a model switch from silently moving
+      // the session to the default profile (and erasing its workspace).
+      const path = livePath || (typeof current.workspace === 'string' && current.workspace.length > 0 ? current.workspace : null)
+      const currentSelection = usableSelection(selection) || storedSelection(current) || initialSelection
+      const profileId = this.resolveFor(currentSelection, path)
       const chosen = state.profiles[profileId] || state.profiles[state.defaultProfile]
       state.sessions[sessionId] = {
         profile: chosen.id,
         mode: 'auto',
-        provider: selection && typeof selection.provider === 'string' ? selection.provider : null,
-        model: selection && typeof selection.model === 'string' ? selection.model : null,
+        provider: currentSelection && typeof currentSelection.provider === 'string' ? currentSelection.provider : null,
+        model: currentSelection && typeof currentSelection.model === 'string' ? currentSelection.model : null,
+        workspace: path || null,
         at: Date.now(),
       }
       trimSessions(state)
-      return chosen
+      return effectiveProfile(state, chosen.id) || chosen
     })
   }
 
   /** Lock one session to a profile name; edits to that profile apply on the next step. */
-  async pin(sessionId, selection) {
+  async pin(sessionId, selection, session) {
     await this.ready()
     const existing = this.state.sessions[sessionId]
     if (isObject(existing) && typeof existing.profile === 'string' && this.state.profiles[existing.profile]) {
-      return this.state.profiles[existing.profile]
+      return effectiveProfile(this.state, existing.profile) || this.state.profiles[existing.profile]
     }
-    const path = await this.workspacePathFor(sessionId)
+    const pathHint = await this.workspacePathFor(sessionId, session)
+    const initialSelection = usableSelection(selection) || storedSelection(existing)
     return this.mutate((state) => {
       const current = state.sessions[sessionId]
+      const path = pathHint || (isObject(current) && typeof current.workspace === 'string' && current.workspace.length > 0 ? current.workspace : null)
+      const currentSelection = usableSelection(selection) || storedSelection(current) || initialSelection
       const profileId = isObject(current) && typeof current.profile === 'string' && current.profile !== 'auto' && state.profiles[current.profile]
         ? current.profile
-        : this.resolveFor(selection, path)
+        : this.resolveFor(currentSelection, path)
       const chosen = state.profiles[profileId] || state.profiles[state.defaultProfile]
       state.sessions[sessionId] = {
         profile: chosen.id,
         mode: isObject(current) && current.mode === 'manual' ? 'manual' : 'auto',
-        provider: selection && typeof selection.provider === 'string' ? selection.provider : null,
-        model: selection && typeof selection.model === 'string' ? selection.model : null,
+        provider: currentSelection && typeof currentSelection.provider === 'string' ? currentSelection.provider : null,
+        model: currentSelection && typeof currentSelection.model === 'string' ? currentSelection.model : null,
+        workspace: path || null,
         at: Date.now(),
       }
       trimSessions(state)
-      return chosen
+      return effectiveProfile(state, chosen.id) || chosen
     })
   }
 }
@@ -879,7 +1603,6 @@ function createCaptureStore(ctx) {
   let inventoryTimer = null
   let rev = 0
 
-  const catalogPath = () => join(dataHome(), 'context-presets', 'catalog.json')
   const bump = () => { rev += 1 }
   const revision = () => rev
 
@@ -895,7 +1618,9 @@ function createCaptureStore(ctx) {
     if (loaded) return
     loaded = true
     try {
-      const raw = JSON.parse(await readFile(catalogPath(), 'utf8'))
+      const found = await readStorageFileInfo(catalogPath(), legacyCatalogPath())
+      if (found === null) return
+      const raw = JSON.parse(found.text)
       if (!isObject(raw) || raw.version !== CATALOG_VERSION || !isObject(raw.sessions)) return
       for (const [sessionId, capture] of Object.entries(raw.sessions)) {
         if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > MAX_SESSION_ID) continue
@@ -909,6 +1634,11 @@ function createCaptureStore(ctx) {
       globalCapture = normalizeCapture(raw.global)
       if (globalCapture !== null) diskCaptures.add(globalCapture)
       bump()
+      // Rewrite only once: an older compact document, or one still living under
+      // the legacy path, needs the current location/format. A pretty catalog
+      // already at the primary path must not be rewritten on every startup.
+      const pretty = found.text.startsWith('{\n  "version": 1,\n') && found.text.endsWith('\n')
+      if ((!pretty || found.path === legacyCatalogPath()) && (built.size > 0 || globalCapture !== null)) schedulePersist()
     } catch (error) { /* no persisted catalog */ }
   }
 
@@ -1158,7 +1888,8 @@ function createCaptureStore(ctx) {
     return document
   }
 
-  const bytes = (document) => Buffer.byteLength(JSON.stringify(document), 'utf8')
+  const catalogText = (document) => JSON.stringify(document, null, 2) + '\n'
+  const bytes = (document) => Buffer.byteLength(catalogText(document), 'utf8')
 
   const boundedCatalog = () => {
     let ids = Array.from(built.keys()).slice(-PERSIST_SESSIONS)
@@ -1188,8 +1919,11 @@ function createCaptureStore(ctx) {
       const document = boundedCatalog()
       if (Object.keys(document.sessions).length === 0 && document.global === null) return
       const temporary = path + '.tmp-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
-      await writeFile(temporary, JSON.stringify(document), { encoding: 'utf8', mode: 0o600 })
+      await writeFile(temporary, catalogText(document), { encoding: 'utf8', mode: 0o600 })
       await rename(temporary, path)
+      // The legacy copy is compact JSON; rename it so a stale one-line
+      // catalog.json cannot be mistaken for the live file.
+      await retireLegacyFile(legacyCatalogPath())
     } catch (error) {
       console.warn('[context-presets] catalog persist failed', error)
     }
@@ -1398,7 +2132,9 @@ function createCaptureStore(ctx) {
         for (const row of capture.messages || []) {
           if (!isObject(row) || typeof row.name !== 'string' || messageNames.has(row.name)) continue
           messageNames.add(row.name)
-          messages.push({ ...row, channel: 'messages' })
+          // The global catalog is an inventory, not a transcript. Keep the kind
+          // and size so the row is visible, but never another session's body.
+          messages.push({ ...row, channel: 'messages', text: '', source: '' })
         }
       }
       const sum = (rows) => rows.reduce((total, row) => total + (Number(row.chars) || 0), 0)
@@ -1630,11 +2366,16 @@ async function snapshot(store, captureStore, sessionId, ctx, clientSelection, vi
   const session = typeof sessionId === 'string' && state.sessions[sessionId] ? state.sessions[sessionId] : null
   const pinned = isObject(session) && typeof session.profile === 'string' && isObject(state.profiles[session.profile])
   const sessionCapture = view === 'chip' ? null : await captureStore.forSession(sessionId)
-  const liveSelection = clientSelection || (typeof sessionId === 'string' ? selectionForSession(ctx, sessionId) : null)
+  const liveSelection = usableSelection(clientSelection) || (typeof sessionId === 'string' ? selectionForSession(ctx, sessionId) : null)
   const captureSelection = sessionCapture && sessionCapture.sessionId === sessionId && typeof sessionCapture.model === 'string' ? { model: sessionCapture.model } : null
-  const selection = liveSelection || captureSelection
-  const workspacePath = typeof sessionId === 'string' && sessionId.length > 0 ? await store.workspacePathFor(sessionId) : null
-  const workspaceBinding = workspacePath === null ? null : store.workspaceBindingFor(workspacePath)
+  const selection = liveSelection || captureSelection || storedSelection(session)
+  const storedWorkspace = session && typeof session.workspace === 'string' && session.workspace.length > 0 ? session.workspace : null
+  const resolvedWorkspace = typeof sessionId === 'string' && sessionId.length > 0 ? await store.workspacePathFor(sessionId) : null
+  const workspacePath = resolvedWorkspace || storedWorkspace
+  const matched = store.bindingFor(selection, workspacePath)
+  const matchedWorkspace = matched && typeof matched.workspace === 'string' ? matched.workspace : ''
+  const workspaceBinding = matched && matchedWorkspace.length > 0 && state.profiles[matched.profile] ? matched.profile : null
+  const manualProfile = isObject(session) && session.mode === 'manual' && state.profiles[session.profile] ? session.profile : null
   const base = {
     ok: true,
     rev: revisionOf(store, captureStore),
@@ -1643,7 +2384,7 @@ async function snapshot(store, captureStore, sessionId, ctx, clientSelection, vi
     sessionProfile: pinned ? session.profile : 'auto',
     sessionMode: session ? (session.mode || 'auto') : 'auto',
     sessionPinned: pinned,
-    resolved: pinned ? session.profile : store.resolveFor(selection, workspacePath),
+    resolved: manualProfile || store.resolveFor(selection, workspacePath),
     currentModel: selection && typeof selection.model === 'string' ? selection.model : null,
     workspace: workspacePath,
     workspaceBinding,
@@ -1651,15 +2392,17 @@ async function snapshot(store, captureStore, sessionId, ctx, clientSelection, vi
   if (view === 'chip') {
     return {
       ...base,
-      profiles: Object.values(state.profiles).map((profile) => ({ id: profile.id, label: profile.label })),
+      profiles: Object.values(state.profiles).map((profile) => {
+        const effective = effectiveProfile(state, profile.id) || profile
+        return { id: effective.id, label: effective.label }
+      }),
       capture: null,
     }
   }
   return {
     ...base,
-    profiles: Object.values(state.profiles),
-    bindings: state.bindings,
-    workspaceBindings: state.workspaceBindings,
+    profiles: Object.values(state.profiles).map((profile) => effectiveProfile(state, profile.id)).filter(isObject),
+    bindings: state.bindings.map((binding, index) => ({ ...binding, invalid: bindingShadowed(state.bindings, index) })),
     workspaces: listWorkspaces(ctx),
     stale: captureStore.isStale(sessionCapture),
     scanning: captureStore.scanning(),
@@ -1677,7 +2420,7 @@ function findRow(capture, channel, name) {
 async function syncAutoSelection(store, captureStore, ctx, sessionId, clientSelection) {
   const session = store.state.sessions[sessionId]
   if (!isObject(session) || typeof session.profile !== 'string' || session.mode === 'manual') return
-  const live = clientSelection || selectionForSession(ctx, sessionId)
+  const live = usableSelection(clientSelection) || selectionForSession(ctx, sessionId) || storedSelection(session)
   if (!live || typeof live.model !== 'string' || live.model.length === 0) return
   const stagedModel = typeof session.model === 'string' && session.model.length > 0 ? session.model : captureStore.lastModel(sessionId)
   const previous = typeof stagedModel === 'string' && stagedModel.length > 0 ? stagedModel : null
@@ -1695,7 +2438,7 @@ async function syncAutoSelection(store, captureStore, ctx, sessionId, clientSele
   }
 }
 
-function handleRpc(store, captureStore, ctx) {
+function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
   return async (method, payload) => {
     await store.ready()
     // Cheap stat: another DSH instance may have written state.json, and even a
@@ -1718,6 +2461,7 @@ function handleRpc(store, captureStore, ctx) {
         if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('session is required')
         const clientSelection = rpcSelection(body)
         await syncAutoSelection(store, captureStore, ctx, sessionId, clientSelection)
+        await refreshLive(sessionId, clientSelection)
         if (view !== 'chip') await captureStore.ensure()
         return snapshot(store, captureStore, sessionId, ctx, clientSelection, view)
       }
@@ -1733,13 +2477,37 @@ function handleRpc(store, captureStore, ctx) {
         if (row === null) return null
         return { name: row.name, channel, text: row.text, source: row.source, chars: row.chars }
       }
+      case 'inherit-session': {
+        // A normal fork has no parentSession in its header. The panel's session
+        // controller knows the source id when the user forks, so it forwards it
+        // here; this also covers a source that is no longer live.
+        const parent = typeof body.parent === 'string' ? body.parent : ''
+        const child = typeof body.child === 'string' ? body.child : ''
+        if (parent.length === 0 || child.length === 0) throw new Error('parent and child are required')
+        const profile = await store.inheritSession(child, parent)
+        await refreshLive(child)
+        return { ok: true, profile: profile && typeof profile.id === 'string' ? profile.id : null }
+      }
       case 'apply': {
         // One write for every staged profile plus the binding table. The panel
         // used to send one save-profile per edited profile, each one a full
         // lock/read/persist cycle and a full snapshot response.
         const incoming = Array.isArray(body.profiles) ? body.profiles : []
         const bindings = Array.isArray(body.bindings) ? body.bindings : null
-        const workspaceBindings = Array.isArray(body.workspaceBindings) ? body.workspaceBindings : null
+        // A 0.3 client sent two arrays and no format marker. It expects each
+        // array to replace only its own rows, and it may send both in one
+        // apply. A 0.4 client sends one unified table and marks it explicitly.
+        const unifiedBindings = body.format === 'unified'
+        const legacyWorkspaceBindings = Array.isArray(body.workspaceBindings) ? body.workspaceBindings : null
+        const hasBindingEdit = unifiedBindings
+          ? bindings !== null
+          : bindings !== null || legacyWorkspaceBindings !== null
+        // A new profile must not silently overwrite one another browser created
+        // from the same stale snapshot. The caller marks the ids it believes are
+        // new; the lock re-checks that belief before anything is written.
+        const createIds = Array.isArray(body.createIds)
+          ? body.createIds.filter((id) => typeof id === 'string' && id.length > 0)
+          : []
         // Validate and normalize every profile before touching live state: a
         // throw midway would otherwise leave unpersisted edits in memory.
         const normalized = incoming.map((raw) => {
@@ -1750,35 +2518,114 @@ function handleRpc(store, captureStore, ctx) {
           const ids = new Set(Object.keys(state.profiles))
           for (const profile of normalized) ids.add(profile.id)
           if (ids.size > MAX_PROFILES) throw new Error('too many profiles')
-          for (const profile of normalized) state.profiles[profile.id] = profile
-          if (bindings !== null) state.bindings = normalizeBindings(bindings, state.profiles)
-          if (workspaceBindings !== null) state.workspaceBindings = normalizeWorkspaceBindings(workspaceBindings, state.profiles)
+          const idList = Array.from(ids)
+          for (const id of createIds) if (state.profiles[id]) throw new Error('profile already exists: ' + id)
+          // Validate the binding table before mutating any profile: a throw
+          // after state.profiles was written would leave unpersisted edits in
+          // memory, and a later refresh with the same file stamp would keep
+          // them. Existence is all normalizeBinding needs from the profile map.
+          const provisional = { ...state.profiles }
+          for (const profile of normalized) provisional[profile.id] = profile
+          let nextBindings = null
+          const buildBindings = (rows) => {
+            const result = normalizeBindings(rows, provisional)
+            if (result.dropped > 0) throw new Error('too many bindings (max ' + MAX_BINDINGS + ')')
+            return result.bindings
+          }
+          if (unifiedBindings && bindings !== null) {
+            nextBindings = buildBindings(bindings)
+          } else if (!unifiedBindings && (bindings !== null || legacyWorkspaceBindings !== null)) {
+            // 0.3 kept workspace and model rows in two independent arrays and
+            // resolved workspace rows first. Fold each array into its own half
+            // of the merged table, workspace first, so a client that sends both
+            // does not lose one of them and a client that sends only models
+            // does not wipe the workspace rows it never sent.
+            const kept = state.bindings.filter((row) => {
+              const hasWorkspace = typeof row.workspace === 'string' && row.workspace.length > 0
+              const hasModel = typeof row.model === 'string' && row.model.length > 0
+              // Rows touching both fields did not exist in 0.3 and cannot be
+              // expressed by its two arrays; keep them instead of guessing.
+              if (hasWorkspace && hasModel) return true
+              return hasWorkspace ? legacyWorkspaceBindings === null : bindings === null
+            })
+            const nextWorkspace = legacyWorkspaceBindings !== null
+              ? legacyWorkspaceBindings.map((row) => (isObject(row) ? { ...row, workspace: row.path } : row))
+              : []
+            nextBindings = buildBindings([...nextWorkspace, ...kept, ...(bindings || [])])
+          }
+          const ordered = normalized.slice().sort((left, right) => profileDepth(left.id, idList) - profileDepth(right.id, idList))
+          for (const profile of ordered) {
+            const parentId = parentForSubmission(state, profile, idList)
+            if (parentId !== null) {
+              state.profiles[profile.id] = normalizeBranchProfile(state, profile, parentId)
+            } else {
+              delete profile.own
+              profile.parentId = null
+              state.profiles[profile.id] = profile
+            }
+          }
+          // A parent edit changes every descendant's effective config. Rewrite
+          // the stored deltas now so a later parent toggle cannot resurrect an
+          // ownership the branch already lost.
+          for (const profile of ordered) renormalizeDescendants(state, profile.id)
+          if (nextBindings !== null) state.bindings = nextBindings
           trimSessions(state)
         })
+        // A binding edit must reach sessions that were pinned under the old
+        // table; otherwise a newly added workspace binding only applies to
+        // future sessions and looks broken.
+        if (hasBindingEdit) await store.rebindAutoSessions()
+        // Resolve every live agent now. agent/pre-step runs after tools.resolve,
+        // so waiting for it would leave the next step's prompt and tool list on
+        // different presets.
+        await refreshLive()
         return snapshot(store, captureStore, sessionId, ctx, null, view)
       }
       case 'save-profile': {
         const incoming = body.profile
         const id = profileIdOf(incoming)
+        const createOnly = body.createOnly === true
         await store.mutate((state) => {
+          if (createOnly && state.profiles[id]) throw new Error('profile already exists: ' + id)
           if (!state.profiles[id] && Object.keys(state.profiles).length >= MAX_PROFILES) throw new Error('too many profiles')
-          state.profiles[id] = normalizeProfile({ ...incoming, id }, id)
+          const ids = new Set(Object.keys(state.profiles))
+          ids.add(id)
+          const profile = normalizeProfile({ ...incoming, id }, id)
+          const parentId = parentForSubmission(state, profile, Array.from(ids))
+          if (parentId !== null) {
+            state.profiles[id] = normalizeBranchProfile(state, profile, parentId)
+          } else {
+            delete profile.own
+            profile.parentId = null
+            state.profiles[id] = profile
+          }
+          renormalizeDescendants(state, id)
         })
+        await refreshLive()
         return snapshot(store, captureStore, sessionId, ctx, null, view)
       }
       case 'delete-profile': {
         const id = typeof body.id === 'string' ? body.id : ''
         await store.mutate((state) => {
           if (!state.profiles[id]) throw new Error('profile not found')
-          if (Object.keys(state.profiles).length <= 1) throw new Error('at least one profile must remain')
-          delete state.profiles[id]
-          if (state.defaultProfile === id) state.defaultProfile = Object.keys(state.profiles)[0]
-          for (const binding of state.bindings) if (binding.profile === id) binding.profile = state.defaultProfile
-          for (const binding of state.workspaceBindings) if (binding.profile === id) binding.profile = state.defaultProfile
+          // A branch has no meaning without its parent, so deleting a profile
+          // deletes its whole subtree. Refuse a delete that would leave none.
+          const doomed = profileSubtreeIds(state.profiles, id)
+          if (Object.keys(state.profiles).length <= doomed.length) throw new Error('at least one profile must remain')
+          const doomedIds = new Set(doomed)
+          for (const victim of doomed) delete state.profiles[victim]
+          for (const profile of Object.values(state.profiles)) {
+            if (profileParentOf(state.profiles, profile.id) === null) delete profile.own
+          }
+          if (doomedIds.has(state.defaultProfile) || !state.profiles[state.defaultProfile]) {
+            state.defaultProfile = Object.keys(state.profiles)[0]
+          }
+          for (const binding of state.bindings) if (doomedIds.has(binding.profile)) binding.profile = state.defaultProfile
           for (const [id2, value] of Object.entries(state.sessions)) {
-            if (value.profile === id) delete state.sessions[id2]
+            if (doomedIds.has(value.profile)) delete state.sessions[id2]
           }
         })
+        await refreshLive()
         return snapshot(store, captureStore, sessionId, ctx, null, view)
       }
       case 'set-default': {
@@ -1787,6 +2634,7 @@ function handleRpc(store, captureStore, ctx) {
           if (!state.profiles[id]) throw new Error('profile not found')
           state.defaultProfile = id
         })
+        await refreshLive()
         return snapshot(store, captureStore, sessionId, ctx, null, view)
       }
       case 'set-session': {
@@ -1797,13 +2645,16 @@ function handleRpc(store, captureStore, ctx) {
         const clientSelection = rpcSelection(body)
         const liveSelection = selectionForSession(ctx, sessionId)
         const captureSelection = typeof lastModel === 'string' && lastModel.length > 0 ? { model: lastModel } : null
-        const selection = clientSelection || liveSelection || captureSelection
         const existing = store.state.sessions[sessionId]
+        const selection = clientSelection || liveSelection || captureSelection || storedSelection(existing)
         if (profile === 'auto' && (!isObject(existing) || typeof existing.profile !== 'string')) {
           if (isObject(existing)) await store.mutate((state) => { delete state.sessions[sessionId] })
+          await refreshLive(sessionId, clientSelection)
           return snapshot(store, captureStore, sessionId, ctx, clientSelection, view)
         }
-        const autoId = profile === 'auto' ? await store.resolveAuto(sessionId, selection) : null
+        const workspacePath = await store.workspacePathFor(sessionId)
+          || (isObject(existing) && typeof existing.workspace === 'string' ? existing.workspace : null)
+        const autoId = profile === 'auto' ? store.resolveFor(selection, workspacePath) : null
         await store.mutate((state) => {
           const id = profile === 'auto' ? autoId : profile
           const chosen = state.profiles[id] || state.profiles[state.defaultProfile]
@@ -1812,10 +2663,12 @@ function handleRpc(store, captureStore, ctx) {
             mode: profile === 'auto' ? 'auto' : 'manual',
             provider: selection && typeof selection.provider === 'string' ? selection.provider : null,
             model: selection && typeof selection.model === 'string' ? selection.model : null,
+            workspace: workspacePath || null,
             at: Date.now(),
           }
           trimSessions(state)
         })
+        await refreshLive(sessionId, selection)
         return snapshot(store, captureStore, sessionId, ctx, clientSelection, view)
       }
       default:
@@ -1829,8 +2682,14 @@ export function apply(ctx) {
   const store = new Store(ctx)
   const captureStore = createCaptureStore(ctx)
   const live = new Map()
+  // Set by the plugin disposer so a late agent/created or the startup attach
+  // loop cannot re-attach an agent after every entry was released.
+  let shuttingDown = false
 
-  void store.ready().catch((error) => console.warn('[context-presets] init failed', error))
+  void store.ready()
+    .then(() => retireLegacyStorage(store))
+    .then(() => store.rebindAutoSessions())
+    .catch((error) => console.warn('[context-presets] init failed', error))
   ctx.effect(() => {
     const timer = setTimeout(() => { void captureStore.rescan().catch((error) => console.warn('[context-presets] catalog init failed', error)) }, 1500)
     return () => {
@@ -1850,11 +2709,14 @@ export function apply(ctx) {
     const resolved = await next()
     try {
       if (!isObject(context) || !context.agent || !context.agent.session) return resolved
-      // A subagent is composed by the delegation service with its own tools and
-      // prompt; applying the parent's preset (and writing a session pin) here
-      // would override that composition and fill the session cap with children.
+      // A fresh subagent is composed by the delegation service with its own
+      // tools and prompt. A seeded subagent fork is different: it exists to
+      // continue a conversation, so it inherits the parent session's preset.
       const header = context.agent.session.header
-      if (isObject(header) && header.origin === 'subagent') return resolved
+      if (isObject(header) && header.origin === 'subagent') {
+        const inherited = header.isSeeded === true && typeof header.parentSession === 'string' && header.parentSession.length > 0
+        if (!inherited) return resolved
+      }
       await store.ready()
       const sessionId = String(context.agent.session.id || 'unknown')
       const entry = live.get(sessionId)
@@ -1862,13 +2724,13 @@ export function apply(ctx) {
       // the first human message this check is O(1) instead of O(history).
       if (entry === undefined || entry.pinned !== true) {
         if (hasHumanHistory(context.agent.session)) {
-          await store.pin(sessionId, context.modelSelection)
+          await store.pin(sessionId, context.modelSelection, context.agent.session)
           if (entry) entry.pinned = true
         } else if (entry && isPinned(sessionId)) {
           entry.pinned = true
         }
       }
-      const profile = await store.profileForStep(sessionId, context.modelSelection)
+      const profile = await store.profileForStep(sessionId, context.modelSelection, context.agent.session)
       const applied = applyProfile(resolved, profile)
       captureStore.stage(context, sessionId, profile, resolved, applied, entry ? entry.denied : null, entry ? entry.contextOriginals : null, entry ? entry.toolDefinitions : null)
       return applied
@@ -1893,8 +2755,28 @@ export function apply(ctx) {
     try { await fiber.dispose() } catch (error) { /* already gone */ }
   }
 
+  /**
+   * Release everything this plugin attached to one agent. It is called by the
+   * agent's own lifecycle and by the plugin disposer, so it must be idempotent:
+   * after a reload the old pre-step listener and its tool/skill fibers must not
+   * keep restricting an agent the new instance now owns.
+   */
+  const disposeEntry = (entry) => {
+    if (!isObject(entry) || entry.disposed === true) return
+    entry.disposed = true
+    const off = entry.off
+    entry.off = null
+    if (typeof off === 'function') {
+      try { off() } catch (error) { /* already gone */ }
+    }
+    releaseEntry(entry)
+    void releaseContext(entry)
+    if (live.get(entry.sessionId) === entry) live.delete(entry.sessionId)
+  }
+
   const applyScopedBody = async (agent, entry, profile) => {
     try {
+      if (entry.disposed === true) return
       entry.sessionId = String(agent.session && agent.session.id ? agent.session.id : '')
       if (!isObject(profile)) return
       // Tools/skills and runtime contexts change independently: a re-pin after a
@@ -2056,74 +2938,120 @@ export function apply(ctx) {
   // One apply at a time per agent: a later profile must not dispose a fiber a
   // previous apply is still registering through.
   const applyScoped = (agent, entry, profile) => {
+    if (entry.disposed === true) return Promise.resolve()
     const task = entry.chain.then(() => applyScopedBody(agent, entry, profile), () => applyScopedBody(agent, entry, profile))
     entry.chain = task.then(() => undefined, () => undefined)
     return task
   }
 
-  const attachAgent = async (agent) => {
+  /**
+   * Push the current profile to live agents immediately after a write. The step
+   * loop resolves tools before agent/pre-step, so an update that waits for
+   * pre-step arrives one step late: the prompt would be new while the tool
+   * schemas still came from the previous preset.
+   */
+  const refreshLive = async (onlySessionId, selectionOverride) => {
+    const entries = onlySessionId === undefined
+      ? Array.from(live.values())
+      : [live.get(onlySessionId)].filter(isObject)
+    for (const entry of entries) {
+      try {
+        await store.ready()
+        // An explicit client selection is newer than the live agent's model
+        // (the host applies it asynchronously); using the agent's stale model
+        // here would immediately undo the pin the RPC just wrote.
+        const selection = usableSelection(selectionOverride) || readSelection(entry.agent)
+        const profile = await store.profileForStep(entry.sessionId, selection, entry.agent.session)
+        await applyScoped(entry.agent, entry, profile)
+      } catch (error) {
+        console.warn('[context-presets] live refresh failed', error)
+      }
+    }
+  }
+
+  const attachAgent = async (agent, source = 'resume') => {
     try {
+      if (shuttingDown) return
       if (!agent || !agent.ctx || !agent.session) return
       const sessionId = String(agent.session.id || '')
       if (sessionId.length === 0) return
       if (live.has(sessionId)) return
-      // See the waterfall: subagents keep the composition the delegation service
-      // built and never take a session slot in state.json.
+      // See the waterfall: a fresh subagent keeps the composition the delegation
+      // service built, while a seeded subagent fork inherits the parent preset.
       const header = agent.session.header
-      if (isObject(header) && header.origin === 'subagent') return
-      const entry = { agent, sessionId, disposers: [], signature: null, contextSignature: null, denied: new Set(), toolDefinitions: null, contextFiber: null, contextOriginals: null, chain: Promise.resolve(), pinned: false }
+      const inheritedSubagent = isObject(header) && header.origin === 'subagent'
+        && header.isSeeded === true && typeof header.parentSession === 'string' && header.parentSession.length > 0
+      if (isObject(header) && header.origin === 'subagent' && !inheritedSubagent) return
+      const entry = { agent, sessionId, disposers: [], signature: null, contextSignature: null, denied: new Set(), toolDefinitions: null, contextFiber: null, contextOriginals: null, chain: Promise.resolve(), pinned: false, off: null, disposed: false }
       live.set(sessionId, entry)
       const initialSelection = readSelection(agent)
       await store.ready()
+      // A fork's own later choice lives in state.sessions. Never overwrite it on
+      // resume; only a brand-new fork or a seeded child with no recorded choice
+      // still needs the parent's preset.
+      const pinnedBefore = isPinned(sessionId)
+      if (source === 'startup' || !pinnedBefore) {
+        if (inheritedSubagent) {
+          await store.inheritSession(sessionId, header.parentSession)
+        } else if (isObject(header) && header.isSeeded === true) {
+          const parentId = store.inferForkParent(agent.session)
+          if (parentId !== null) await store.inheritSession(sessionId, parentId)
+        }
+      }
       if (isPinned(sessionId)) entry.pinned = true
       else if (hasHumanHistory(agent.session)) {
-        await store.pin(sessionId, initialSelection)
+        await store.pin(sessionId, initialSelection, agent.session)
         entry.pinned = true
       }
-      const initialProfile = await store.profileForStep(sessionId, initialSelection)
+      const initialProfile = await store.profileForStep(sessionId, initialSelection, agent.session)
       const off = agent.ctx.on('agent/pre-step', async (step, next) => {
         const decision = await next()
+        if (entry.disposed === true) return decision
         try {
           await store.ready()
           const selection = isObject(step) && isObject(step.modelSelection) ? step.modelSelection : readSelection(agent)
           const human = hasHumanMessages(isObject(step) ? step.messages : null) || (entry.pinned !== true && hasHumanHistory(agent.session))
           const entered = isObject(decision) && decision.kind !== 'reject' && Array.isArray(decision.messages) && decision.messages.length > 0
           if (human && entered) {
-            await store.pin(sessionId, selection)
+            await store.pin(sessionId, selection, agent.session)
             entry.pinned = true
           }
-          const profile = await store.profileForStep(sessionId, selection)
+          const profile = await store.profileForStep(sessionId, selection, agent.session)
           await applyScoped(agent, entry, profile)
-          const rows = messageRows(decision, step && step.step)
-          if (rows.length > 0) captureStore.stageMessages(sessionId, rows)
+          // Update even when the step injected nothing: otherwise the previous
+          // step's messages stay in the capture and are shown as current.
+          captureStore.stageMessages(sessionId, messageRows(decision, step && step.step))
         } catch (error) {
           console.warn('[context-presets] pre-step apply failed', error)
         }
         return decision
       })
-      agent.ctx.effect(() => () => {
-        try { off() } catch (error) { /* already gone */ }
-        releaseEntry(entry)
-        void releaseContext(entry)
-        if (live.get(sessionId) === entry) live.delete(sessionId)
-      })
+      entry.off = off
+      agent.ctx.effect(() => () => { disposeEntry(entry) })
       await applyScoped(agent, entry, initialProfile)
     } catch (error) {
       console.warn('[context-presets] agent hook failed', error)
     }
   }
 
-  ctx.on('agent/created', async (payload) => { await attachAgent(payload && payload.agent) })
+  ctx.on('agent/created', async (payload) => { await attachAgent(payload && payload.agent, payload && payload.source) })
   // A plugin reload (HMR or the Plugins page) does not replay agent/created for
   // agents that were already live. Attach them explicitly so a profile edit
   // follows the preset name without waiting for a DSH restart.
   void (async () => {
     try {
-      for (const agent of ctx.get('agents')?.list?.() || []) await attachAgent(agent)
+      for (const agent of ctx.get('agents')?.list?.() || []) await attachAgent(agent, 'resume')
     } catch (error) {
       console.warn('[context-presets] existing agent attach failed', error)
     }
   })()
+  // Release agent-scoped listeners and fibers on plugin unload. Agents outlive
+  // a plugin reload, so waiting for agent.ctx disposal would leave the old
+  // pre-step listener and tool restrictions active beside the new instance.
+  ctx.effect(() => () => {
+    shuttingDown = true
+    for (const entry of Array.from(live.values())) disposeEntry(entry)
+  })
 
   // Before the first send a model switch previews a binding. After that an
   // explicit switch re-resolves auto sessions; manual sessions stay fixed.
@@ -2151,7 +3079,7 @@ export function apply(ctx) {
   })
 
   // RPC: the panel and the composer chip both talk to this one handler.
-  const handle = handleRpc(store, captureStore, ctx)
+  const handle = handleRpc(store, captureStore, ctx, refreshLive)
   ctx.inject(['connection', 'webServer'], (scope) => {
     const connection = scope.connection
     const webServer = scope.webServer
