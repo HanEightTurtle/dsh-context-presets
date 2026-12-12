@@ -59,7 +59,7 @@
 | $DSH_HOME/storages/context-presets/state.json | 5 | STATE_VERSION |
 | $DSH_HOME/storages/context-presets/catalog.json | 1 | CATALOG_VERSION |
 | 预设导出 JSON（`kind: dsh-context-presets/profile`） | 1 | client.js |
-| 插件包版本 | 0.4.1 | package.json / `export const version` |
+| 插件包版本 | 0.4.2 | package.json / `export const version` |
 
 版本对不上的 catalog.json 不读，插件启动后按「没有缓存」的路径重新扫描一次；state.json v1 / v2 / v3 / v4 会在加载时迁移为 v5（v1 丢弃会话里的整份快照，v2/v3 把旧绑定数据合并成一张表并按“两项都填的行在前、只填一项的行在后”排序，v4 为分支推导 `own` 并按新的父级继承规则规范化；v1-v3 没有分支概念，所有旧 profile 都保留为根，不会被 id 前缀重新挂到父级），state.json 的版本高于当前插件时拒绝加载、也拒绝写回（避免旧插件把新格式降级覆盖），只保持只读的默认状态。
 
@@ -78,7 +78,7 @@
 
 ## 安装 / 更新
 
-当前版本：0.4.1（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH 0.2.2-rc.5 起、0.3.0 之前（在 peerDependencies 中声明，optional；范围写成显式预发布分支，0.2.3 的预发布也匹配）。许可：MIT，见 [LICENSE](LICENSE)。
+当前版本：0.4.2（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH 0.2.2-rc.5 起、0.3.0 之前（在 peerDependencies 中声明，optional；范围写成显式预发布分支，0.2.3 的预发布也匹配）。许可：MIT，见 [LICENSE](LICENSE)。
 
 `package.json` 声明了 `dsh.bundle`（指向 `cordis.patch.yml`）与 `dsh.client`，所以这个仓库可以直接用 `dsh plugin add` 安装，前端面板由宿主挂载；`@deepseek-ai/*` 只作为 peer，不作为硬依赖。
 
@@ -88,7 +88,7 @@
 
 发布到 npm 后，也可以按版本号安装（明确写版本，避免 pnpm 跳过 24 小时内发布的新版本）：
 
-    dsh plugin --profile web add dsh-context-presets@0.4.1
+    dsh plugin --profile web add dsh-context-presets@0.4.2
 
 也可以在 Web 的 **Plugins → Add plugin** 里选择本地目录；插件包已包含 `locale/*.json`、`icon.svg`、`icon-180.png` 和 bundle 展示字段。或者覆盖 profile 的 node_modules/dsh-context-presets 下的 index.js / client.js / package.json / README.md / locale / icon.svg / icon-180.png 再重启。
 
@@ -103,7 +103,7 @@
 - 两项都填的行排在最前，只填一项的行自动排到最后；如果上面已有更宽或相同的行覆盖了某行，该行会标为「优先级无效」。
 - 绑定只影响自动解析；输入框徽标里手动选择的预设始终优先，直到在徽标里切回「自动」。修改绑定表会立即重解析已固定且能定位工作区的自动会话，手动固定的会话不变。
 - 面板没打开过就没有会话捕获：catalog.json 里只有上一次打开面板时看过的会话；但全局清单仍会在启动/面板请求时自动构建。
-- fork 创建时继承源会话的预设：普通 fork 没有 `parentSession`，面板的 session controller 会显式转发源会话 id；其他入口按 fork 的 seed 前缀匹配 live 源会话作为兜底。`subagent_fork` 按 header 的 `parentSession` 继承，fresh subagent 不受影响。resume / 插件重载不会重新继承，以免覆盖 fork 后来的手动选择。
+- fork 与 subagent 创建时继承源会话的预设：普通 fork 没有 `parentSession`，面板的 session controller 会显式转发源会话 id；其他入口按 fork 的 seed 前缀匹配 live 源会话作为兜底。`subagent`（fresh spawn，含 workflow / agent-team 子代理）与 `subagent_fork` 都按 header 的 `parentSession` 继承直接父会话的预设；没有 `parentSession` 的 subagent 保持 delegation composition。resume / 插件重载只在子会话还没有自己的选择时补一次继承，不覆盖后来手动选择的预设。
 - state.json 读取或解析失败时保持只读，不自动迁移、不写回默认值；旧的 `$DSH_HOME/context-presets/state.json` 只在主文件成功解析且不比旧文件旧时才改名为 `*.migrated`。
 - 绑定表最多 400 行（旧版两张表各 200 的总和）；普通编辑超限会报错而不是静默截断。加载一个更大的手写/外来文档时最多保留 1000 行，便于先导出或清理。
 - 全局清单的“全部”是当前进程能看到的全部：live agent、live session、注册 workspace 和已落盘捕获；未注册/已删除的目录里的项目技能不会出现。
@@ -117,7 +117,7 @@
 - persona 前缀/后缀会替换宿主的 deployment:persona-prefix / suffix 段；写入前先把当前组装已知的 `{{变量}}`（如 `{{model}}`）插值掉，未知的 `{{...}}` 保持字面量，避免 renderPrompt 因未知变量抛错。
 - 技能屏蔽依赖注册同名影子技能；同一 scope 层里若已有同名技能（first-wins），屏蔽可能不生效，且影子会以「Hidden by context presets」的条目继续出现在技能目录里。
 - 「原文/编辑」基于插值后的文本；写入覆盖会把当时的动态值（时间、cwd 等）固定下来。
-- subagent 会话（`session.header.origin === 'subagent'`）不套用父会话预设，也不写入 state/catalog 的会话槽：它们的工具与提示由 delegation 服务组合，不应被父会话的偏好改写。
+- subagent 会话（`session.header.origin === 'subagent'`）跟随创建它的主会话预设：spawn、`subagent_fork`、workflow / agent-team 子代理都记录 `parentSession`，插件按直接父会话的 pin 复制；没有 `parentSession` 的 subagent 不套用父预设，保留 delegation 服务组合的工具与提示。子会话和普通会话一样写入会话状态与捕获，因此也会出现在会话上下文页；resume / 插件重载不会覆盖子会话后来手动选择的预设。
 - $DSH_HOME/storages/context-presets/catalog.json 保存被面板看过的捕获（每会话最新一份，2 空格缩进）；落盘超过 900k 字节（UTF-8）时先用一档 caps 截断行文本，仍超就丢掉最老会话，最后清空文本；被截断的副本标「已截断」，重启后从盘里读回时副标题显示该标记。内存里的最新捕获始终完整。
 - 运行时上下文改写的「已改写」标记来自预设本身：影子一注册，组装里就只剩替换后的文本，无法再从组装反推是否真的替换成功；影子注册失败时这里也不会显示异常。
 
@@ -126,7 +126,7 @@
     npm run check
     npm test
 
-catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调整（selftest 设成 30ms）。check 做语法检查 + `scripts/check-manifest.mjs`（版本一致性、exports/files 目标、bundle patch、`@deepseek-ai/*` 只走 peer、locale 元数据与键对齐、`icon.svg` 大小/格式、`icon-180.png` 方形位图与打包、以及可选的 `screenshots.json` 规则、客户端 `t()` 键覆盖），test 跑离线 selftest（使用仓库根目录的 .test-home，不碰真实 state）。selftest 覆盖：上下文影子刷新、persona 段顺序与变量、PTC 判定、`state` 纯读与 `sync-selection`、换模型后的下一步、工作区/模型合并绑定与“绑定变更立即重解析已固定自动会话”、MCP 按服务器分组、subagent 跳过、catalog 坏数据归一化与格式化落盘、多实例共享 state、v3/v4→v5 迁移、旧根 id（如 `codex-2`）不被误判为分支、显式 `parentId` 与 v4 `own` 推导、旧存储目录迁移、未来版本拒绝写回、按需捕获与 catalog 预算、`knownRev` 的 `unchanged` 小包、`apply` 批量写入，以及一个带真实 effect / state 更新的客户端交互 smoke（页面加载、绑定表、分组全选、预设树同级/分支/整棵子树复制、删除父预设连删整棵子树、分支继承与可见字符总量、通道筛选、开关草稿、徽标菜单）。`npm version patch|minor` 会先跑这两个（preversion），`npm publish` 前再跑一次（prepublishOnly）。
+catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调整（selftest 设成 30ms）。check 做语法检查 + `scripts/check-manifest.mjs`（版本一致性、exports/files 目标、bundle patch、`@deepseek-ai/*` 只走 peer、locale 元数据与键对齐、`icon.svg` 大小/格式、`icon-180.png` 方形位图与打包、以及可选的 `screenshots.json` 规则、客户端 `t()` 键覆盖），test 跑离线 selftest（使用仓库根目录的 .test-home，不碰真实 state）。selftest 覆盖：上下文影子刷新、persona 段顺序与变量、PTC 判定、`state` 纯读与 `sync-selection`、换模型后的下一步、工作区/模型合并绑定与“绑定变更立即重解析已固定自动会话”、MCP 按服务器分组、fresh subagent 继承与无父级 subagent 跳过、catalog 坏数据归一化与格式化落盘、多实例共享 state、v3/v4→v5 迁移、旧根 id（如 `codex-2`）不被误判为分支、显式 `parentId` 与 v4 `own` 推导、旧存储目录迁移、未来版本拒绝写回、按需捕获与 catalog 预算、`knownRev` 的 `unchanged` 小包、`apply` 批量写入，以及一个带真实 effect / state 更新的客户端交互 smoke（页面加载、绑定表、分组全选、预设树同级/分支/整棵子树复制、删除父预设连删整棵子树、分支继承与可见字符总量、通道筛选、开关草稿、徽标菜单）。`npm version patch|minor` 会先跑这两个（preversion），`npm publish` 前再跑一次（prepublishOnly）。
 
 ## 发布
 

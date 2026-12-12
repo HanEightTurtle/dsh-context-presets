@@ -653,19 +653,47 @@ console.log('REGISTRY MEMBERSHIP FALLBACK OK', JSON.stringify({ workspace: regis
 
 
 
-// --- subagent sessions keep their own composition -------------------------------
-const subSession = { id: 'session-sub', header: { origin: 'subagent', parentSession: 'session-test' }, surface: { nodes: [] }, eventAt: () => undefined }
-const subAgent = {
-  session: subSession,
+// --- a fresh subagent inherits the parent session's preset ---------------------
+// DSH records parentSession for a spawned child too (isSeeded stays false), so
+// delegation follows the same rule as a subagent fork instead of keeping only
+// the delegation composition.
+sessionStore.set('subagent-parent', {
+  id: 'subagent-parent',
+  header: { id: 'subagent-parent', cwd: 'C:/tmp', isSeeded: false },
+  surface: { nodes: [] },
+  eventAt: () => undefined,
+})
+await call('set-session', { session: 'subagent-parent', profile: 'codex' })
+const freshSubSession = {
+  id: 'session-sub-fresh',
+  header: { id: 'session-sub-fresh', cwd: 'C:/tmp', origin: 'subagent', isSeeded: false, parentSession: 'subagent-parent' },
+  surface: { nodes: [] },
+  eventAt: () => undefined,
+}
+sessionStore.set('session-sub-fresh', freshSubSession)
+const freshSubAgent = {
+  session: freshSubSession,
   model: { current: () => ({ provider: 'cpa', model: 'deepseek-flash' }) },
   ctx: { on() { return () => {} }, effect(fn) { fn(); return () => {} }, inject() { return { dispose: async () => {} } } },
 }
-for (const fn of handlers.get('agent/created') || []) await fn({ agent: subAgent, source: 'startup' })
-const subContext = { agent: subAgent, scope: subAgent, modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }
-const subOut = await waterfall(assembly, subContext, async () => assembly)
-if (subOut !== assembly) throw new Error('subagent assembly was modified')
-if (JSON.parse(readFileSync(stateFileEarly, 'utf8')).sessions['session-sub']) throw new Error('subagent took a session slot')
-console.log('SUBAGENT SKIP OK')
+for (const fn of handlers.get('agent/created') || []) await fn({ agent: freshSubAgent, source: 'startup' })
+const freshSubState = JSON.parse(readFileSync(stateFileEarly, 'utf8'))
+if (freshSubState.sessions['session-sub-fresh']?.profile !== 'codex') throw new Error('fresh subagent did not inherit the parent profile: ' + JSON.stringify(freshSubState.sessions['session-sub-fresh']))
+if (freshSubState.sessions['session-sub-fresh']?.mode !== 'manual') throw new Error('fresh subagent did not inherit the manual mode')
+const freshSubOut = await waterfall(assembly, { agent: freshSubAgent, scope: freshSubAgent, modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => assembly)
+if (freshSubOut === assembly) throw new Error('fresh subagent assemble was skipped')
+console.log('FRESH SUBAGENT INHERITANCE OK')
+
+// A parentless subagent has no main session to follow; keep its delegation
+// composition instead of resolving a host binding for it.
+const orphanSubSession = { id: 'session-sub-orphan', header: { id: 'session-sub-orphan', cwd: 'C:/tmp', origin: 'subagent', isSeeded: false }, surface: { nodes: [] }, eventAt: () => undefined }
+sessionStore.set('session-sub-orphan', orphanSubSession)
+const orphanSubAgent = { ...freshSubAgent, session: orphanSubSession }
+for (const fn of handlers.get('agent/created') || []) await fn({ agent: orphanSubAgent, source: 'startup' })
+const orphanSubOut = await waterfall(assembly, { agent: orphanSubAgent, scope: orphanSubAgent, modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => assembly)
+if (orphanSubOut !== assembly) throw new Error('parentless subagent assembly was modified')
+if (JSON.parse(readFileSync(stateFileEarly, 'utf8')).sessions['session-sub-orphan']) throw new Error('parentless subagent took a session slot')
+console.log('PARENTLESS SUBAGENT SKIP OK')
 
 // --- a normal fork inherits the source session's preset ------------------------
 // Normal forks have no parentSession in the header, so the plugin compares the

@@ -17,7 +17,7 @@ import { dirname, join, resolve as resolvePath } from 'node:path'
 
 export const name = 'context-presets'
 export const inject = ['tools', 'systemPrompt', 'webServer']
-export const version = '0.4.1'
+export const version = '0.4.2'
 
 const RPC_PATH = '/context-presets-rpc'
 // state.json and catalog.json are the only documents that outlive the process,
@@ -133,6 +133,13 @@ function hasHumanHistory(session) {
     }
   } catch (error) { /* the surface is optional during creation */ }
   return false
+}
+
+/** The direct parent a subagent header records, for both a fresh spawn and a fork. */
+function subagentParentOf(session) {
+  const header = isObject(session) ? session.header : null
+  if (!isObject(header) || header.origin !== 'subagent') return null
+  return typeof header.parentSession === 'string' && header.parentSession.length > 0 ? header.parentSession : null
 }
 
 function selectionForSession(ctx, sessionId) {
@@ -1421,18 +1428,16 @@ class Store {
   }
 
   /**
-   * The session a fork was seeded from. Subagent forks record the parent in the
-   * header; a normal fork does not, so compare the copied event prefix with the
-   * live sessions. A unique unseeded match is the source; anything ambiguous
-   * falls back to normal binding resolution instead of guessing.
+   * The session whose preset a child follows. Every subagent records its direct
+   * parent in the header, whether the child was spawned fresh or forked from the
+   * parent log. An ordinary fork does not record one, so compare the copied event
+   * prefix with the live sessions. A unique unseeded match is the source;
+   * anything ambiguous falls back to normal binding resolution instead of guessing.
    */
   inferForkParent(session) {
-    if (!isObject(session) || !isObject(session.header) || session.header.isSeeded !== true) return null
-    if (session.header.origin === 'subagent') {
-      return typeof session.header.parentSession === 'string' && session.header.parentSession.length > 0
-        ? session.header.parentSession
-        : null
-    }
+    if (!isObject(session) || !isObject(session.header)) return null
+    if (session.header.origin === 'subagent') return subagentParentOf(session)
+    if (session.header.isSeeded !== true) return null
     const inherited = Number(session.inheritedEventCount)
     if (!Number.isSafeInteger(inherited) || inherited <= 0) return null
     let childEvents
@@ -2709,14 +2714,12 @@ export function apply(ctx) {
     const resolved = await next()
     try {
       if (!isObject(context) || !context.agent || !context.agent.session) return resolved
-      // A fresh subagent is composed by the delegation service with its own
-      // tools and prompt. A seeded subagent fork is different: it exists to
-      // continue a conversation, so it inherits the parent session's preset.
+      // A fresh subagent keeps the composition the delegation service built, but
+      // it still follows the session that delegated it: spawn, subagent fork, and
+      // workflow children all record parentSession. A parentless subagent has no
+      // main session to inherit from, so leave its assembly untouched.
       const header = context.agent.session.header
-      if (isObject(header) && header.origin === 'subagent') {
-        const inherited = header.isSeeded === true && typeof header.parentSession === 'string' && header.parentSession.length > 0
-        if (!inherited) return resolved
-      }
+      if (isObject(header) && header.origin === 'subagent' && subagentParentOf(context.agent.session) === null) return resolved
       await store.ready()
       const sessionId = String(context.agent.session.id || 'unknown')
       const entry = live.get(sessionId)
@@ -2976,12 +2979,12 @@ export function apply(ctx) {
       const sessionId = String(agent.session.id || '')
       if (sessionId.length === 0) return
       if (live.has(sessionId)) return
-      // See the waterfall: a fresh subagent keeps the composition the delegation
-      // service built, while a seeded subagent fork inherits the parent preset.
+      // Every subagent follows the session that delegated it: a fresh spawn and a
+      // subagent fork both record parentSession. A parentless subagent keeps the
+      // composition the delegation service built.
       const header = agent.session.header
-      const inheritedSubagent = isObject(header) && header.origin === 'subagent'
-        && header.isSeeded === true && typeof header.parentSession === 'string' && header.parentSession.length > 0
-      if (isObject(header) && header.origin === 'subagent' && !inheritedSubagent) return
+      const subagentParent = subagentParentOf(agent.session)
+      if (isObject(header) && header.origin === 'subagent' && subagentParent === null) return
       const entry = { agent, sessionId, disposers: [], signature: null, contextSignature: null, denied: new Set(), toolDefinitions: null, contextFiber: null, contextOriginals: null, chain: Promise.resolve(), pinned: false, off: null, disposed: false }
       live.set(sessionId, entry)
       const initialSelection = readSelection(agent)
@@ -2991,8 +2994,8 @@ export function apply(ctx) {
       // still needs the parent's preset.
       const pinnedBefore = isPinned(sessionId)
       if (source === 'startup' || !pinnedBefore) {
-        if (inheritedSubagent) {
-          await store.inheritSession(sessionId, header.parentSession)
+        if (subagentParent !== null) {
+          await store.inheritSession(sessionId, subagentParent)
         } else if (isObject(header) && header.isSeeded === true) {
           const parentId = store.inferForkParent(agent.session)
           if (parentId !== null) await store.inheritSession(sessionId, parentId)

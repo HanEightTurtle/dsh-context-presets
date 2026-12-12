@@ -1,5 +1,21 @@
 # 更新记录
 
+## 0.4.2 — 2026-12-12
+
+普通 subagent 也跟随创建它的主会话预设。
+
+### 会话继承
+
+- **fresh subagent 继承父会话预设**：`subagent`（spawn，含 workflow / agent-team 子代理）的 header 同样带 `parentSession`，现在和 `subagent_fork` 一样复制直接父会话的 manual/auto pin；此前 fresh subagent 只保留 delegation composition。
+- 判断依据从 `isSeeded` 改为 `origin === 'subagent'` 且有 `parentSession`，所以父会话历史为空、实际没有 seed 的 subagent fork 也会继承。
+- 没有 `parentSession` 的 subagent 仍不套用父预设；resume / 插件重载只在子会话没有自己的选择时补一次继承，不覆盖后来手动选择的预设。
+- 复查其余 fork 入口：普通 session fork 继续由客户端 `sessions.fork` 钩子转发源 id，并以 seed 前缀匹配 live 源会话作兜底；session 创建、compaction、import、resume 等入口没有新的 fork 语义，不需要额外沿用。
+
+### 测试
+
+- selftest 覆盖 fresh subagent 继承父会话预设、无父级 subagent 保持 delegation composition。
+- `npm run check`、`npm test` 通过。
+
 ## 0.4.1 — 2026-12-12
 
 改用 GitHub Actions trusted publishing 发布，并补齐发布文档。
