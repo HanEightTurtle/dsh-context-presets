@@ -127,3 +127,9 @@
     npm test
 
 catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调整（selftest 设成 30ms）。check 做语法检查 + `scripts/check-manifest.mjs`（版本一致性、exports/files 目标、bundle patch、`@deepseek-ai/*` 只走 peer、locale 元数据与键对齐、`icon.svg` 大小/格式、`icon-180.png` 方形位图与打包、以及可选的 `screenshots.json` 规则、客户端 `t()` 键覆盖），test 跑离线 selftest（使用仓库根目录的 .test-home，不碰真实 state）。selftest 覆盖：上下文影子刷新、persona 段顺序与变量、PTC 判定、`state` 纯读与 `sync-selection`、换模型后的下一步、工作区/模型合并绑定与“绑定变更立即重解析已固定自动会话”、MCP 按服务器分组、subagent 跳过、catalog 坏数据归一化与格式化落盘、多实例共享 state、v3/v4→v5 迁移、旧根 id（如 `codex-2`）不被误判为分支、显式 `parentId` 与 v4 `own` 推导、旧存储目录迁移、未来版本拒绝写回、按需捕获与 catalog 预算、`knownRev` 的 `unchanged` 小包、`apply` 批量写入，以及一个带真实 effect / state 更新的客户端交互 smoke（页面加载、绑定表、分组全选、预设树同级/分支/整棵子树复制、删除父预设连删整棵子树、分支继承与可见字符总量、通道筛选、开关草稿、徽标菜单）。`npm version patch|minor` 会先跑这两个（preversion），`npm publish` 前再跑一次（prepublishOnly）。
+
+## 发布
+
+npm 包通过 GitHub Actions 的 [`.github/workflows/publish.yml`](.github/workflows/publish.yml) 发布，使用 npm trusted publishing（OIDC），仓库里不保存长期 token。推送 `vX.Y.Z` 标签触发：工作流先校验标签与 `package.json` 版本一致、该版本尚未发布，再执行 `npm publish`（`prepublishOnly` 会跑 `check` + `test`）；npm 自动生成 provenance，发布不需要 `NODE_AUTH_TOKEN`。
+
+首次发布时包还不存在，而 trusted publisher 只能在已有包上配置，因此 0.4.0 先用一个临时的 granular token 手工发布一次，再在 npm 包设置里把 trusted publisher 指向本仓库的 `publish.yml`；配置完成后即可撤销该 token，后续版本只走 Actions。工作流遇到已发布版本会直接跳过，重复推送标签不会报错。

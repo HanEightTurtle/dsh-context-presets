@@ -56,6 +56,11 @@
 - 每一步都刷新消息列表（包括空数组），最新一步没有注入时不会继续显示上一步的消息。
 - 同名预设（默认都叫「未命名」）在绑定下拉和徽标菜单里追加 id，避免无法区分。
 
+### 发布
+
+- npm 发布改由 GitHub Actions（`.github/workflows/publish.yml`）通过 trusted publishing（OIDC）完成，不再需要长期 token；推送 `vX.Y.Z` 标签触发，工作流校验标签与 `package.json` 版本一致、跳过已发布版本，并由 npm 自动生成 provenance。
+- 0.4.0 是首次手工发布：包尚不存在时先用临时 granular token 发布，再配置 trusted publisher；此后撤销 token。
+
 ### 测试
 
 - 新增：绑定变更立即重解析已固定且能定位工作区的自动会话、v3 两表合并为 v5、旧存储目录迁移、v1-v3 旧根 id（如 `codex-2`）保持为根且配置不被截断、v4 完整分支配置推导 `own` 与显式 `parentId`、catalog 格式化落盘、MCP 按服务器分组、分组全选按钮、profile 树同级/分支/整棵子树复制与 id 分配、删除父预设连删整棵子树、分支继承与父级同步、可见字符总量。
