@@ -1,0 +1,28 @@
+# Dependencies and package output
+node_modules/
+*.tgz
+
+# Local test state (selftest writes here; never commit real captures)
+.test-home/
+
+# Local credentials and environment
+.env
+.env.*
+.npmrc
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+
+# Logs and editor/OS noise
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+coverage/
+
+# Private agent instructions
+AGENTS.md

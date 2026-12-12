@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Context presets",
+    "description": "Per-session and per-model context presets for DeepSeek Harness. Open Context presets in the left sidebar, or use the “Preset …” chip beside the composer. Browse every prompt section, runtime context, tool schema, skill, and session injection, then include, exclude, or rewrite each entry. The entries page aggregates global, agent, plugin, MCP, skill, and workspace entries; the first user message pins the profile name, and later profile edits apply on the next step."
+  }
+}

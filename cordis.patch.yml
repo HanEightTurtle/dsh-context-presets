@@ -1,0 +1,7 @@
+# dsh-context-presets bundle patch: mounts the preset store, the per-agent
+# system-prompt waterfall, tool restrictions, and the /context-presets-rpc
+# surface used by the web client half.
+- insert:
+    - id: context-presets
+      name: dsh-context-presets
+      config: {}
