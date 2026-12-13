@@ -121,7 +121,7 @@ window.__ModuleLoader__.load({
       "origin.skillText": "技能 · {provider}",
       "origin.messageText": "会话注入 · {name}",
       "bindings.heading": "工作区 / 模型 → 预设",
-      "bindings.hint": "绑定表从上到下匹配，命中第一行即停止。一行可以只填工作区、只填模型，或两者都填；两者都填最具体，只填一项的行会自动排到最后。工作区按绝对路径精确匹配；模型支持 * 和前缀通配（如 gpt-6.2-*）。被上面更宽或相同的行完全覆盖、运行时永远不会命中的行会标为「优先级无效」。",
+      "bindings.hint": "绑定表从上到下匹配，命中第一行即停止。一行可以只填工作区、只填模型，或两者都填；两者都填最具体，只填一项的行会自动排到最后。拖动左侧手柄可调整同一组内的先后顺序（手柄聚焦后也可用 ↑ / ↓）。工作区按绝对路径精确匹配；模型支持 * 和前缀通配（如 gpt-6.2-*）。被上面更宽或相同的行完全覆盖、运行时永远不会命中的行会标为「优先级无效」。",
       "bindings.workspace": "工作区",
       "bindings.workspacePlaceholder": "留空表示不限工作区",
       "bindings.model": "模型",
@@ -132,8 +132,8 @@ window.__ModuleLoader__.load({
       "bindings.empty": "还没有绑定；点「添加」创建一行。",
       "bindings.invalid": "优先级无效",
       "bindings.invalidTitle": "上面已有更宽或相同的行覆盖了这一行，运行时不会命中；可以调整行顺序或删掉它。",
-      "bindings.moveUp": "上移",
-      "bindings.moveDown": "下移",
+      "bindings.dragTitle": "拖动排序",
+      "bindings.dragAria": "第 {index} 行，共 {count} 行；拖动或按上下方向键排序",
       "overview.estimate": "条目预估（字符）",
       "overview.estimateNote": "按当前选中预设的已启用条目估算",
       "overview.total": "预设合计",
@@ -326,7 +326,7 @@ window.__ModuleLoader__.load({
       "origin.skillText": "Skill · {provider}",
       "origin.messageText": "Session injection · {name}",
       "bindings.heading": "Workspace / model → profile",
-      "bindings.hint": "Matches top to bottom and stops at the first hit. A row may fill only a workspace, only a model, or both; rows filling both are the specific ones, and single-field rows are kept last automatically. Workspaces match by absolute path; models accept * and prefix wildcards (gpt-6.2-*). A row fully covered by a broader or identical row above is marked “Shadowed” because it can never be reached.",
+      "bindings.hint": "Matches top to bottom and stops at the first hit. A row may fill only a workspace, only a model, or both; rows filling both are the specific ones, and single-field rows are kept last automatically. Drag the handle on the left to reorder a row within its group (or focus the handle and use ↑ / ↓). Workspaces match by absolute path; models accept * and prefix wildcards (gpt-6.2-*). A row fully covered by a broader or identical row above is marked “Shadowed” because it can never be reached.",
       "bindings.workspace": "Workspace",
       "bindings.workspacePlaceholder": "Empty means any workspace",
       "bindings.model": "Model",
@@ -337,8 +337,8 @@ window.__ModuleLoader__.load({
       "bindings.empty": "No bindings yet; press “Add” to create a row.",
       "bindings.invalid": "Shadowed",
       "bindings.invalidTitle": "A broader or identical row above already covers this one, so it never matches; reorder or remove it.",
-      "bindings.moveUp": "Move up",
-      "bindings.moveDown": "Move down",
+      "bindings.dragTitle": "Drag to reorder",
+      "bindings.dragAria": "Row {index} of {count}; drag or use the arrow keys to reorder",
       "overview.estimate": "Entry estimate (chars)",
       "overview.estimateNote": "Estimated from the selected preset's enabled entries",
       "overview.total": "Preset total",
@@ -662,6 +662,13 @@ window.__ModuleLoader__.load({
       ".cp-table th{text-align:left;font-weight:500;color:var(--dsw-alias-label-secondary);padding:6px 8px;border-bottom:0.5px solid var(--dsw-alias-border-l2);}",
       ".cp-table td{padding:6px 8px;border-bottom:0.5px solid var(--dsw-alias-border-l2);}",
       ".cp-binding-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}",
+      ".cp-drag-head{width:30px;}",
+      ".cp-drag{display:inline-flex;align-items:center;justify-content:center;width:22px;height:26px;border-radius:6px;color:var(--dsw-alias-label-secondary);cursor:grab;user-select:none;letter-spacing:-2px;}",
+      ".cp-drag:hover,.cp-drag:focus-visible{background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-primary);}",
+      ".cp-drag:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px;}",
+      ".cp-table tr.cp-dragging{opacity:.45;}",
+      ".cp-table tr.cp-drop-before td{box-shadow:inset 0 2px 0 var(--dsw-alias-brand-primary);}",
+      ".cp-table tr.cp-drop-after td{box-shadow:inset 0 -2px 0 var(--dsw-alias-brand-primary);}",
       ".cp-drawer{position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.4);}",
       ".cp-drawer-card{display:flex;flex-direction:column;gap:10px;width:min(920px,92vw);max-height:84vh;padding:16px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);border:0.5px solid var(--dsw-alias-border-l2);}",
       ".cp-drawer-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;}",
@@ -774,6 +781,19 @@ window.__ModuleLoader__.load({
       const swapped = next[index];
       next[index] = next[target];
       next[target] = swapped;
+      return orderBindings(next);
+    }
+    // Drag-and-drop moves within the same specificity group. Cross-group drops
+    // are rejected because orderBindings() always keeps both-field rows first.
+    function dropBinding(list, from, to, after) {
+      const next = list.slice();
+      if (from === to || !next[from] || !next[to]) return next;
+      if (bindingRank(next[from]) !== bindingRank(next[to])) return next;
+      const moved = next.splice(from, 1)[0];
+      let at = to;
+      if (from < to) at -= 1;
+      if (after) at += 1;
+      next.splice(at, 0, moved);
       return orderBindings(next);
     }
 
@@ -1313,6 +1333,7 @@ window.__ModuleLoader__.load({
       const [drawer, setDrawer] = useState(null);
       const [drafts, setDrafts] = useState({});
       const [bindings, setBindings] = useState([]);
+      const [dragBinding, setDragBinding] = useState(null);
       const [bindingsDirty, setBindingsDirty] = useState(false);
       const [profileTreeOpen, setProfileTreeOpen] = useState(false);
       const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1867,13 +1888,36 @@ window.__ModuleLoader__.load({
         setBindings(orderBindings(next));
         markBindingsDirty(true);
       };
-      const canMove = (index, direction) => {
-        const rank = bindingRank(bindingRows[index]);
-        for (let at = index + direction; at >= 0 && at < bindingRows.length; at += direction) {
-          if (bindingRank(bindingRows[at]) === rank) return true;
-          if (bindingRank(bindingRows[at]) !== rank) return false;
+      const dropAfterPointer = (event) => {
+        const row = event && event.currentTarget;
+        if (!row || typeof row.getBoundingClientRect !== "function") return false;
+        const rect = row.getBoundingClientRect();
+        return rect.height > 0 && event.clientY > rect.top + rect.height / 2;
+      };
+      const canDropAt = (index) => dragBinding !== null && bindingRank(bindingRows[dragBinding.from]) === bindingRank(bindingRows[index]);
+      const onRowDragOver = (event, index) => {
+        if (!canDropAt(index)) {
+          if (dragBinding !== null && dragBinding.over !== null) setDragBinding({ ...dragBinding, over: null });
+          return;
         }
-        return false;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+        const after = dropAfterPointer(event);
+        if (dragBinding.over !== index || dragBinding.after !== after) setDragBinding({ ...dragBinding, over: index, after });
+      };
+      const onRowDrop = (event, index) => {
+        if (!canDropAt(index)) return;
+        event.preventDefault();
+        const from = dragBinding.from;
+        const after = dropAfterPointer(event);
+        setDragBinding(null);
+        if (from === index) return;
+        const current = orderBindings(bindings || []);
+        const moved = dropBinding(current, from, index, after);
+        if (moved.every((row, at) => row.id === current[at].id)) return;
+        updateBindings((next) => {
+          next.splice(0, next.length, ...moved);
+        });
       };
       const bindingsPanel = h("div", { className: "cp-card" },
         h("div", { className: "cp-card-head" }, t("bindings.heading"), h("span", { className: "cp-grow" }),
@@ -1889,6 +1933,7 @@ window.__ModuleLoader__.load({
           ? h("div", { className: "cp-muted", style: { marginTop: 10 } }, t("bindings.empty"))
           : h("table", { className: "cp-table" },
             h("thead", null, h("tr", null,
+              h("th", { className: "cp-drag-head" }, ""),
               h("th", null, t("bindings.workspace")),
               h("th", null, t("bindings.model")),
               h("th", null, t("bindings.profile")),
@@ -1896,7 +1941,47 @@ window.__ModuleLoader__.load({
             h("tbody", null,
               ...bindingRows.map((binding, index) => {
                 const known = knownWorkspaces.find((workspace) => workspace.path === binding.workspace);
-                return h("tr", { key: binding.id || String(index), style: binding.invalid ? { opacity: .58 } : undefined },
+                const rowClass = ["cp-binding-row"];
+                if (dragBinding !== null && dragBinding.from === index) rowClass.push("cp-dragging");
+                if (dragBinding !== null && dragBinding.over === index && dragBinding.from !== index) {
+                  rowClass.push(dragBinding.after ? "cp-drop-after" : "cp-drop-before");
+                }
+                return h("tr", {
+                  key: binding.id || String(index),
+                  className: rowClass.join(" "),
+                  style: binding.invalid ? { opacity: .58 } : undefined,
+                  onDragOver: (event) => onRowDragOver(event, index),
+                  onDrop: (event) => onRowDrop(event, index),
+                },
+                  h("td", { className: "cp-drag-head" }, h("span", {
+                    className: "cp-drag",
+                    draggable: true,
+                    role: "button",
+                    tabIndex: 0,
+                    title: t("bindings.dragTitle"),
+                    "aria-label": t("bindings.dragAria", { index: index + 1, count: bindingRows.length }),
+                    onDragStart: (event) => {
+                      setDragBinding({ from: index, over: null, after: false });
+                      if (event.dataTransfer) {
+                        event.dataTransfer.effectAllowed = "move";
+                        try { event.dataTransfer.setData("text/plain", String(index)); } catch (error) {}
+                        if (typeof event.dataTransfer.setDragImage === "function" && event.currentTarget) {
+                          try { event.dataTransfer.setDragImage(event.currentTarget, 10, 12); } catch (error) {}
+                        }
+                      }
+                    },
+                    onDragEnd: () => setDragBinding(null),
+                    onKeyDown: (event) => {
+                      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+                      event.preventDefault();
+                      const direction = event.key === "ArrowUp" ? -1 : 1;
+                      setDragBinding(null);
+                      updateBindings((next) => {
+                        const moved = moveBinding(next, index, direction);
+                        next.splice(0, next.length, ...moved);
+                      });
+                    },
+                  }, "⠿")),
                   h("td", null, h("input", {
                     className: "cp-input",
                     list: knownWorkspaces.length > 0 ? "cp-workspace-paths" : undefined,
@@ -1918,12 +2003,6 @@ window.__ModuleLoader__.load({
                   }, ...profiles.map((profile) => h("option", { key: profile.id, value: profile.id }, uniqueProfileLabel(profile, profiles))))),
                   h("td", null, h("div", { className: "cp-binding-actions" },
                     binding.invalid ? h("span", { className: "cp-badge warn", title: t("bindings.invalidTitle") }, t("bindings.invalid")) : null,
-                    h("button", { className: "cp-btn", disabled: !canMove(index, -1), title: t("bindings.moveUp"), onClick: () => {
-                      updateBindings((next) => { const moved = moveBinding(next, index, -1); next.splice(0, next.length, ...moved); });
-                    } }, "↑"),
-                    h("button", { className: "cp-btn", disabled: !canMove(index, 1), title: t("bindings.moveDown"), onClick: () => {
-                      updateBindings((next) => { const moved = moveBinding(next, index, 1); next.splice(0, next.length, ...moved); });
-                    } }, "↓"),
                     h("button", { className: "cp-btn", onClick: () => {
                       updateBindings((next) => next.splice(index, 1));
                     } }, t("common.remove"))

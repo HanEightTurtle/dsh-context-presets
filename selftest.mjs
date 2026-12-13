@@ -1177,20 +1177,52 @@ await settle()
 tree = page.tree()
 if (!textOf(tree).includes('bindings.heading')) throw new Error('bindings panel did not render')
 if (!textOf(tree).includes('bindings.hint')) throw new Error('bindings hint missing')
+const bindingTable = findAll(tree, (node) => node.props && node.props.className === 'cp-table')[0]
+if (!bindingTable) throw new Error('binding table missing')
 if (!textOf(tree).includes('Alpha') || !textOf(tree).includes('Beta')) throw new Error('known workspaces missing from the picker')
 const workspaceInputs = findAll(tree, (node) => node.type === 'input' && node.props.value === 'C:/workspace-beta')
 if (workspaceInputs.length === 0) throw new Error('workspace binding row missing')
 const modelInputs = findAll(tree, (node) => node.type === 'input' && node.props.value === 'deepseek-flash')
 if (modelInputs.length === 0) throw new Error('model binding row missing')
-const wildcardInput = modelInputs[0]
+// Rows reorder by dragging the handle; the old up/down arrow buttons are gone.
+const bindingRowNodes = (value) => findAll(value, (node) => node.type === 'tr' && node.props && String(node.props.className || '').includes('cp-binding-row'))
+const bindingRowValues = (value) => bindingRowNodes(value).map((row) => findAll(row, (node) => node.type === 'input').map((input) => input.props.value))
+const bindingRowsBefore = bindingRowValues(bindingTable)
+const dragHandles = findAll(bindingTable, (node) => node.props && node.props.className === 'cp-drag')
+if (dragHandles.length !== bindingRowsBefore.length) throw new Error('drag handle missing from a binding row: ' + dragHandles.length + '/' + bindingRowsBefore.length)
+if (findAll(bindingTable, (node) => node.type === 'button' && (textOf(node) === '↑' || textOf(node) === '↓')).length > 0) {
+  throw new Error('binding up/down arrows were not removed')
+}
+if (bindingRowsBefore.length < 3) throw new Error('binding drag fixture too small: ' + JSON.stringify(bindingRowsBefore))
+dragHandles[0].props.onDragStart({ dataTransfer: { effectAllowed: '', setData() {}, setDragImage() {} }, currentTarget: null })
+await settle()
+tree = page.tree()
+const dragRows = bindingRowNodes(tree)
+dragRows[2].props.onDragOver({ preventDefault() {}, dataTransfer: {}, currentTarget: null })
+dragRows[2].props.onDrop({ preventDefault() {}, dataTransfer: {}, currentTarget: null })
+await settle()
+tree = page.tree()
+const bindingRowsAfter = bindingRowValues(tree)
+if (bindingRowsAfter[0][0] === bindingRowsBefore[0][0] || bindingRowsAfter[1][0] !== bindingRowsBefore[0][0]) {
+  throw new Error('drag did not move the binding row: ' + JSON.stringify({ before: bindingRowsBefore, after: bindingRowsAfter }))
+}
+if (!textOf(tree).includes('page.apply.unsaved')) throw new Error('drag did not mark the binding draft dirty')
+// The handle keeps a keyboard path: ↑ moves the focused row back within its group.
+const movedHandles = findAll(tree, (node) => node.props && node.props.className === 'cp-drag')
+movedHandles[1].props.onKeyDown({ key: 'ArrowUp', preventDefault() {} })
+await settle()
+tree = page.tree()
+const bindingRowsRestored = bindingRowValues(tree)
+if (bindingRowsRestored[0][0] !== bindingRowsBefore[0][0] || bindingRowsRestored[1][0] !== bindingRowsBefore[1][0]) {
+  throw new Error('keyboard reorder did not restore the row: ' + JSON.stringify(bindingRowsRestored))
+}
+const wildcardInput = findAll(tree, (node) => node.type === 'input' && node.props.value === 'deepseek-flash')[0]
 wildcardInput.props.onChange({ target: { value: '*' } })
 await settle()
 tree = page.tree()
 if (!textOf(tree).includes('bindings.invalid')) throw new Error('shadowed binding row was not marked')
 const invalidBadges = findAll(tree, (node) => node.props && node.props.className === 'cp-badge warn' && textOf(node) === 'bindings.invalid')
 if (invalidBadges.length === 0) throw new Error('shadowed binding badge missing')
-const bindingTable = findAll(tree, (node) => node.props && node.props.className === 'cp-table')[0]
-if (!bindingTable) throw new Error('binding table missing')
 if (!textOf(tree).includes('page.tab.entries') || textOf(tree).includes('page.tab.workspaces')) throw new Error('old bindings tabs survived')
 const backToEntries = findAll(tree, (node) => node.type === 'button' && textOf(node) === 'page.tab.entries')[0]
 backToEntries.props.onClick()

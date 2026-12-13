@@ -28,7 +28,7 @@
 | 页签 | 内容 |
 |---|---|
 | 条目 | 目录 + 过滤 + 逐条开关/改写 + 分组全选 + 当前显示字符总量 + 预设管理 |
-| 绑定 | 工作区 / 模型 → 预设的统一表格。一行可只填工作区、只填模型或两者都填；工作区按绝对路径精确匹配，模型与 provider 无关并支持 `*` 与前缀通配（如 `gpt-6.2-*`）。表内从上到下匹配，命中第一行即停止；两项都填的行更具体，只填一项的行自动排到最后；被上面更宽或相同行完全覆盖的行标为「优先级无效」。工作区路径按宿主 workspace 注册表归一（realpath、分隔符、末尾斜杠、Windows 大小写），可从已知工作区下拉选择，也可直接输入 |
+| 绑定 | 工作区 / 模型 → 预设的统一表格。一行可只填工作区、只填模型或两者都填；工作区按绝对路径精确匹配，模型与 provider 无关并支持 `*` 与前缀通配（如 `gpt-6.2-*`）。表内从上到下匹配，命中第一行即停止；两项都填的行更具体，只填一项的行自动排到最后；被上面更宽或相同行完全覆盖的行标为「优先级无效」。行可用左侧手柄拖动排序（仅限同一具体度分组，也可聚焦手柄后按 ↑ / ↓）。工作区路径按宿主 workspace 注册表归一（realpath、分隔符、末尾斜杠、Windows 大小写），可从已知工作区下拉选择，也可直接输入 |
 | 概览 | 只针对「条目」页当前选中的预设做字符预估：段落 / 上下文 / 工具 / 技能 / 启用条目数和最重的分组；不读取会话、不显示宿主实测 |
 
 ## 会话上下文页
@@ -59,7 +59,7 @@
 | $DSH_HOME/storages/context-presets/state.json | 5 | STATE_VERSION |
 | $DSH_HOME/storages/context-presets/catalog.json | 1 | CATALOG_VERSION |
 | 预设导出 JSON（`kind: dsh-context-presets/profile`） | 1 | client.js |
-| 插件包版本 | 0.4.2 | package.json / `export const version` |
+| 插件包版本 | 0.5.0 | package.json / `export const version` |
 
 版本对不上的 catalog.json 不读，插件启动后按「没有缓存」的路径重新扫描一次；state.json v1 / v2 / v3 / v4 会在加载时迁移为 v5（v1 丢弃会话里的整份快照，v2/v3 把旧绑定数据合并成一张表并按“两项都填的行在前、只填一项的行在后”排序，v4 为分支推导 `own` 并按新的父级继承规则规范化；v1-v3 没有分支概念，所有旧 profile 都保留为根，不会被 id 前缀重新挂到父级），state.json 的版本高于当前插件时拒绝加载、也拒绝写回（避免旧插件把新格式降级覆盖），只保持只读的默认状态。
 
@@ -78,7 +78,7 @@
 
 ## 安装 / 更新
 
-当前版本：0.4.2（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH 0.2.2-rc.5 起、0.3.0 之前（在 peerDependencies 中声明，optional；范围写成显式预发布分支，0.2.3 的预发布也匹配）。许可：MIT，见 [LICENSE](LICENSE)。
+当前版本：0.5.0（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH 0.2.2-rc.5 起、0.3.0 之前（在 peerDependencies 中声明，optional；范围写成显式预发布分支，0.2.3 的预发布也匹配）。许可：MIT，见 [LICENSE](LICENSE)。
 
 `package.json` 声明了 `dsh.bundle`（指向 `cordis.patch.yml`）与 `dsh.client`，所以这个仓库可以直接用 `dsh plugin add` 安装，前端面板由宿主挂载；`@deepseek-ai/*` 只作为 peer，不作为硬依赖。
 
@@ -88,7 +88,7 @@
 
 发布到 npm 后，也可以按版本号安装（明确写版本，避免 pnpm 跳过 24 小时内发布的新版本）：
 
-    dsh plugin --profile web add dsh-context-presets@0.4.2
+    dsh plugin --profile web add dsh-context-presets@0.5.0
 
 也可以在 Web 的 **Plugins → Add plugin** 里选择本地目录；插件包已包含 `locale/*.json`、`icon.svg`、`icon-180.png` 和 bundle 展示字段。或者覆盖 profile 的 node_modules/dsh-context-presets 下的 index.js / client.js / package.json / README.md / locale / icon.svg / icon-180.png 再重启。
 
@@ -126,7 +126,7 @@
     npm run check
     npm test
 
-catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调整（selftest 设成 30ms）。check 做语法检查 + `scripts/check-manifest.mjs`（版本一致性、exports/files 目标、bundle patch、`@deepseek-ai/*` 只走 peer、locale 元数据与键对齐、`icon.svg` 大小/格式、`icon-180.png` 方形位图与打包、以及可选的 `screenshots.json` 规则、客户端 `t()` 键覆盖），test 跑离线 selftest（使用仓库根目录的 .test-home，不碰真实 state）。selftest 覆盖：上下文影子刷新、persona 段顺序与变量、PTC 判定、`state` 纯读与 `sync-selection`、换模型后的下一步、工作区/模型合并绑定与“绑定变更立即重解析已固定自动会话”、MCP 按服务器分组、fresh subagent 继承与无父级 subagent 跳过、catalog 坏数据归一化与格式化落盘、多实例共享 state、v3/v4→v5 迁移、旧根 id（如 `codex-2`）不被误判为分支、显式 `parentId` 与 v4 `own` 推导、旧存储目录迁移、未来版本拒绝写回、按需捕获与 catalog 预算、`knownRev` 的 `unchanged` 小包、`apply` 批量写入，以及一个带真实 effect / state 更新的客户端交互 smoke（页面加载、绑定表、分组全选、预设树同级/分支/整棵子树复制、删除父预设连删整棵子树、分支继承与可见字符总量、通道筛选、开关草稿、徽标菜单）。`npm version patch|minor` 会先跑这两个（preversion），`npm publish` 前再跑一次（prepublishOnly）。
+catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调整（selftest 设成 30ms）。check 做语法检查 + `scripts/check-manifest.mjs`（版本一致性、exports/files 目标、bundle patch、`@deepseek-ai/*` 只走 peer、locale 元数据与键对齐、`icon.svg` 大小/格式、`icon-180.png` 方形位图与打包、以及可选的 `screenshots.json` 规则、客户端 `t()` 键覆盖），test 跑离线 selftest（使用仓库根目录的 .test-home，不碰真实 state）。selftest 覆盖：上下文影子刷新、persona 段顺序与变量、PTC 判定、`state` 纯读与 `sync-selection`、换模型后的下一步、工作区/模型合并绑定与“绑定变更立即重解析已固定自动会话”、绑定表拖动排序与箭头按钮移除、MCP 按服务器分组、fresh subagent 继承与无父级 subagent 跳过、catalog 坏数据归一化与格式化落盘、多实例共享 state、v3/v4→v5 迁移、旧根 id（如 `codex-2`）不被误判为分支、显式 `parentId` 与 v4 `own` 推导、旧存储目录迁移、未来版本拒绝写回、按需捕获与 catalog 预算、`knownRev` 的 `unchanged` 小包、`apply` 批量写入，以及一个带真实 effect / state 更新的客户端交互 smoke（页面加载、绑定表、分组全选、预设树同级/分支/整棵子树复制、删除父预设连删整棵子树、分支继承与可见字符总量、通道筛选、开关草稿、徽标菜单）。`npm version patch|minor` 会先跑这两个（preversion），`npm publish` 前再跑一次（prepublishOnly）。
 
 ## 发布
 

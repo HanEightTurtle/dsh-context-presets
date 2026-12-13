@@ -17,7 +17,7 @@ import { dirname, join, resolve as resolvePath } from 'node:path'
 
 export const name = 'context-presets'
 export const inject = ['tools', 'systemPrompt', 'webServer']
-export const version = '0.4.2'
+export const version = '0.5.0'
 
 const RPC_PATH = '/context-presets-rpc'
 // state.json and catalog.json are the only documents that outlive the process,
