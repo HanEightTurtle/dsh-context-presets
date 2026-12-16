@@ -16,7 +16,12 @@ writeFileSync(testHome + '/storages/context-presets/catalog.json', JSON.stringif
       id: 'persisted-capture', at: Date.now() - 1000, version: 1, scope: 'session', sessionId: 'session-persisted',
       profileId: null, provider: null, model: null, ptc: false,
       sections: [{ name: 'persisted:section', channel: 'sections', group: 'persisted', owner: 'host', origin: 'builtin', provider: 'host', chars: 6, tokens: 1, on: true, overridden: false, text: 'persisted', source: 'persisted' }],
-      contexts: [], tools: [], skills: [], messages: [],
+      contexts: [], tools: [], skills: [],
+      messages: [
+        { name: 'tool-registry', channel: 'messages', group: 'tool-registry', origin: 'message', provider: 'tool-registry', chars: 4, on: true, blocked: false, overridden: false, text: 'tool', source: 'tool' },
+        { name: 'runtime-context', channel: 'messages', group: 'runtime-context', origin: 'message', provider: 'runtime-context', chars: 3, on: true, blocked: false, overridden: false, text: 'cwd', source: 'cwd' },
+        { name: 'time-context', channel: 'messages', group: 'time-context', origin: 'preset', provider: 'standard', chars: 4, on: true, blocked: false, overridden: false, text: 'time', source: 'time' },
+      ],
       totals: { sections: 1, contexts: 0, tools: 0, skills: 0, messages: 0, all: 1 },
       host: { system: null, tools: null, messages: null, window: null },
     },
@@ -241,16 +246,99 @@ let mounted = null
 let rejectNext = null
 let schemaCalls = 0
 let skillListCalls = 0
+let preStepOptions = null
+const presetStandardKey = { preset: 'standard-key' }
+const presetCordisKey = { preset: 'cordis-key' }
+const presetKeys = { standard: presetStandardKey, cordis: presetCordisKey }
+const presetInventory = [
+  {
+    id: 'standard', name: 'Standard', isDefault: true,
+    rows: [
+      { moduleName: '@deepseek-ai/dsh-time-context', enabled: true },
+      { moduleName: '@deepseek-ai/dsh-agent-instructions', enabled: true },
+      { moduleName: '@deepseek-ai/dsh-tool-skill', enabled: true },
+      { moduleName: '@deepseek-ai/dsh-tool-fs', enabled: true },
+      { moduleName: '@deepseek-ai/dsh-tool-jobs', enabled: true },
+      { moduleName: '@deepseek-ai/dsh-tool-schedule', enabled: true },
+      { moduleName: '@deepseek-ai/dsh-tool-goal', enabled: true },
+    ],
+  },
+  {
+    id: 'cordis', name: 'Cordis', isDefault: false,
+    rows: [
+      { moduleName: '@deepseek-ai/dsh-time-context', enabled: true },
+      { moduleName: '@deepseek-ai/dsh-agent-instructions', enabled: true },
+    ],
+  },
+]
+const named = (rows) => {
+  const map = new Map(rows.map(([name, value]) => [name, value]))
+  return {
+    values: () => map.values(),
+    entries: () => map.entries(),
+    has: (name) => map.has(name),
+    get: (name) => map.get(name),
+    isEmpty: () => map.size === 0,
+  }
+}
+const globalPromptLayer = {
+  sections: named([['harness:identity', { name: 'harness:identity', text: 'global identity' }]]),
+  contexts: named([['working-directory:current', { name: 'working-directory:current', text: 'cwd C:/tmp' }]]),
+}
+const standardPromptLayer = {
+  sections: named([
+    ['deployment:persona-prefix', { name: 'deployment:persona-prefix', text: 'You are a coding agent powered by {{model}} model.' }],
+    ['tool:read', { name: 'tool:read', text: 'Use the read tool.' }],
+  ]),
+  contexts: named([['harness:source', { name: 'harness:source', text: 'source text' }]]),
+}
+const globalToolsLayer = {
+  tools: named([
+    ['run_code', { definition: { name: 'run_code', description: 'run', parameters: { type: 'object' } } }],
+    ['office_convert', { definition: { name: 'office_convert', description: 'convert', parameters: { type: 'object' } } }],
+  ]),
+}
+const standardToolsLayer = {
+  tools: named([
+    ['pwsh', { definition: { name: 'pwsh', description: 'shell', parameters: { type: 'object' } } }],
+    ['conditional_tool', { definition: { name: 'conditional_tool', description: 'conditional', parameters: { type: 'object' } } }],
+  ]),
+}
+const agentPresetsService = {
+  compositionInventory: async () => presetInventory,
+  list: async () => presetInventory.map(({ rows, ...rest }) => rest),
+  acquireScope: async (id) => ({ key: presetKeys[id], [Symbol.asyncDispose]: async () => {} }),
+  composedPreset: (agentCtx) => {
+    for (const candidate of agents.values()) if (candidate && candidate.ctx === agentCtx) return 'standard'
+    return null
+  },
+  presetForSession: (session) => session && typeof session.id === 'string' && session.id.indexOf('session-') === 0 ? 'standard' : null,
+}
+const skillSummaries = (options = {}) => {
+  if (options.scope === presetStandardKey) {
+    return [
+      { name: 'office', description: 'Create Office files', provider: 'dsh-office' },
+      { name: 'dsh-doc', description: 'DeepSeek Harness docs', provider: 'dsh-doc' },
+    ]
+  }
+  if (options.cwd === 'C:/other') return [{ name: 'dsh-doc', description: 'DeepSeek Harness docs', provider: 'dsh-doc' }]
+  return [{ name: 'office', description: 'Create Office files', provider: 'dsh-office' }]
+}
 const ctx = {
   on,
   get(name) {
-    if (name === 'skills') return { list: async () => { skillListCalls += 1; return [{ name: 'office', description: 'Create Office files', provider: 'dsh-office' }] } }
+    if (name === 'skills') return { list: async (options = {}) => { skillListCalls += 1; return skillSummaries(options) } }
+    if (name === 'agentPresets') return agentPresetsService
     if (name === 'agents') return { get: (id) => agents.get(id), list: () => [...agents.values()] }
     if (name === 'sessionProjections') return { snapshot: () => ({ values: { modelSelection: { pending: { provider: 'cpa', model: 'stale-default' }, lastUsed: null } } }) }
     return undefined
   },
   systemPrompt: {
-    layers: { merge: () => new Map([['working-directory:current', { order: 10, required: true, text: 'cwd' }]]) },
+    layers: {
+      global: globalPromptLayer,
+      scoped: new Map([[presetStandardKey, standardPromptLayer]]),
+      merge: () => new Map([['working-directory:current', { order: 10, required: true, text: 'cwd' }]]),
+    },
     assemble: async (context = {}) => ({
       sections: context.scope
         ? [{ name: 'context:file-reference', text: 'files' }, { name: 'tool:read', text: 'Use the read tool.', order: 1100 }, { name: 'tools:sdk', text: 'sdk' }]
@@ -271,6 +359,10 @@ const ctx = {
     })
   },
   tools: {
+    layers: {
+      global: globalToolsLayer,
+      scoped: new Map([[presetStandardKey, standardToolsLayer]]),
+    },
     schemas: (scope) => {
       schemaCalls += 1
       const list = [
@@ -296,7 +388,13 @@ const agent = {
   session,
   model: { current: () => ({ provider: 'cpa', model: 'deepseek-flash' }) },
   ctx: {
-    on(event, fn) { const list = handlers.get('agent:' + event) || []; list.push(fn); handlers.set('agent:' + event, list); return () => {} },
+    on(event, fn, options) {
+      const list = handlers.get('agent:' + event) || []
+      list.push(fn)
+      handlers.set('agent:' + event, list)
+      if (event === 'agent/pre-step') preStepOptions = options
+      return () => {}
+    },
     effect(fn) { fn(); return () => {} },
     inject(deps, callback) { callback({ tools: { definitions: () => [{ name: 'run_code' }, { name: 'pwsh' }, { name: 'conditional_tool' }], restrict: ({ deny }) => { restrictedTools.push(...(deny || [])); const blocked = (deny || []).filter((name) => name === 'pwsh'); if (blocked.length > 0) throw new Error('tools.restrict() names unknown global tool "pwsh"; known global tools: run_code'); return () => {} } }, skills: { register: (skill) => { restrictedSkills.push(skill.name); return () => {} } }, systemPrompt: { layers: { merge: () => new Map([['working-directory:current', { order: 10, required: true, text: 'cwd' }], ['harness:source', { order: 30, required: false, text: 'source', interpolate: false }], ['app:web-surface', { order: 40, required: false, text: 'web' }]]) }, context: (entry) => { shadowedContexts.push(entry); return () => {} } } }); return { dispose: async () => { disposedFibers.push(deps.join('+')) } } },
   },
@@ -310,9 +408,9 @@ const sessionStore = new Map()
 ctx.get = (name) => {
   if (name === 'skills') return { list: async (options = {}) => {
     skillListCalls += 1
-    if (options.cwd === 'C:/other') return [{ name: 'dsh-doc', description: 'DeepSeek Harness docs', provider: 'dsh-doc' }]
-    return [{ name: 'office', description: 'Create Office files', provider: 'dsh-office' }]
+    return skillSummaries(options)
   } }
+  if (name === 'agentPresets') return agentPresetsService
   if (name === 'agents') return { get: (id) => agents.get(id), list: () => [...agents.values()] }
   if (name === 'sessions') return { get: (id) => sessionStore.get(id), list: () => [...sessionStore.values()] }
   if (name === 'workspaceRegistry') return {
@@ -367,7 +465,32 @@ if (!inventorySections.includes('harness:identity') || !inventorySections.includ
 if (!inventorySkills.includes('office') || !inventorySkills.includes('dsh-doc')) {
   throw new Error('inventory lost a workspace skill: ' + inventorySkills.join(','))
 }
-console.log('INVENTORY OK', JSON.stringify({ sections: inventorySections, skills: inventorySkills }))
+const inventoryDshDoc = inventory.value.capture.skills.find((row) => row.name === 'dsh-doc')
+if (!inventoryDshDoc || inventoryDshDoc.origin !== 'preset' || inventoryDshDoc.provider !== 'standard') {
+  throw new Error('preset skill not attributed: ' + JSON.stringify(inventoryDshDoc))
+}
+const inventoryToolRead = inventory.value.capture.sections.find((row) => row.name === 'tool:read')
+if (!inventoryToolRead || inventoryToolRead.origin !== 'preset') throw new Error('inventory section lost preset origin: ' + JSON.stringify(inventoryToolRead))
+const inventoryTime = inventory.value.capture.messages.find((row) => row.name === 'time-context')
+if (!inventoryTime || inventoryTime.origin !== 'preset' || inventoryTime.provider !== 'standard') {
+  throw new Error('global inventory did not advertise time-context from the preset: ' + JSON.stringify(inventory.value.capture.messages))
+}
+if (inventoryTime.suppressible !== true) throw new Error('time-context placeholder is not suppressible: ' + JSON.stringify(inventoryTime))
+const inventoryToolGoal = inventory.value.capture.messages.find((row) => row.name === 'tool-goal')
+if (!inventoryToolGoal || inventoryToolGoal.origin !== 'preset' || inventoryToolGoal.provider !== 'standard' || inventoryToolGoal.suppressible !== true) {
+  throw new Error('global inventory did not advertise a switchable tool-goal from the preset: ' + JSON.stringify(inventoryToolGoal))
+}
+for (const kind of ['model-selection', 'action-cards', 'cordis-host-runner', 'repeat-tool-reminder', 'tmux-context', 'webhook']) {
+  const row = inventory.value.capture.messages.find((item) => item.name === kind)
+  if (!row || row.suppressible !== true) throw new Error('host injection is not switchable in the global inventory: ' + kind + ' ' + JSON.stringify(row))
+}
+for (const kind of ['runtime-context', 'tool-registry', 'compact-checkpoint']) {
+  const row = inventory.value.capture.messages.find((item) => item.name === kind)
+  if (!row || row.suppressible !== false) throw new Error('immutable injection became switchable: ' + kind + ' ' + JSON.stringify(row))
+}
+const inventoryRuntime = inventory.value.capture.messages.find((row) => row.name === 'runtime-context')
+if (!inventoryRuntime || inventoryRuntime.origin !== 'message' || inventoryRuntime.suppressible !== false) throw new Error('global inventory lost the runtime-context kind')
+console.log('INVENTORY OK', JSON.stringify({ sections: inventorySections, skills: inventorySkills, messages: inventory.value.capture.messages.map((row) => row.name + ':' + row.origin) }))
 if (!mounted) throw new Error('rpc route not registered')
 
 async function call(method, payload) {
@@ -398,12 +521,26 @@ const capture = state.value.capture
 if (!capture) throw new Error('no capture')
 if (state.value.sessionPinned !== false) throw new Error('fresh session pinned before first user message')
 if (capture.sections.length !== 4) throw new Error('capture sections ' + capture.sections.length)
+if (!preStepOptions || preStepOptions.prepend !== true) throw new Error('pre-step listener is not prepended: ' + JSON.stringify(preStepOptions))
+const sectionOrigin = (name) => capture.sections.find((row) => row.name === name)
+if (sectionOrigin('harness:identity').origin !== 'builtin') throw new Error('global section lost builtin origin: ' + JSON.stringify(sectionOrigin('harness:identity')))
+if (sectionOrigin('tool:read').origin !== 'preset' || sectionOrigin('tool:read').provider !== 'standard') throw new Error('preset section not attributed: ' + JSON.stringify(sectionOrigin('tool:read')))
+const toolOrigin = (name) => capture.tools.find((row) => row.name === name)
+if (toolOrigin('run_code').origin !== 'builtin') throw new Error('global tool lost builtin origin: ' + JSON.stringify(toolOrigin('run_code')))
+if (toolOrigin('pwsh').origin !== 'preset' || toolOrigin('pwsh').provider !== 'standard') throw new Error('preset tool not attributed: ' + JSON.stringify(toolOrigin('pwsh')))
+if (toolOrigin('mcp__playwright__browser_click').origin !== 'mcp') throw new Error('MCP tool lost mcp origin')
+console.log('ORIGIN ATTRIBUTION OK')
 const entry = await call('entry-text', { session: 'session-test', channel: 'sections', name: 'tools:sdk' })
 if (!entry.value || !entry.value.text.startsWith('SDK BLOCK')) throw new Error('entry-text missing')
 const fromDisk = await call('state', { session: 'session-persisted' })
 if (!fromDisk.value || !fromDisk.value.capture) throw new Error('catalog v1 lost the session capture')
 if (fromDisk.value.capture.id !== 'persisted-capture') throw new Error('catalog v1 capture not loaded: ' + fromDisk.value.capture.id)
 if (fromDisk.value.capture.stale !== true) throw new Error('capture read from disk should be marked stale')
+const persistedMessage = (name) => fromDisk.value.capture.messages.find((row) => row.name === name)
+if (persistedMessage('tool-registry').suppressible !== false || persistedMessage('runtime-context').suppressible !== false) {
+  throw new Error('legacy immutable message became switchable: ' + JSON.stringify(fromDisk.value.capture.messages))
+}
+if (persistedMessage('time-context').suppressible !== true) throw new Error('legacy toggleable message lost its toggle: ' + JSON.stringify(fromDisk.value.capture.messages))
 console.log('CATALOG V1 OK', JSON.stringify({ id: fromDisk.value.capture.id, stale: fromDisk.value.capture.stale }))
 const broken = await call('state', { session: 'session-broken' })
 if (!broken.value || !broken.value.capture) throw new Error('broken catalog entry was not normalized')
@@ -796,12 +933,25 @@ await pre({ step: 2, modelSelection: { provider: 'cpa', model: 'deepseek-flash' 
   messages: [
     { source: { kind: 'skill-catalog' }, content: [{ type: 'text', text: '- office: office skills' }] },
     { source: { kind: 'runtime-context' }, content: 'cwd C:/tmp' },
+    { source: { kind: 'time-context' }, content: 'Time sampled while preparing turn 2, step 1: now' },
+    { source: { kind: 'agent-instructions' }, content: 'workspace instructions' },
   ],
 }))
 await new Promise((resolve) => setTimeout(resolve, 60))
 const after = await call('state', { session: 'session-test' })
 const cat = after.value.capture
-if (!cat.messages || cat.messages.length < 2) throw new Error('messages not captured: ' + (cat.messages || []).length)
+if (!cat.messages || cat.messages.length < 4) throw new Error('messages not captured: ' + (cat.messages || []).length)
+const messageOrigin = (name) => cat.messages.find((row) => row.name === name)
+if (messageOrigin('time-context').origin !== 'preset' || messageOrigin('time-context').provider !== 'standard') {
+  throw new Error('time-context not attributed to the preset: ' + JSON.stringify(messageOrigin('time-context')))
+}
+if (messageOrigin('agent-instructions').origin !== 'preset' || messageOrigin('agent-instructions').provider !== 'standard') {
+  throw new Error('agent-instructions not attributed to the preset: ' + JSON.stringify(messageOrigin('agent-instructions')))
+}
+if (messageOrigin('skill-catalog').origin !== 'preset' || messageOrigin('skill-catalog').provider !== 'standard') {
+  throw new Error('skill-catalog not attributed to the preset: ' + JSON.stringify(messageOrigin('skill-catalog')))
+}
+if (messageOrigin('runtime-context').origin !== 'message') throw new Error('runtime-context changed origin: ' + JSON.stringify(messageOrigin('runtime-context')))
 if (!cat.skills || cat.skills.length < 1) throw new Error('skills not captured')
 if (cat.skills.find((skill) => skill.name === 'office').on !== false) throw new Error('skill toggle not reflected in capture')
 if (restrictedSkills.indexOf('office') < 0) throw new Error('skill shadow not registered')
@@ -814,12 +964,96 @@ const midGlobalMessages = midScan.value.capture.messages || []
 if (midGlobalMessages.some((row) => row.preview !== '')) throw new Error('global catalog stored a session message body')
 const midGlobalNames = midGlobalMessages.map((row) => row.name)
 if (!midGlobalNames.includes('runtime-context')) throw new Error('global catalog lost a message kind')
+if (!midGlobalNames.includes('time-context')) throw new Error('global catalog lost time-context: ' + midGlobalNames.join(','))
+const midGlobalTime = midGlobalMessages.find((row) => row.name === 'time-context')
+if (!midGlobalTime || midGlobalTime.origin !== 'preset' || midGlobalTime.provider !== 'standard') {
+  throw new Error('global time-context lost preset origin: ' + JSON.stringify(midGlobalTime))
+}
 // A step with no injected messages clears the previous step instead of
 // leaving stale rows in the session capture.
 await pre({ step: 3, modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => ({ kind: 'enter', messages: [] }))
 const clearedMessages = await call('state', { session: 'session-test' })
 if (!clearedMessages.value.capture || clearedMessages.value.capture.messages.length !== 0) throw new Error('stale messages survived an empty step')
+// A developer tool-registry note is appended directly to the session rather
+// than returned by pre-step; the session observer must still pick it up.
+for (const fn of handlers.get('session/event') || []) {
+  fn(session, { type: 'developer/message', data: { turn: 3, step: 1, message: { source: { kind: 'tool-registry' }, content: 'tool list changed' } } })
+}
+const observed = await call('state', { session: 'session-test' })
+const observedRow = observed.value.capture.messages.find((row) => row.name === 'tool-registry')
+if (!observedRow || observedRow.origin !== 'message' || observedRow.suppressible !== false) throw new Error('direct developer message not captured: ' + JSON.stringify(observed.value.capture.messages))
 console.log('MESSAGE CAPTURE GUARD OK')
+
+// --- a preset can disable preset-declared and host-plane session injections ---
+const noTime = {
+  id: 'no-time-context', label: 'No time context', description: '',
+  sections: { mode: 'all', names: [], replace: {} },
+  contexts: { mode: 'all', names: [], replace: {} },
+  skills: { mode: 'all', names: [], replace: {} },
+  tools: { mode: 'all', names: [], replace: {} },
+  messages: { mode: 'except', names: ['time-context', 'model-selection', 'cordis-host-runner', 'tool-goal'], replace: {} },
+  prompt: { prefix: '', suffix: '' },
+}
+if (!(await call('save-profile', { profile: noTime })).ok) throw new Error('no-time-context profile save failed')
+if (!(await call('set-session', { session: 'session-test', profile: 'no-time-context' })).ok) throw new Error('no-time-context pin failed')
+const injected = [
+  { source: { kind: 'time-context' }, content: 'Time sampled while preparing turn 2, step 2: later' },
+  { source: { kind: 'model-selection' }, content: 'model changed' },
+  { source: { kind: 'cordis-host-runner' }, content: 'plugin run settled' },
+  { source: { kind: 'tool-goal' }, content: 'goal wrap-up notice' },
+  { source: { kind: 'third-party-context' }, content: 'unknown plugin context' },
+  { source: { kind: 'agent-instructions' }, content: 'workspace instructions' },
+  { source: { kind: 'runtime-context' }, content: 'cwd C:/tmp' },
+]
+const filteredDecision = await pre({ step: 4, modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => ({ kind: 'enter', messages: injected }))
+if (!filteredDecision || !Array.isArray(filteredDecision.messages)) throw new Error('pre-step decision lost')
+if (filteredDecision.messages.some((message) => message.source.kind === 'time-context')) throw new Error('disabled time-context survived the pre-step decision')
+for (const kind of ['model-selection', 'cordis-host-runner', 'tool-goal']) {
+  if (filteredDecision.messages.some((message) => message.source.kind === kind)) throw new Error('disabled host injection survived the pre-step decision: ' + kind)
+}
+if (!filteredDecision.messages.some((message) => message.source.kind === 'agent-instructions')) throw new Error('unrelated injection was dropped with time-context')
+if (!filteredDecision.messages.some((message) => message.source.kind === 'third-party-context')) throw new Error('unknown third-party injection was dropped')
+if (!filteredDecision.messages.some((message) => message.source.kind === 'runtime-context')) throw new Error('runtime-context was dropped from the decision')
+const suppressed = await call('state', { session: 'session-test' })
+const suppressedTime = suppressed.value.capture.messages.find((row) => row.name === 'time-context')
+if (!suppressedTime || suppressedTime.on !== false || suppressedTime.blocked !== true || suppressedTime.suppressible !== true) {
+  throw new Error('disabled time-context not recorded as off: ' + JSON.stringify(suppressed.value.capture.messages))
+}
+for (const kind of ['model-selection', 'cordis-host-runner', 'tool-goal']) {
+  const row = suppressed.value.capture.messages.find((item) => item.name === kind)
+  if (!row || row.on !== false || row.blocked !== true || row.suppressible !== true) {
+    throw new Error('disabled host injection not recorded as off: ' + kind + ' ' + JSON.stringify(row))
+  }
+}
+const suppressedGoal = suppressed.value.capture.messages.find((row) => row.name === 'tool-goal')
+if (!suppressedGoal || suppressedGoal.origin !== 'preset' || suppressedGoal.provider !== 'standard') {
+  throw new Error('tool-goal lost its preset origin in the capture: ' + JSON.stringify(suppressedGoal))
+}
+const unknownInjected = suppressed.value.capture.messages.find((row) => row.name === 'third-party-context')
+if (!unknownInjected || unknownInjected.suppressible !== true || unknownInjected.on !== true) {
+  throw new Error('unknown pre-step injection did not become switchable: ' + JSON.stringify(unknownInjected))
+}
+const keptInstructions = suppressed.value.capture.messages.find((row) => row.name === 'agent-instructions')
+if (!keptInstructions || keptInstructions.on !== true || keptInstructions.suppressible !== true) throw new Error('agent-instructions lost its toggle state')
+const keptRuntime = suppressed.value.capture.messages.find((row) => row.name === 'runtime-context')
+if (!keptRuntime || keptRuntime.on !== true || keptRuntime.suppressible !== false) throw new Error('runtime-context should stay read-only')
+console.log('TIME CONTEXT TOGGLE OK')
+
+// A direct session append observed while pre-step is still awaiting next()
+// (for example a compaction checkpoint) must survive staging the decision.
+const compactCheckpoint = { id: 'cp-being-observed', role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'compaction checkpoint text' }] }
+await pre({ step: 5, modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => {
+  for (const fn of handlers.get('session/event') || []) {
+    fn(session, { type: 'user/message', data: compactCheckpoint })
+  }
+  return { kind: 'enter', messages: [{ source: { kind: 'runtime-context' }, content: 'cwd C:/tmp' }] }
+})
+const compactCapture = await call('state', { session: 'session-test' })
+const compactRow = compactCapture.value.capture.messages.find((row) => row.name === 'compact-checkpoint')
+if (!compactRow || compactRow.chars !== compactCheckpoint.content[0].text.length || compactRow.suppressible !== false) {
+  throw new Error('direct session injection was lost while staging pre-step: ' + JSON.stringify(compactCapture.value.capture.messages))
+}
+console.log('DIRECT INJECTION DURING PRE-STEP OK')
 
 console.log('PROFILE OK', JSON.stringify({
   sections: out2.sections.map((section) => section.name),
@@ -1082,8 +1316,19 @@ if (!textOf(tree).includes('page.tab.entries') || !textOf(tree).includes('page.t
 // The main page is the global catalog, not a session view.
 if (textOf(tree).includes('page.subtitle.session') || textOf(tree).includes('page.subtitle.host')) throw new Error('main page leaked session info')
 if (!textOf(tree).includes('page.subtitle.detail')) throw new Error('main page lost its global subtitle')
-if (textOf(tree).includes('channel.messages')) throw new Error('main page still shows session injections')
-if (textOf(tree).includes('origin.message')) throw new Error('main page still offers the session-injection origin')
+if (!textOf(tree).includes('channel.messages')) throw new Error('main page lost the session-injection channel')
+if (!textOf(tree).includes('origin.message')) throw new Error('main page lost the session-injection origin filter')
+if (!textOf(tree).includes('origin.preset')) throw new Error('main page lost the agent-preset origin filter')
+if (!textOf(tree).includes('time-context')) throw new Error('main page lost the time-context injection row')
+if (!textOf(tree).includes('origin.presetText')) throw new Error('main page did not render the agent-preset badge')
+const timeContextRow = findAll(tree, (node) => node.props && node.props.className === 'cp-row' && textOf(node).includes('time-context'))[0]
+if (!timeContextRow || findAll(timeContextRow, (node) => node.type === 'button' && node.props.role === 'switch').length !== 1) {
+  throw new Error('main page did not offer a toggle for time-context')
+}
+const hostMessageRow = findAll(tree, (node) => node.props && node.props.className === 'cp-row' && textOf(node).includes('model-selection'))[0]
+if (!hostMessageRow || findAll(hostMessageRow, (node) => node.type === 'button' && node.props.role === 'switch').length !== 1) {
+  throw new Error('main page did not offer a toggle for a host session injection')
+}
 // A global catalog knows which tools are registered, not which ones a session
 // actually receives: a profile toggle must not be called ineffective there.
 if (textOf(tree).includes('entries.badge.ineffective')) throw new Error('global capture claimed an ineffective toggle')
@@ -1348,6 +1593,7 @@ if (!textOf(tree).includes('sessionView.status.off')) throw new Error('session v
 if (!textOf(tree).includes('sessionView.status.absent')) throw new Error('session view lost not-included rows')
 if (!textOf(tree).includes('channel.messages')) throw new Error('session view lost the session-injection channel')
 if (!textOf(tree).includes('origin.message')) throw new Error('session view lost the session-injection origin')
+if (!textOf(tree).includes('origin.presetText')) throw new Error('session view lost the agent-preset origin')
 sessionView.unmount()
 const restoredDefault = await call('set-default', { id: previousDefault })
 if (!restoredDefault.ok) throw new Error('page default restore failed')
@@ -1567,7 +1813,8 @@ const migratedState = await migratedHost.call('state', {})
 if (!migratedState.ok) throw new Error('v3 migration state failed')
 await new Promise((resolve) => setTimeout(resolve, 80))
 const migratedDoc = JSON.parse(readFileSync(stateFile, 'utf8'))
-if (migratedDoc.version !== 5) throw new Error('v3 state was not migrated: ' + migratedDoc.version)
+if (migratedDoc.version !== 6) throw new Error('v3 state was not migrated: ' + migratedDoc.version)
+if (!migratedDoc.profiles.default.messages) throw new Error('v5->v6 migration did not add the messages channel')
 if (migratedDoc.sessions['session-old'] && migratedDoc.sessions['session-old'].snapshot) throw new Error('v1 snapshot survived migration')
 if (migratedDoc.workspaceBindings !== undefined) throw new Error('workspaceBindings survived migration')
 if (!Array.isArray(migratedDoc.bindings) || migratedDoc.bindings.length !== 2) throw new Error('bindings were not merged: ' + JSON.stringify(migratedDoc.bindings))
@@ -1601,7 +1848,7 @@ if (legacyCopy.parentId !== null) throw new Error('legacy root was re-parented b
 if (legacyCopy.sections.replace['harness:identity'] !== 'copy text') throw new Error('legacy root config was truncated: ' + JSON.stringify(legacyCopy.sections))
 await new Promise((resolve) => setTimeout(resolve, 80))
 const legacyRootDoc = JSON.parse(readFileSync(stateFile, 'utf8'))
-if (legacyRootDoc.version !== 5) throw new Error('legacy root state was not migrated')
+if (legacyRootDoc.version !== 6) throw new Error('legacy root state was not migrated')
 if (legacyRootDoc.profiles['codex-2'].parentId !== null) throw new Error('migrated legacy root lost its explicit root edge')
 if (legacyRootDoc.profiles['codex-2'].sections.replace['harness:identity'] !== 'copy text') throw new Error('migrated legacy root config was rewritten')
 console.log('LEGACY ROOT ID OK', JSON.stringify({ parentId: legacyCopy.parentId }))
@@ -1648,14 +1895,14 @@ if (legacySavedDoc.profiles['p-2'].parentId !== null) throw new Error('legacy-st
 console.log('V4 BRANCH MIGRATION OK', JSON.stringify({ own: v4Branch.own.sections, parentId: v4Branch.parentId }))
 
 // --- a newer state format is never overwritten -----------------------------------
-writeFileSync(stateFile, JSON.stringify({ version: 6, defaultProfile: 'future', profiles: { future: { id: 'future', label: 'Future' } }, bindings: [], sessions: {} }))
+writeFileSync(stateFile, JSON.stringify({ version: 7, defaultProfile: 'future', profiles: { future: { id: 'future', label: 'Future' } }, bindings: [], sessions: {} }))
 const third = makeHostCtx()
 apply(third.ctx)
 const thirdState = await third.call('state', {})
 if (!thirdState.ok || thirdState.value.profiles.length !== 1 || thirdState.value.profiles[0].id !== 'default') throw new Error('newer state document was loaded')
 const refused = await third.call('save-profile', { profile: { id: 'nope', label: 'Nope', sections: { mode: 'all' }, contexts: { mode: 'all' }, skills: { mode: 'all' }, tools: { mode: 'all' } } })
 if (refused.ok !== false) throw new Error('newer state document was overwritten')
-if (JSON.parse(readFileSync(stateFile, 'utf8')).version !== 6) throw new Error('newer state document was replaced')
+if (JSON.parse(readFileSync(stateFile, 'utf8')).version !== 7) throw new Error('newer state document was replaced')
 console.log('STATE VERSION GUARD OK')
 
 // --- a state file under the old $DSH_HOME/context-presets path is migrated --------
@@ -1675,7 +1922,7 @@ const legacyState = await legacyHost.call('state', {})
 if (!legacyState.ok || !legacyState.value.profiles.some((profile) => profile.id === 'legacy')) throw new Error('legacy state path was not read')
 await new Promise((resolve) => setTimeout(resolve, 80))
 const migratedFromLegacy = JSON.parse(readFileSync(stateFile, 'utf8'))
-if (migratedFromLegacy.version !== 5 || !migratedFromLegacy.profiles.legacy) throw new Error('legacy state was not migrated to storages/context-presets')
+if (migratedFromLegacy.version !== 6 || !migratedFromLegacy.profiles.legacy) throw new Error('legacy state was not migrated to storages/context-presets')
 if (migratedFromLegacy.bindings[0].workspace !== 'C:/tmp') throw new Error('legacy state bindings were lost during migration')
 const legacyDelete = await legacyHost.call('delete-profile', { id: 'legacy' })
 if (legacyDelete.ok !== false) throw new Error('deleting the only remaining profile tree was allowed')

@@ -1,5 +1,40 @@
 # 更新记录
 
+## 0.6.0 — 2026-12-16
+
+把 Agent 预设纳入目录并补齐会话注入捕获，所有来源在同一份目录里可见。
+
+### 来源与归属
+
+- 新增「Agent 预设」来源（`origin: 'preset'`，provider 为 preset id）：通过宿主 `agentPresets.compositionInventory()` 读取声明，并用 `acquireScope(id)` 取得常驻 preset 的 scope key；preset scope 及其绑定的 agent scope 里注册的系统提示段落、运行时上下文、工具 schema 与会话捕获里的对应条目都归到该预设；预设 shadow 的同名段落/上下文优先于全局来源。
+- 预设 scope 的技能也纳入全局清单：对每个 preset scope 调用 `ctx.skills.list({ scope })`，与全局技能比对后归属该预设；会话捕获里禁用技能影子仍保留真实文本。
+- 全局目录会列出已安装 preset 声明的注入 kind（如 time-context、agent-instructions、skill-catalog、tool-goal）与宿主核心注入 kind（含 cordis-host-runner、repeat-tool-reminder、tmux-context、tool-goal、webhook）的占位条目（0 字符、无正文），打开面板即可看到，不必等某个会话先触发；步骤捕获后替换为实际字符数与来源。
+- 注入消息按当前会话的 preset 声明归属：当 preset 声明了产生该 kind 的模块（time-context、agent-instructions、plan-mode、tool-skill→skill-catalog/skill-invocation、tool-jobs、compaction-basic→compact-checkpoint、repeat-tool-reminder、tmux-context、tool-goal）时标为 Agent 预设，否则保留「会话注入」来源。
+- 主入口条目页现在也显示「会话中注入」通道与来源过滤；全局清单仍只保存注入 kind 与大小，不保存各会话正文。
+
+### 会话注入捕获
+
+- agent/pre-step 监听器改为 `prepend`，`next()` 因此返回所有下游/外层插件（如 time-context、agent-instructions、plan-mode、tool-skill）追加完成后的决策，time-context 等注入不再漏捕。
+- 监听 `session/event`，补捕不经 pre-step 直接追加的 `developer/message`（tool-registry 工具变更提示）与 `user/message`（compaction checkpoint）。
+- 注入行记录来源：预设注入为 Agent 预设来源，宿主注入保留会话注入来源。
+
+### 禁用会话注入
+
+- profile 新增 `messages` 排除通道：主入口的会话注入行现在有开关并参与分支继承，可逐条禁用预设、宿主/插件及第三方在 pre-step 决策中注入的消息（如 `time-context`、`agent-instructions`、`plan-mode`、`skill-catalog`、`skill-invocation`、`tool-jobs`、`tool-goal`、`model-selection`、`working-directory`、`schedule`、`goal`、`user-approval`、`user-question-reply`、`subagent-settled`、`agent-message`、`session-reference`、`ptc-mode`、`action-cards`、`cordis-host-runner`；未知的第三方 pre-step 注入也按可开关处理）。
+- 禁用时在 pre-step 返回前从决策里移除对应消息，捕获里仍保留该行的原文与字符数并标为禁用；宿主直接写入会话的 `tool-registry`、`compaction checkpoint`、由装配重新生成的 `runtime-context` 以及由段落/上下文派生的 `system/message` 保持只读。
+- 修正 pre-step 等待 `next()` 期间直接写入会话的注入（如自动压缩的 `compact-checkpoint`）会被随后的决策捕获覆盖的问题：按步骤暂存并在落定捕获时合并。
+- state.json 升到 v6（profile 增加 `messages` 通道，v5 自动迁移）；v6 文档在旧插件里会被拒绝写回，避免静默丢掉禁用设置。
+
+### 界面
+
+- 来源下拉、分组排序与徽标新增「Agent 预设」；分组顺序为 DSH 自带 → Agent 预设 → 插件 → MCP → 技能 → 会话注入。
+- 中英文文案与插件元数据同步更新。
+
+### 测试
+
+- selftest 扩展 mock 的 `agentPresets` 服务与 preset/agent scope layers，覆盖：pre-step 使用 `prepend`、time-context/agent-instructions/skill-catalog/tool-goal 的预设来源归属、全局清单里的预设段落/工具/技能归属、直接 developer 消息观察、time-context 与宿主/未知 pre-step 注入禁用及捕获状态、主入口和会话页显示 Agent 预设来源与会话注入通道、宿主注入行在界面上有开关、v5→v6 迁移。
+- `npm run check`、`npm test` 通过。
+
 ## 0.5.0 — 2026-12-13
 
 绑定表改用拖动排序，去掉占用两列的上下箭头按钮。

@@ -17,12 +17,12 @@ import { dirname, join, resolve as resolvePath } from 'node:path'
 
 export const name = 'context-presets'
 export const inject = ['tools', 'systemPrompt', 'webServer']
-export const version = '0.5.0'
+export const version = '0.6.0'
 
 const RPC_PATH = '/context-presets-rpc'
 // state.json and catalog.json are the only documents that outlive the process,
 // so they are the only two that carry a format version.
-const STATE_VERSION = 5
+const STATE_VERSION = 6
 const CATALOG_VERSION = 1
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 const MAX_TEXT = 200000
@@ -52,7 +52,7 @@ const SKILLS_TTL_MS = 30000
 // catalog written by an older process forever.
 const INVENTORY_TTL_MS = 30000
 const RISK_CONTEXTS = new Set(['working-directory:current', 'sandbox:policy', 'approval:policy'])
-const PROFILE_CHANNELS = ['sections', 'contexts', 'skills', 'tools']
+const PROFILE_CHANNELS = ['sections', 'contexts', 'skills', 'tools', 'messages']
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 
@@ -238,18 +238,115 @@ function requiredContextNames(ctx, scope) {
   return names
 }
 
-function originOf(channel, name) {
+function originOf(channel, name, presetId) {
   if (channel === 'messages') return { origin: 'message', provider: name }
-  if (channel === 'skills') return { origin: 'skill', provider: 'skill catalog' }
-  if (channel === 'tools') {
-    const server = mcpServerOf(channel, name)
-    if (server.length > 0) return { origin: 'mcp', provider: server }
-    return { origin: 'builtin', provider: 'host' }
-  }
+  if (channel === 'skills') return typeof presetId === 'string' && presetId.length > 0
+    ? { origin: 'preset', provider: presetId }
+    : { origin: 'skill', provider: 'skill catalog' }
   const server = mcpServerOf(channel, name)
   if (server.length > 0) return { origin: 'mcp', provider: server }
+  if (typeof presetId === 'string' && presetId.length > 0) return { origin: 'preset', provider: presetId }
+  if (channel === 'tools') return { origin: 'builtin', provider: 'host' }
   const head = name.split(':')[0]
   return HOST_NAMESPACES.has(head) ? { origin: 'builtin', provider: 'host' } : { origin: 'plugin', provider: head || 'plugin' }
+}
+
+// A pre-step injection source kind belongs to the agent preset only when the
+// running preset declares the module that emits it. Host-plane injectors such
+// as runtime-context, schedule and model-selection keep the generic session
+// injection origin even when a preset mounts related tools.
+const PRESET_MESSAGE_MODULES = {
+  'time-context': ['time-context'],
+  'agent-instructions': ['agent-instructions'],
+  'plan-mode': ['plan-mode'],
+  'skill-catalog': ['tool-skill'],
+  'skill-invocation': ['tool-skill'],
+  'tool-jobs': ['tool-jobs'],
+  'compact-checkpoint': ['compaction-basic'],
+  'repeat-tool-reminder': ['repeat-tool-reminder'],
+  'tmux-context': ['tmux-context'],
+  'tool-goal': ['tool-goal'],
+}
+
+// Reverse view used for the global inventory: a declared preset row advertises
+// the injection kinds it can emit even before a live step has captured one.
+const PRESET_MODULE_MESSAGES = new Map()
+for (const [kind, modules] of Object.entries(PRESET_MESSAGE_MODULES)) {
+  for (const moduleName of modules) {
+    if (!PRESET_MODULE_MESSAGES.has(moduleName)) PRESET_MODULE_MESSAGES.set(moduleName, [])
+    PRESET_MODULE_MESSAGES.get(moduleName).push(kind)
+  }
+}
+
+// Host-plane core injections that exist in a base-backed composition; they
+// are listed as placeholders until a live step captures their text.
+const HOST_MESSAGE_KINDS = [
+  'runtime-context', 'model-selection', 'working-directory', 'tool-registry',
+  'schedule', 'goal', 'compact-checkpoint', 'user-approval', 'user-question-reply',
+  'subagent-settled', 'agent-message', 'team-message', 'session-reference',
+  'ptc-mode', 'action-cards', 'skill-invocation', 'repeat-tool-reminder',
+  'tmux-context', 'tool-goal', 'cordis-host-runner', 'webhook',
+]
+
+// Messages whose producer appends them directly to the session (or that the
+// loop rebuilds from the assembly) cannot be removed from a pre-step decision.
+// Everything else present in the decision — including host-plane notices,
+// queued context and unknown third-party pre-step injections — is toggleable.
+const IMMUTABLE_MESSAGE_KINDS = new Set([
+  'runtime-context', 'tool-registry', 'compact-checkpoint', 'system-prompt',
+])
+const NON_INJECTION_MESSAGE_KINDS = new Set([
+  'user', 'assistant', 'model', 'tool', 'retry', 'system-prompt',
+])
+const SUPPRESSIBLE_MESSAGE_KINDS = new Set(
+  [...Object.keys(PRESET_MESSAGE_MODULES), ...HOST_MESSAGE_KINDS]
+    .filter((kind) => !IMMUTABLE_MESSAGE_KINDS.has(kind)),
+)
+
+function isSuppressibleMessageKind(kind, fromDecision) {
+  if (typeof kind !== 'string' || kind.length === 0) return false
+  if (NON_INJECTION_MESSAGE_KINDS.has(kind)) return false
+  if (IMMUTABLE_MESSAGE_KINDS.has(kind)) return false
+  return fromDecision === true || SUPPRESSIBLE_MESSAGE_KINDS.has(kind)
+}
+
+function moduleStem(moduleName) {
+  const base = String(moduleName || '').split('/').pop() || ''
+  return base.replace(/^dsh-/, '').replace(/-(?:bundle|plugin)$/, '')
+}
+
+function presetOwnsMessageKind(rows, kind) {
+  const expected = PRESET_MESSAGE_MODULES[kind]
+  if (!Array.isArray(expected)) return false
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!isObject(row) || row.enabled === false) continue
+    if (expected.indexOf(moduleStem(row.moduleName)) >= 0) return true
+  }
+  return false
+}
+
+function messageOrigin(kind, owner) {
+  const presetId = isObject(owner) && typeof owner.presetId === 'string' && owner.presetId.length > 0 ? owner.presetId : null
+  if (presetId !== null && presetOwnsMessageKind(owner.rows, kind)) return { origin: 'preset', provider: presetId }
+  return { origin: 'message', provider: kind }
+}
+
+function filterDecisionMessages(decision, channel) {
+  if (!isObject(decision) || !Array.isArray(decision.messages)) return decision
+  if (!isObject(channel) || channel.mode !== 'except' || !Array.isArray(channel.names) || channel.names.length === 0) return decision
+  const excluded = new Set(channel.names)
+  const messages = []
+  let changed = false
+  for (const message of decision.messages) {
+    const source = message && message.source
+    const kind = source && typeof source.kind === 'string' ? source.kind : null
+    if (kind !== null && isSuppressibleMessageKind(kind, true) && excluded.has(kind)) {
+      changed = true
+      continue
+    }
+    messages.push(message)
+  }
+  return changed ? { ...decision, messages } : decision
 }
 
 const messageText = (message) => {
@@ -264,32 +361,42 @@ const messageText = (message) => {
   return ''
 }
 
-function messageRows(decision, step) {
+function messageRow(message, step, owner, channel, fromDecision) {
+  const source = message && message.source
+  if (!source || typeof source.kind !== 'string') return null
+  // A prompt is user content, not a session injection. Keeping it here both
+  // mislabels it in the "会话注入" channel and copies conversation text into
+  // the global catalog, where it can surface under another session.
+  if (source.kind === 'user' || source.kind === 'assistant') return null
+  const text = messageText(message)
+  if (text.trim().length === 0) return null
+  const origin = messageOrigin(source.kind, owner)
+  const suppressible = isSuppressibleMessageKind(source.kind, fromDecision)
+  const on = suppressible ? channelAllows(channel, source.kind) : true
+  return {
+    name: source.kind,
+    channel: 'messages',
+    group: source.kind,
+    origin: origin.origin,
+    provider: origin.provider,
+    chars: text.length,
+    on,
+    blocked: !on,
+    suppressible,
+    overridden: false,
+    text: clampText(text),
+    source: clampText(text),
+    step: typeof step === 'number' ? step : null,
+    at: Date.now(),
+  }
+}
+
+function messageRows(decision, step, owner, channel) {
   const rows = []
   const list = decision && Array.isArray(decision.messages) ? decision.messages : []
   for (const message of list) {
-    const source = message && message.source
-    if (!source || typeof source.kind !== 'string') continue
-    // A prompt is user content, not a session injection. Keeping it here both
-    // mislabels it in the "会话注入" channel and copies conversation text into
-    // the global catalog, where it can surface under another session.
-    if (source.kind === 'user' || source.kind === 'assistant') continue
-    const text = messageText(message)
-    if (text.trim().length === 0) continue
-    rows.push({
-      name: source.kind,
-      channel: 'messages',
-      group: source.kind,
-      origin: 'message',
-      provider: source.kind,
-      chars: text.length,
-      on: true,
-      overridden: false,
-      text: clampText(text),
-      source: clampText(text),
-      step: typeof step === 'number' ? step : null,
-      at: Date.now(),
-    })
+    const row = messageRow(message, step, owner, channel, true)
+    if (row !== null) rows.push(row)
   }
   return rows
 }
@@ -308,6 +415,7 @@ function emptyProfile(id, label) {
     contexts: emptyChannel(),
     skills: emptyChannel(),
     tools: emptyChannel(),
+    messages: emptyChannel(),
     prompt: { prefix: '', suffix: '' },
   }
 }
@@ -356,13 +464,14 @@ function normalizeProfile(raw, fallbackId) {
   profile.contexts = normalizeChannel(raw.contexts)
   profile.skills = normalizeChannel(raw.skills)
   profile.tools = normalizeChannel(raw.tools)
+  profile.messages = normalizeChannel(raw.messages)
   if (isObject(raw.prompt)) {
     if (typeof raw.prompt.prefix === 'string') profile.prompt.prefix = clampText(raw.prompt.prefix)
     if (typeof raw.prompt.suffix === 'string') profile.prompt.suffix = clampText(raw.prompt.suffix)
   }
   const own = normalizeOwn(raw.own)
   if (own !== null) profile.own = own
-  // v5 records the tree edge explicitly so a legacy root whose id merely looks
+  // v5+ records the tree edge explicitly so a legacy root whose id merely looks
   // like "codex-2" cannot be mistaken for a branch of "codex" on a later load.
   if (Object.prototype.hasOwnProperty.call(raw, 'parentId')) {
     const parentId = typeof raw.parentId === 'string' ? raw.parentId.trim() : ''
@@ -410,7 +519,7 @@ function profileParentId(id, ids) {
 }
 
 /**
- * The persisted tree edge. v5 stores `parentId` directly; older documents fall
+ * The persisted tree edge. v5+ stores `parentId` directly; older documents fall
  * back to the id convention (only v4 is migrated that way, see normalizeState).
  * A missing parent resolves to null so a deleted parent cannot keep a branch
  * dangling.
@@ -555,6 +664,7 @@ function effectiveProfile(state, id, seen = new Set()) {
     contexts: mergeBranchChannel(parent.contexts, stored.contexts, own.contexts),
     skills: mergeBranchChannel(parent.skills, stored.skills, own.skills),
     tools: mergeBranchChannel(parent.tools, stored.tools, own.tools),
+    messages: mergeBranchChannel(parent.messages, stored.messages, own.messages),
   }
 }
 
@@ -614,6 +724,14 @@ function normalizeCapture(raw) {
   for (const key of ['sections', 'contexts', 'tools', 'skills', 'messages']) {
     capture[key] = capture[key].filter(isObject)
   }
+  // Captures persisted before the messages channel gained toggles carry no
+  // suppressible marker. Default it by the known immutable kinds so an old
+  // catalog cannot make host-written messages appear switchable.
+  capture.messages = capture.messages.map((row) => {
+    if (typeof row.suppressible === 'boolean') return row
+    const kind = typeof row.name === 'string' ? row.name : ''
+    return { ...row, suppressible: kind.length > 0 && !IMMUTABLE_MESSAGE_KINDS.has(kind) }
+  })
   if (!isObject(capture.totals)) capture.totals = { ...EMPTY_TOTALS }
   if (!isObject(capture.host)) capture.host = { ...EMPTY_HOST }
   return capture
@@ -683,7 +801,8 @@ function normalizeBindings(raw, profiles, limit = MAX_BINDINGS) {
 function rawBindingsOf(raw) {
   if (!isObject(raw)) return []
   const version = Number(raw.version)
-  if (Number.isFinite(version) && version >= STATE_VERSION) return Array.isArray(raw.bindings) ? raw.bindings : []
+  // v5 already stores the unified table; only v3 and older need the legacy fold.
+  if (Number.isFinite(version) && version >= 5) return Array.isArray(raw.bindings) ? raw.bindings : []
   const list = []
   if (Array.isArray(raw.workspaceBindings)) {
     for (const row of raw.workspaceBindings) {
@@ -785,7 +904,7 @@ function normalizeState(raw) {
   if (Object.keys(state.profiles).length === 0) {
     state.profiles.default = emptyProfile('default', 'Default')
   }
-  // Resolve the tree before normalizing branches. v5 stores parentId
+  // Resolve the tree before normalizing branches. v5+ stores parentId
   // explicitly; only v4 used the id convention for full branch configs, and
   // its profiles are reduced to an `own` delta. v1-v3 had no branches at all,
   // so a legacy root such as "codex-2" must stay a root instead of being
@@ -1157,7 +1276,8 @@ class Store {
     this.bump()
     if (needsMigration) {
       // Rewrite an older document (frozen v1 snapshots, v2 without workspace
-      // bindings, v3 with two binding arrays) as v5 without waiting for the next
+      // bindings, v3 with two binding arrays, v5 without the messages channel) as the
+      // current version without waiting for the next
       // panel edit. The lock/refresh in mutate() keeps this safe when two DSH
       // instances share the file. Only a successfully parsed document reaches
       // this point, so a corrupt legacy file is never replaced by defaults.
@@ -1599,6 +1719,10 @@ function createCaptureStore(ctx) {
   // Materialized (or disk-loaded) captures, insertion order is LRU order.
   const built = new Map()
   const messagesBySession = new Map()
+  // Direct session event injections observed while a pre-step decision is
+  // still pending; stageMessages merges them instead of dropping them with the
+  // previous step's rows.
+  const observedDuringStep = new Map()
   const skillsBySession = new Map()
   const diskCaptures = new WeakSet()
   let globalCapture = null
@@ -1607,9 +1731,115 @@ function createCaptureStore(ctx) {
   let timer = null
   let inventoryTimer = null
   let rev = 0
+  let presetCatalog = []
+  const presetRowsById = new Map()
+  let presetSources = new Map()
+  let globalSources = new Map()
+  let presetSkillNames = new Map()
 
   const bump = () => { rev += 1 }
   const revision = () => rev
+  const sourceKey = (channel, name) => channel + ':' + name
+
+  const presetForAgent = (agent) => {
+    const registry = ctx.get('agentPresets')
+    if (!registry) return null
+    try {
+      if (agent && agent.ctx && typeof registry.composedPreset === 'function') {
+        const id = registry.composedPreset(agent.ctx)
+        if (typeof id === 'string' && id.length > 0) return id
+      }
+      if (agent && agent.session && typeof registry.presetForSession === 'function') {
+        const id = registry.presetForSession(agent.session)
+        if (typeof id === 'string' && id.length > 0) return id
+      }
+    } catch (error) { /* preset registry is optional */ }
+    return null
+  }
+
+  const loadPresetInventory = async () => {
+    const registry = ctx.get('agentPresets')
+    const result = { catalog: [], rowsById: new Map(), keyToId: new Map(), idToKey: new Map(), leases: [] }
+    if (!registry) return result
+    try {
+      let inventory = []
+      if (typeof registry.compositionInventory === 'function') inventory = (await registry.compositionInventory()) || []
+      else if (typeof registry.list === 'function') inventory = (await registry.list()) || []
+      for (const item of inventory) {
+        if (!isObject(item) || typeof item.id !== 'string' || item.id.length === 0) continue
+        result.rowsById.set(item.id, item)
+        if (item.broken !== undefined) continue
+        result.catalog.push(item)
+        if (typeof registry.acquireScope === 'function') {
+          try {
+            const lease = await registry.acquireScope(item.id)
+            if (lease && lease.key !== undefined && lease.key !== null) {
+              result.keyToId.set(lease.key, item.id)
+              result.idToKey.set(item.id, lease.key)
+              result.leases.push(lease)
+            }
+          } catch (error) { /* preset unavailable for scoped inspection */ }
+        }
+      }
+    } catch (error) { /* preset registry is optional */ }
+    return result
+  }
+
+  const releasePresetLeases = async (leases) => {
+    for (const lease of leases) {
+      try {
+        const dispose = lease && lease[Symbol.asyncDispose]
+        if (typeof dispose === 'function') await dispose.call(lease)
+      } catch (error) { /* disposal is best effort */ }
+    }
+  }
+
+  const setSource = (map, channel, name, origin) => {
+    if (!isObject(map) || typeof name !== 'string' || name.length === 0) return
+    const key = sourceKey(channel, name)
+    if (!map.has(key)) map.set(key, origin)
+  }
+
+  const resolveSource = (channel, name, ownerId, sources = null) => {
+    const key = sourceKey(channel, name)
+    const presetMap = sources === null ? presetSources : sources.presetSources
+    const globalMap = sources === null ? globalSources : sources.globalSources
+    const catalog = sources === null ? presetCatalog : sources.presetCatalog
+    if (typeof ownerId === 'string' && ownerId.length > 0) {
+      const local = presetMap.get(ownerId)
+      if (local && local.has(key)) return local.get(key)
+      const global = globalMap.get(key)
+      if (global !== undefined) return global
+      return originOf(channel, name, ownerId)
+    }
+    // A preset layer shadows same-named host entries (for example a preset
+    // persona over deployment:persona-prefix), so the catalog names the first
+    // preset that owns the name before falling back to the global root source.
+    for (const preset of catalog) {
+      const local = presetMap.get(preset.id)
+      if (local && local.has(key)) return local.get(key)
+    }
+    const global = globalMap.get(key)
+    if (global !== undefined) return global
+    return originOf(channel, name)
+  }
+
+  const presetOwnerOf = async (agent) => {
+    const presetId = presetForAgent(agent)
+    if (presetId === null) return null
+    if (!presetRowsById.has(presetId)) {
+      const registry = ctx.get('agentPresets')
+      if (registry && typeof registry.compositionInventory === 'function') {
+        try {
+          for (const item of (await registry.compositionInventory()) || []) {
+            if (isObject(item) && typeof item.id === 'string') presetRowsById.set(item.id, item)
+          }
+        } catch (error) { /* optional */ }
+      }
+    }
+    const item = presetRowsById.get(presetId)
+    return { presetId, rows: item && Array.isArray(item.rows) ? item.rows : [] }
+  }
 
   const trimBuilt = () => {
     while (built.size > MAX_STAGED) {
@@ -1694,13 +1924,13 @@ function createCaptureStore(ctx) {
     return list
   }
 
-  const rowOf = (source, channel, appliedByName, variables) => {
+  const rowOf = (source, channel, appliedByName, variables, ownerId) => {
     const name = String(source && source.name ? source.name : '')
     const sourceText = interpolate(source && typeof source.text === 'string' ? source.text : '', variables)
     const applied = appliedByName.get(name)
     const on = applied !== undefined
     const effective = on ? interpolate(typeof applied.text === 'string' ? applied.text : '', variables) : sourceText
-    const origin = originOf(channel, name)
+    const origin = resolveSource(channel, name, ownerId)
     return {
       name,
       channel,
@@ -1720,14 +1950,15 @@ function createCaptureStore(ctx) {
   const build = (entry, skillList) => {
     const { profile, pristine, applied, session } = entry
     const variables = isObject(applied.variables) ? applied.variables : {}
+    const ownerId = presetForAgent(entry.agent) || (typeof entry.presetId === 'string' && entry.presetId.length > 0 ? entry.presetId : null)
     // The executor, not the preset, decides whether tool schemas are sent: read
     // the pristine assembly so disabling tools:sdk no longer reclassifies a PTC
     // session as native and re-counts every tool schema it does not send.
     const ptc = (pristine.sections || []).some((section) => section && section.name === 'tools:sdk')
     const appliedSections = new Map((applied.sections || []).map((section) => [section.name, section]))
     const appliedContexts = new Map((applied.contexts || []).map((context) => [context.name, context]))
-    const sections = (pristine.sections || []).filter(isObject).map((section) => rowOf(section, 'sections', appliedSections, variables))
-    const contexts = (pristine.contexts || []).filter(isObject).map((context) => rowOf(context, 'contexts', appliedContexts, variables))
+    const sections = (pristine.sections || []).filter(isObject).map((section) => rowOf(section, 'sections', appliedSections, variables, ownerId))
+    const contexts = (pristine.contexts || []).filter(isObject).map((context) => rowOf(context, 'contexts', appliedContexts, variables, ownerId))
     // A scoped shadow makes the assembly already carry the replacement, so the
     // pristine/applied comparison can no longer see the edit.
     for (const row of contexts) {
@@ -1748,7 +1979,7 @@ function createCaptureStore(ctx) {
       if (!isObject(section)) continue
       if (sections.some((row) => row.name === section.name)) continue
       const text = interpolate(typeof section.text === 'string' ? section.text : '', variables)
-      const origin = originOf('sections', section.name)
+      const origin = resolveSource('sections', section.name, ownerId)
       sections.push({ name: section.name, channel: 'sections', group: groupOf('sections', section.name), origin: origin.origin, provider: origin.provider, chars: text.length, on: true, present: true, blocked: false, overridden: true, text: clampText(text), source: '' })
     }
     const toolMap = new Map()
@@ -1780,7 +2011,7 @@ function createCaptureStore(ctx) {
     for (const tool of toolMap.values()) {
       const name = String(tool && tool.name ? tool.name : '')
       const text = JSON.stringify(tool)
-      const origin = originOf('tools', name)
+      const origin = resolveSource('tools', name, ownerId)
       const blocked = entry.denied instanceof Set && entry.denied.has(name)
       // present = registered for this agent; on = actually included this step.
       // A global-only or conditionally unavailable tool is present=false or
@@ -1801,9 +2032,24 @@ function createCaptureStore(ctx) {
         : null
       const text = real ? real.text : name + (skill.description ? ' — ' + skill.description : '')
       const on = channelAllows(profile.skills, name)
-      return { name, channel: 'skills', group: 'skills', origin: 'skill', provider: real ? real.provider : (skill.provider || 'skill catalog'), chars: real ? real.chars : text.length, on, present: true, blocked: !on, overridden: false, text: clampText(text), source: clampText(real ? real.source : text) }
+      const owned = ownerId !== null && presetSkillNames.get(ownerId) !== undefined && presetSkillNames.get(ownerId).has(name)
+      const provider = real ? real.provider : (skill.provider || 'skill catalog')
+      const origin = owned
+        ? { origin: 'preset', provider: ownerId }
+        : (real && real.origin === 'preset' ? { origin: 'preset', provider: real.provider } : { origin: 'skill', provider })
+      return { name, channel: 'skills', group: 'skills', origin: origin.origin, provider: origin.provider, chars: real ? real.chars : text.length, on, present: true, blocked: !on, overridden: false, text: clampText(text), source: clampText(real ? real.source : text) }
     })
-    const messages = (entry.messages || []).map((row) => isObject(row) ? { ...row, present: true, blocked: false } : row)
+    const messages = (entry.messages || []).map((row) => {
+      if (!isObject(row)) return row
+      const on = row.on !== false
+      return {
+        ...row,
+        present: true,
+        on,
+        blocked: row.blocked === true || !on,
+        suppressible: row.suppressible !== false,
+      }
+    })
     const sum = (rows) => rows.reduce((total, row) => total + (Number(row.chars) || 0), 0)
     const sectionChars = sum(sections)
     const contextChars = sum(contexts)
@@ -1943,13 +2189,14 @@ function createCaptureStore(ctx) {
     await load()
     if (scanning) return globalCapture
     scanning = true
+    let presetLeases = []
     try {
       // The entries page must show every entry DSH knows about, not only the
       // global diagnostic scope. Assemble the global layer and every live
       // agent scope, then union tools and skills across those scopes. This is
       // what brings agent-scoped sections (file references, tool guidance),
       // plugin/MCP registrations, and workspace-specific skills into one
-      // catalog.
+      // catalog. Agent-preset layers are attributed to their preset identity.
       const sectionMap = new Map()
       const contextMap = new Map()
       const toolMap = new Map()
@@ -1957,54 +2204,146 @@ function createCaptureStore(ctx) {
       let riskContexts = new Set()
       try { riskContexts = requiredContextNames(ctx, undefined) } catch (error) { riskContexts = new Set() }
 
+      const presetInfo = await loadPresetInventory()
+      presetLeases = presetInfo.leases
+      const nextGlobalSources = new Map()
+      const nextPresetSources = new Map()
+      const nextPresetSkillNames = new Map()
+      const scanSources = { presetSources: nextPresetSources, globalSources: nextGlobalSources, presetCatalog: presetInfo.catalog }
+      for (const preset of presetInfo.catalog) nextPresetSources.set(preset.id, new Map())
+
+      let liveAgents = []
+      try {
+        const service = ctx.get('agents')
+        if (service && typeof service.list === 'function') liveAgents = service.list() || []
+      } catch (error) { liveAgents = [] }
+      const agentPresetById = new Map()
+      for (const agent of liveAgents) {
+        if (!isObject(agent)) continue
+        const presetId = presetForAgent(agent)
+        if (presetId !== null) {
+          agentPresetById.set(agent, presetId)
+          if (agent.ctx !== undefined) agentPresetById.set(agent.ctx, presetId)
+        }
+      }
+      const ownerOfScope = (scope) => {
+        if (presetInfo.keyToId.has(scope)) return { presetId: presetInfo.keyToId.get(scope), presetScope: true }
+        if (agentPresetById.has(scope)) return { presetId: agentPresetById.get(scope), presetScope: false }
+        return null
+      }
+      const addSource = (target, channel, name, ownerId, skipExisting) => {
+        if (!isObject(target) || typeof name !== 'string' || name.length === 0) return
+        const key = sourceKey(channel, name)
+        if (skipExisting && (nextGlobalSources.has(key) || target.has(key))) return
+        setSource(target, channel, name, ownerId ? { origin: 'preset', provider: ownerId } : originOf(channel, name))
+      }
+      // Build the source index before merging rows: attribution must not
+      // depend on which assembly or layer iteration carried a name first.
+      try {
+        const layerSet = ctx.systemPrompt && ctx.systemPrompt.layers
+        if (isObject(layerSet)) {
+          const collectPrompt = (layer, target, ownerId, skipExisting) => {
+            if (!isObject(layer) || !isObject(target)) return
+            try {
+              for (const section of layer.sections && typeof layer.sections.values === 'function' ? layer.sections.values() : []) {
+                addSource(target, 'sections', String(section && section.name ? section.name : ''), ownerId, skipExisting)
+              }
+            } catch (error) { /* layer is optional */ }
+            try {
+              for (const entry of layer.contexts && typeof layer.contexts.values === 'function' ? layer.contexts.values() : []) {
+                addSource(target, 'contexts', String(entry && entry.name ? entry.name : ''), ownerId, skipExisting)
+              }
+            } catch (error) { /* layer is optional */ }
+          }
+          collectPrompt(layerSet.global, nextGlobalSources, null, false)
+          if (layerSet.scoped && typeof layerSet.scoped.entries === 'function') {
+            for (const [scope, layer] of layerSet.scoped.entries()) {
+              const owner = ownerOfScope(scope)
+              if (owner === null) { collectPrompt(layer, nextGlobalSources, null, true); continue }
+              const target = nextPresetSources.get(owner.presetId)
+              collectPrompt(layer, target, owner.presetId, !owner.presetScope)
+            }
+          }
+        }
+      } catch (error) { /* prompt layers are optional */ }
+      try {
+        const layerSet = ctx.tools && ctx.tools.layers
+        if (isObject(layerSet)) {
+          const collectTools = (layer, target, ownerId, skipExisting) => {
+            if (!isObject(layer) || !isObject(layer.tools) || typeof layer.tools.entries !== 'function' || !isObject(target)) return
+            try {
+              for (const [name] of layer.tools.entries()) addSource(target, 'tools', name, ownerId, skipExisting)
+            } catch (error) { /* layer is optional */ }
+          }
+          collectTools(layerSet.global, nextGlobalSources, null, false)
+          if (layerSet.scoped && typeof layerSet.scoped.entries === 'function') {
+            for (const [scope, layer] of layerSet.scoped.entries()) {
+              const owner = ownerOfScope(scope)
+              if (owner === null) { collectTools(layer, nextGlobalSources, null, true); continue }
+              const target = nextPresetSources.get(owner.presetId)
+              collectTools(layer, target, owner.presetId, !owner.presetScope)
+            }
+          }
+        }
+      } catch (error) { /* tool layers are optional */ }
+
       const put = (map, row) => {
         const previous = map.get(row.name)
         if (previous === undefined || row.chars > 0) map.set(row.name, row)
       }
-      const sectionRow = (section, variables, scope) => {
+      const sectionRow = (section, variables, scope, ownerId) => {
         const name = String(section && section.name ? section.name : '')
         let raw = section && section.text
         if (typeof raw === 'function') { try { raw = raw(scope === undefined ? {} : { scope }) } catch (error) { raw = '' } }
         const text = interpolate(typeof raw === 'string' ? raw : '', variables)
-        const origin = originOf('sections', name)
+        const origin = resolveSource('sections', name, ownerId, scanSources)
         return { name, channel: 'sections', group: groupOf('sections', name), origin: origin.origin, provider: origin.provider, chars: text.length, on: true, overridden: false, text: clampText(text), source: clampText(text) }
       }
-      const contextRow = (entry, variables, scope) => {
+      const contextRow = (entry, variables, scope, ownerId) => {
         const name = String(entry && entry.name ? entry.name : '')
         let raw = entry && entry.text
         if (typeof raw === 'function') { try { raw = raw(scope === undefined ? {} : { scope }) } catch (error) { raw = '' } }
         const text = interpolate(typeof raw === 'string' ? raw : '', variables)
-        const origin = originOf('contexts', name)
+        const origin = resolveSource('contexts', name, ownerId, scanSources)
         return { name, channel: 'contexts', group: groupOf('contexts', name), origin: origin.origin, provider: origin.provider, chars: text.length, on: true, overridden: false, risk: riskContexts.has(name) || RISK_CONTEXTS.has(name), text: clampText(text), source: clampText(text) }
       }
-      const toolRow = (tool) => {
+      const toolRow = (tool, ownerId) => {
         const name = String(tool && tool.name ? tool.name : '')
         const text = JSON.stringify(tool)
-        const origin = originOf('tools', name)
+        const origin = resolveSource('tools', name, ownerId, scanSources)
         return { name, channel: 'tools', group: groupOf('tools', name), origin: origin.origin, provider: origin.provider, chars: text.length, on: true, overridden: false, sent: true, text: clampText(text), source: clampText(text) }
       }
-      const skillRow = (skill, placeholder) => {
+      const skillRow = (skill, placeholder, ownerId) => {
         const name = String(skill && skill.name ? skill.name : '')
         const text = placeholder === true ? name : name + (skill && skill.description ? ' — ' + skill.description : '')
-        return { name, channel: 'skills', group: 'skills', origin: 'skill', provider: skill && skill.provider ? skill.provider : 'skill catalog', chars: text.length, on: true, overridden: false, text: clampText(text), source: clampText(text) }
+        let effectiveOwner = ownerId
+        if (!effectiveOwner && placeholder !== true) {
+          for (const preset of presetInfo.catalog) {
+            const owned = nextPresetSkillNames.get(preset.id)
+            if (owned !== undefined && owned.has(name)) { effectiveOwner = preset.id; break }
+          }
+        }
+        const origin = originOf('skills', name, effectiveOwner)
+        const provider = origin.origin === 'preset' ? origin.provider : (skill && skill.provider ? skill.provider : 'skill catalog')
+        return { name, channel: 'skills', group: 'skills', origin: origin.origin, provider, chars: text.length, on: true, overridden: false, text: clampText(text), source: clampText(text) }
       }
-      const mergeAssembly = (assembly) => {
+      const mergeAssembly = (assembly, ownerId) => {
         if (!isObject(assembly)) return
         const variables = isObject(assembly.variables) ? assembly.variables : {}
         for (const section of assembly.sections || []) {
           if (!isObject(section) || typeof section.name !== 'string') continue
-          put(sectionMap, sectionRow(section, variables))
+          put(sectionMap, sectionRow(section, variables, undefined, ownerId))
         }
         for (const entry of assembly.contexts || []) {
           if (!isObject(entry) || typeof entry.name !== 'string') continue
-          put(contextMap, contextRow(entry, variables))
+          put(contextMap, contextRow(entry, variables, undefined, ownerId))
         }
         for (const tool of assembly.tools || []) {
           if (!isObject(tool) || typeof tool.name !== 'string') continue
-          put(toolMap, toolRow(tool))
+          put(toolMap, toolRow(tool, ownerId))
         }
       }
-      const mergeSkills = async (options) => {
+      const mergeSkills = async (options, ownerId) => {
         try {
           const service = ctx.get('skills')
           if (!service || typeof service.list !== 'function') return
@@ -2019,64 +2358,80 @@ function createCaptureStore(ctx) {
               if (!skillMap.has(skill.name)) skillMap.set(skill.name, skillRow(skill, true))
               continue
             }
-            put(skillMap, skillRow(skill))
+            const owned = typeof ownerId === 'string' && nextPresetSkillNames.get(ownerId) !== undefined && nextPresetSkillNames.get(ownerId).has(skill.name)
+            put(skillMap, skillRow(skill, false, owned ? ownerId : undefined))
           }
         } catch (error) { /* skills are optional */ }
       }
-      const mergeTools = (scope) => {
+      const mergeTools = (scope, ownerId) => {
         try {
           const list = scope === undefined ? ctx.tools.schemas() : ctx.tools.schemas(scope)
-          for (const tool of list || []) if (isObject(tool) && typeof tool.name === 'string') put(toolMap, toolRow(tool))
+          for (const tool of list || []) if (isObject(tool) && typeof tool.name === 'string') put(toolMap, toolRow(tool, ownerId))
         } catch (error) { /* tool schemas are optional */ }
       }
       // Registered layers include dormant agent scopes (a preset mount that is
       // not currently live), so the catalog does not depend on opening a
       // session first. This is also where plugin- and MCP-scoped prompt
       // sections/contexts that are not in the global assembly come from.
-      const mergePromptLayer = (layer, scope) => {
+      const mergePromptLayer = (layer, scope, ownerId) => {
         if (!isObject(layer)) return
         try {
           for (const section of layer.sections && typeof layer.sections.values === 'function' ? layer.sections.values() : []) {
             if (!isObject(section) || typeof section.name !== 'string' || sectionMap.has(section.name)) continue
-            put(sectionMap, sectionRow(section, {}, scope))
+            put(sectionMap, sectionRow(section, {}, scope, ownerId))
           }
         } catch (error) { /* layer is optional */ }
         try {
           for (const entry of layer.contexts && typeof layer.contexts.values === 'function' ? layer.contexts.values() : []) {
             if (!isObject(entry) || typeof entry.name !== 'string' || contextMap.has(entry.name)) continue
-            put(contextMap, contextRow(entry, {}, scope))
+            put(contextMap, contextRow(entry, {}, scope, ownerId))
           }
         } catch (error) { /* layer is optional */ }
       }
-      const mergeToolLayer = (layer) => {
+      const mergeToolLayer = (layer, ownerId) => {
         if (!isObject(layer) || !isObject(layer.tools)) return
         try {
           for (const [name, registration] of layer.tools.entries()) {
             const definition = registration && registration.definition
             if (!isObject(definition)) continue
-            put(toolMap, toolRow({ name, description: definition.description, parameters: definition.parameters }))
+            put(toolMap, toolRow({ name, description: definition.description, parameters: definition.parameters }, ownerId))
           }
         } catch (error) { /* layer is optional */ }
       }
 
       // Global layer first; later non-empty scoped rows win the same name.
-      try { mergeAssembly(await ctx.systemPrompt.assemble({})) } catch (error) { /* global assembly is optional */ }
-      mergeTools(undefined)
-      await mergeSkills({})
+      try { mergeAssembly(await ctx.systemPrompt.assemble({}), null) } catch (error) { /* global assembly is optional */ }
+      mergeTools(undefined, null)
+      await mergeSkills({}, null)
+      const baseSkillNames = new Set(skillMap.keys())
+      for (const preset of presetInfo.catalog) {
+        const key = presetInfo.idToKey.get(preset.id)
+        const owned = new Set()
+        if (key !== undefined) {
+          let list = []
+          try {
+            const service = ctx.get('skills')
+            if (service && typeof service.list === 'function') list = (await service.list({ scope: key })) || []
+          } catch (error) { /* skills are optional */ }
+          for (const skill of list) {
+            if (!isObject(skill) || typeof skill.name !== 'string') continue
+            if (baseSkillNames.has(skill.name)) continue
+            owned.add(skill.name)
+            put(skillMap, skillRow(skill, false, preset.id))
+          }
+        }
+        nextPresetSkillNames.set(preset.id, owned)
+      }
 
-      let liveAgents = []
-      try {
-        const service = ctx.get('agents')
-        if (service && typeof service.list === 'function') liveAgents = service.list() || []
-      } catch (error) { liveAgents = [] }
       const cwds = new Set()
       for (const agent of liveAgents) {
-        try { mergeAssembly(await ctx.systemPrompt.assemble({ scope: agent })) } catch (error) { /* one scope may fail */ }
-        mergeTools(agent)
+        const ownerId = agentPresetById.get(agent) || null
+        try { mergeAssembly(await ctx.systemPrompt.assemble({ scope: agent }), ownerId) } catch (error) { /* one scope may fail */ }
+        mergeTools(agent, ownerId)
         const header = agent && agent.session && agent.session.header ? agent.session.header : null
         const cwd = header && typeof header.cwd === 'string' ? header.cwd : undefined
         if (cwd !== undefined) cwds.add(cwd)
-        await mergeSkills(cwd === undefined ? { scope: agent } : { scope: agent, cwd })
+        await mergeSkills(cwd === undefined ? { scope: agent } : { scope: agent, cwd }, ownerId)
       }
       // A live session can exist without a live agent; its workspace can still
       // contribute skills to the inventory.
@@ -2096,22 +2451,28 @@ function createCaptureStore(ctx) {
           if (cwd !== null && cwd.length > 0) cwds.add(cwd)
         }
       } catch (error) { /* workspace registry is optional */ }
-      for (const cwd of cwds) await mergeSkills({ cwd })
+      for (const cwd of cwds) await mergeSkills({ cwd }, null)
       try {
         const layers = ctx.systemPrompt && ctx.systemPrompt.layers
         if (isObject(layers)) {
-          mergePromptLayer(layers.global, undefined)
+          mergePromptLayer(layers.global, undefined, null)
           if (layers.scoped && typeof layers.scoped.entries === 'function') {
-            for (const [scope, layer] of layers.scoped.entries()) mergePromptLayer(layer, scope)
+            for (const [scope, layer] of layers.scoped.entries()) {
+              const owner = ownerOfScope(scope)
+              mergePromptLayer(layer, scope, owner ? owner.presetId : null)
+            }
           }
         }
       } catch (error) { /* prompt layers are optional */ }
       try {
         const layers = ctx.tools && ctx.tools.layers
         if (isObject(layers)) {
-          mergeToolLayer(layers.global)
-          if (layers.scoped && typeof layers.scoped.values === 'function') {
-            for (const layer of layers.scoped.values()) mergeToolLayer(layer)
+          mergeToolLayer(layers.global, null)
+          if (layers.scoped && typeof layers.scoped.entries === 'function') {
+            for (const [scope, layer] of layers.scoped.entries()) {
+              const owner = ownerOfScope(scope)
+              mergeToolLayer(layer, owner ? owner.presetId : null)
+            }
           }
         }
       } catch (error) { /* tool layers are optional */ }
@@ -2142,6 +2503,32 @@ function createCaptureStore(ctx) {
           messages.push({ ...row, channel: 'messages', text: '', source: '' })
         }
       }
+      // Advertise every injection kind this installation can produce, even
+      // before a live step captures it: preset-declared modules first, then the
+      // host-plane core kinds. A live capture later replaces the placeholder
+      // with the real size and origin.
+      const placeholder = (name, origin, provider) => ({
+        name, channel: 'messages', group: name, origin, provider,
+        chars: 0, on: true, blocked: false, suppressible: SUPPRESSIBLE_MESSAGE_KINDS.has(name),
+        overridden: false, text: '', source: '', step: null, at: Date.now(),
+      })
+      for (const preset of presetInfo.catalog) {
+        for (const row of Array.isArray(preset.rows) ? preset.rows : []) {
+          if (!isObject(row) || row.enabled === false) continue
+          const kinds = PRESET_MODULE_MESSAGES.get(moduleStem(row.moduleName))
+          if (!kinds) continue
+          for (const kind of kinds) {
+            if (messageNames.has(kind)) continue
+            messageNames.add(kind)
+            messages.push(placeholder(kind, 'preset', preset.id))
+          }
+        }
+      }
+      for (const kind of HOST_MESSAGE_KINDS) {
+        if (messageNames.has(kind)) continue
+        messageNames.add(kind)
+        messages.push(placeholder(kind, 'message', kind))
+      }
       const sum = (rows) => rows.reduce((total, row) => total + (Number(row.chars) || 0), 0)
       const sectionChars = sum(sections)
       const contextChars = sum(contexts)
@@ -2163,6 +2550,14 @@ function createCaptureStore(ctx) {
         totals: { sections: sectionChars, contexts: contextChars, tools: toolChars, skills: sum(skills), messages: sum(messages), all: sectionChars + contextChars + toolChars },
         host: { system: null, tools: null, messages: null, window: null },
       }
+      // Publish the finished source index in one synchronous step so a
+      // concurrent capture build never observes a half-built index.
+      globalSources = nextGlobalSources
+      presetSources = nextPresetSources
+      presetSkillNames = nextPresetSkillNames
+      presetCatalog = presetInfo.catalog
+      presetRowsById.clear()
+      for (const [id, item] of presetInfo.rowsById) presetRowsById.set(id, item)
       // A scan carries no session and no profile, so it must not replace a
       // session capture; it only feeds clients that have no session.
       globalCapture = capture
@@ -2170,6 +2565,7 @@ function createCaptureStore(ctx) {
       schedulePersist()
       return capture
     } finally {
+      await releasePresetLeases(presetLeases)
       scanning = false
     }
   }
@@ -2204,6 +2600,7 @@ function createCaptureStore(ctx) {
         contextOriginals: contextOriginals instanceof Map ? new Map(contextOriginals) : null,
         toolDefinitions: Array.isArray(toolDefinitions) ? toolDefinitions : null,
         modelSelection: isObject(context.modelSelection) ? context.modelSelection : null,
+        presetId: presetForAgent(agent),
         at: Date.now(),
         messages: messagesBySession.get(sessionId) || [],
         capture: null,
@@ -2212,25 +2609,69 @@ function createCaptureStore(ctx) {
       while (staged.size > MAX_STAGED) staged.delete(staged.keys().next().value)
       bump()
     },
+    beginStep(sessionId) {
+      observedDuringStep.set(sessionId, [])
+    },
     stageMessages(sessionId, rows) {
+      const direct = observedDuringStep.get(sessionId)
+      observedDuringStep.delete(sessionId)
+      const list = Array.isArray(rows) ? rows : []
+      const merged = Array.isArray(direct) && direct.length > 0
+        ? [...direct.filter((row) => !list.some((item) => isObject(item) && item.name === row.name)), ...list]
+        : list
       messagesBySession.delete(sessionId)
-      messagesBySession.set(sessionId, rows)
+      messagesBySession.set(sessionId, merged)
       while (messagesBySession.size > MAX_STAGED) messagesBySession.delete(messagesBySession.keys().next().value)
       const entry = staged.get(sessionId)
       if (entry) {
-        entry.messages = rows
+        entry.messages = merged
         entry.capture = null
       }
       bump()
       // A new injection kind should show up in the global entries page without
       // waiting for the panel's 30s TTL. Coalesce bursts into one scan.
       const known = new Set((globalCapture && Array.isArray(globalCapture.messages) ? globalCapture.messages : []).map((row) => row && row.name))
-      if (inventoryTimer === null && rows.some((row) => row && !known.has(row.name))) {
+      if (inventoryTimer === null && merged.some((row) => row && !known.has(row.name))) {
         inventoryTimer = setTimeout(() => {
           inventoryTimer = null
           void rescan().catch((error) => console.warn('[context-presets] inventory refresh failed', error))
         }, 1200)
       }
+    },
+    presetOwnerOf,
+    /** Add a model-visible injection appended outside pre-step (developer tool notes, compaction checkpoints). */
+    observeMessage(sessionId, message, owner) {
+      const row = messageRow(message, null, owner, null, false)
+      if (row === null) return false
+      // During a pending pre-step decision, keep direct appends in a per-step
+      // buffer. Checking only that buffer avoids dropping a repeated kind that
+      // is still present in the previous step's captured rows.
+      const direct = observedDuringStep.get(sessionId)
+      if (direct !== undefined) {
+        if (direct.some((item) => isObject(item) && item.name === row.name)) return false
+        direct.push(row)
+      }
+      const current = messagesBySession.get(sessionId) || []
+      if (direct === undefined && current.some((item) => isObject(item) && item.name === row.name)) return false
+      const next = current.some((item) => isObject(item) && item.name === row.name) ? current : current.concat([row])
+      messagesBySession.delete(sessionId)
+      messagesBySession.set(sessionId, next)
+      while (messagesBySession.size > MAX_STAGED) messagesBySession.delete(messagesBySession.keys().next().value)
+      const entry = staged.get(sessionId)
+      if (entry) {
+        entry.messages = next
+        entry.capture = null
+      }
+      built.delete(sessionId)
+      bump()
+      const known = new Set((globalCapture && Array.isArray(globalCapture.messages) ? globalCapture.messages : []).map((item) => item && item.name))
+      if (inventoryTimer === null && !known.has(row.name)) {
+        inventoryTimer = setTimeout(() => {
+          inventoryTimer = null
+          void rescan().catch((error) => console.warn('[context-presets] inventory refresh failed', error))
+        }, 1200)
+      }
+      return true
     },
     materialize,
     /** The model a step last reported, without materializing a capture. */
@@ -2286,6 +2727,7 @@ function publicCapture(capture, stale) {
     on: entry.on,
     present: entry.present,
     blocked: entry.blocked,
+    suppressible: entry.suppressible,
     risk: entry.risk,
     overridden: entry.overridden,
     sent: entry.sent,
@@ -2772,6 +3214,11 @@ export function apply(ctx) {
     if (typeof off === 'function') {
       try { off() } catch (error) { /* already gone */ }
     }
+    const offSession = entry.sessionOff
+    entry.sessionOff = null
+    if (typeof offSession === 'function') {
+      try { offSession() } catch (error) { /* already gone */ }
+    }
     releaseEntry(entry)
     void releaseContext(entry)
     if (live.get(entry.sessionId) === entry) live.delete(entry.sessionId)
@@ -2985,7 +3432,7 @@ export function apply(ctx) {
       const header = agent.session.header
       const subagentParent = subagentParentOf(agent.session)
       if (isObject(header) && header.origin === 'subagent' && subagentParent === null) return
-      const entry = { agent, sessionId, disposers: [], signature: null, contextSignature: null, denied: new Set(), toolDefinitions: null, contextFiber: null, contextOriginals: null, chain: Promise.resolve(), pinned: false, off: null, disposed: false }
+      const entry = { agent, sessionId, disposers: [], signature: null, contextSignature: null, denied: new Set(), toolDefinitions: null, contextFiber: null, contextOriginals: null, chain: Promise.resolve(), pinned: false, off: null, sessionOff: null, presetOwner: null, disposed: false }
       live.set(sessionId, entry)
       const initialSelection = readSelection(agent)
       await store.ready()
@@ -3007,9 +3454,15 @@ export function apply(ctx) {
         entry.pinned = true
       }
       const initialProfile = await store.profileForStep(sessionId, initialSelection, agent.session)
+      // Run as the outermost pre-step listener. Other plugins (agent-instructions,
+      // time-context, plan-mode, tool-skill, ...) append their durable readings
+      // after calling next(), so an inner listener never sees them. Prepending
+      // lets next() return the complete decision this step is about to admit.
       const off = agent.ctx.on('agent/pre-step', async (step, next) => {
+        captureStore.beginStep(sessionId)
         const decision = await next()
         if (entry.disposed === true) return decision
+        let returned = decision
         try {
           await store.ready()
           const selection = isObject(step) && isObject(step.modelSelection) ? step.modelSelection : readSelection(agent)
@@ -3021,15 +3474,35 @@ export function apply(ctx) {
           }
           const profile = await store.profileForStep(sessionId, selection, agent.session)
           await applyScoped(agent, entry, profile)
+          const owner = await captureStore.presetOwnerOf(agent)
+          entry.presetOwner = owner
           // Update even when the step injected nothing: otherwise the previous
-          // step's messages stay in the capture and are shown as current.
-          captureStore.stageMessages(sessionId, messageRows(decision, step && step.step))
+          // step's messages stay in the capture and are shown as current. Keep
+          // suppressed rows in the capture so the panel reports them as off.
+          captureStore.stageMessages(sessionId, messageRows(decision, step && step.step, owner, profile.messages))
+          returned = filterDecisionMessages(decision, profile.messages)
         } catch (error) {
           console.warn('[context-presets] pre-step apply failed', error)
         }
-        return decision
-      })
+        return returned
+      }, { prepend: true })
       entry.off = off
+      // A compaction checkpoint and tool-availability developer messages are
+      // appended to the session directly rather than returned by pre-step.
+      entry.sessionOff = typeof ctx.on === 'function'
+        ? ctx.on('session/event', (subject, event) => {
+          if (entry.disposed === true) return
+          if (!isObject(subject) || String(subject.id || '') !== sessionId) return
+          if (!isObject(event)) return
+          const message = event.type === 'user/message'
+            ? event.data
+            : event.type === 'developer/message' && isObject(event.data)
+              ? event.data.message
+              : null
+          if (!isObject(message) || !isObject(message.source)) return
+          captureStore.observeMessage(sessionId, message, entry.presetOwner || null)
+        })
+        : () => {}
       agent.ctx.effect(() => () => { disposeEntry(entry) })
       await applyScoped(agent, entry, initialProfile)
     } catch (error) {

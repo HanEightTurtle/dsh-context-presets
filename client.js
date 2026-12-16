@@ -1,4 +1,4 @@
-// dsh-context-presets client half (v0.4.2).
+// dsh-context-presets client half (v0.6.0).
 //
 // The main panel is the global catalog. Every edit is staged; "应用" writes.
 // Tabs: entries / merged workspace-and-model bindings / overview. Profile
@@ -112,10 +112,12 @@ window.__ModuleLoader__.load({
       "status.absent": "此会话未带",
       "origin.all": "全部来源",
       "origin.builtin": "DSH 自带",
+      "origin.preset": "Agent 预设",
       "origin.plugin": "插件",
       "origin.mcp": "MCP",
       "origin.skill": "技能",
       "origin.message": "会话注入",
+      "origin.presetText": "Agent 预设 · {provider}",
       "origin.pluginText": "插件 · {provider}",
       "origin.mcpText": "MCP · {provider}",
       "origin.skillText": "技能 · {provider}",
@@ -317,10 +319,12 @@ window.__ModuleLoader__.load({
       "status.absent": "Not included",
       "origin.all": "All sources",
       "origin.builtin": "DSH built-in",
+      "origin.preset": "Agent preset",
       "origin.plugin": "Plugin",
       "origin.mcp": "MCP",
       "origin.skill": "Skill",
       "origin.message": "Session injection",
+      "origin.presetText": "Agent preset · {provider}",
       "origin.pluginText": "Plugin · {provider}",
       "origin.mcpText": "MCP · {provider}",
       "origin.skillText": "Skill · {provider}",
@@ -575,21 +579,24 @@ window.__ModuleLoader__.load({
     const DATA_CHANNELS = ["sections", "contexts", "tools", "skills", "messages"];
     // The global entry catalog has no session-injection channel; that channel
     // belongs to the read-only per-session Context view.
-    const MAIN_CHANNELS = CHANNELS.filter((item) => item.key !== "messages");
-    const MAIN_DATA_CHANNELS = DATA_CHANNELS.filter((name) => name !== "messages");
-    const PROFILE_CHANNELS = ["sections", "contexts", "skills", "tools"];
+    // The global catalog also lists observed session-injection kinds (without
+    // conversation bodies), so every context source is visible from one page.
+    const MAIN_CHANNELS = CHANNELS;
+    const MAIN_DATA_CHANNELS = DATA_CHANNELS;
+    const PROFILE_CHANNELS = ["sections", "contexts", "skills", "tools", "messages"];
     const channelLabel = (key) => t("channel." + key);
     const charsOf = (value) => t("entries.size", { chars: fmt(value) });
 
     const ORIGINS = [
       { key: "all" },
       { key: "builtin" },
+      { key: "preset" },
       { key: "plugin" },
       { key: "mcp" },
       { key: "skill" },
       { key: "message" },
     ];
-    const MAIN_ORIGINS = ORIGINS.filter((item) => item.key !== "message");
+    const MAIN_ORIGINS = ORIGINS;
     const STATUS = [
       { key: "all" },
       { key: "on" },
@@ -706,6 +713,12 @@ window.__ModuleLoader__.load({
       if (!current || current.mode !== "except") return true;
       return (current.names || []).indexOf(name) < 0;
     }
+    function editableRow(row) {
+      return row.channel !== "messages" || row.suppressible !== false;
+    }
+    function rowEnabled(profile, row) {
+      return editableRow(row) ? enabledFor(profile, row.channel, row.name) : true;
+    }
     function hasReplace(profile, channel, name) {
       const current = profile && profile[channel];
       return Boolean(current && current.replace && Object.prototype.hasOwnProperty.call(current.replace, name));
@@ -725,6 +738,7 @@ window.__ModuleLoader__.load({
     }
     function originText(row) {
       const provider = row.provider || "";
+      if (row.origin === "preset") return t("origin.presetText", { provider });
       if (row.origin === "plugin") return t("origin.pluginText", { provider });
       if (row.origin === "mcp") return t("origin.mcpText", { provider });
       if (row.origin === "skill") return t("origin.skillText", { provider });
@@ -1041,15 +1055,17 @@ window.__ModuleLoader__.load({
     function groupRows(items) {
       const list = [];
       const map = new Map();
-      const originRank = { builtin: 0, plugin: 1, mcp: 2, skill: 3, message: 4 };
+      const originRank = { builtin: 0, preset: 1, plugin: 2, mcp: 3, skill: 4, message: 5 };
       for (const item of items) {
         const key = (item.row.origin || "builtin") + "::" + (item.row.group || "other");
         if (!map.has(key)) {
           const provider = item.row.provider || "";
           const groupName = item.row.group || "other";
-          const label = item.row.origin === "mcp"
-            ? originText(item.row) + (groupName !== provider ? " · " + groupName : "")
-            : originText(item.row) + " · " + groupName;
+          const label = item.row.channel === "messages"
+            ? originText(item.row) + (item.row.origin === "message" ? "" : " · " + groupName)
+            : item.row.origin === "mcp"
+              ? originText(item.row) + (groupName !== provider ? " · " + groupName : "")
+              : originText(item.row) + " · " + groupName;
           const group = { key, origin: item.row.origin, label, rows: [], chars: 0 };
           map.set(key, group);
           list.push(group);
@@ -1483,7 +1499,7 @@ window.__ModuleLoader__.load({
           else setEnabled(copy, item.row.channel, item.row.name, !item.on);
         });
       };
-      const editableRows = (group) => group.rows.filter((item) => item.row.channel !== "messages" && !item.locked);
+      const editableRows = (group) => group.rows.filter((item) => editableRow(item.row) && !item.locked);
       const groupAllOn = (group) => {
         const list = editableRows(group);
         return list.length > 0 && list.every((item) => item.on);
@@ -1664,7 +1680,7 @@ window.__ModuleLoader__.load({
 
       const visible = [];
       for (const row of rows) {
-        const on = row.channel === "messages" ? true : enabledFor(draft, row.channel, row.name);
+        const on = rowEnabled(draft, row);
         const replaced = row.channel === "sections" || row.channel === "contexts" ? hasReplace(draft, row.channel, row.name) : false;
         const modified = !on || replaced;
         if (status === "on" && !on) continue;
@@ -1675,7 +1691,7 @@ window.__ModuleLoader__.load({
           const haystack = (row.name + " " + (row.provider || "") + " " + (row.group || "") + " " + (row.channel || "")).toLowerCase();
           if (!haystack.includes(query.trim().toLowerCase())) continue;
         }
-        visible.push({ row, on, replaced, locked: row.channel !== "messages" && lockedEntry(row.channel, row.name) });
+        visible.push({ row, on, replaced, locked: editableRow(row) && lockedEntry(row.channel, row.name) });
       }
       const groups = groupRows(visible);
       const visibleChars = visible.reduce((total, item) => total + (Number(item.row.chars) || 0), 0);
@@ -1690,7 +1706,7 @@ window.__ModuleLoader__.load({
       let sawPersonaSuffix = false;
       for (const row of allRows) {
         if (row.channel === "messages") continue;
-        let on = enabledFor(draft, row.channel, row.name);
+        let on = rowEnabled(draft, row);
         // A non-empty persona replaces the host section, or is inserted when the
         // host section is excluded; count it once, not on top of the host text.
         if (row.name === "deployment:persona-prefix") { sawPersonaPrefix = true; if (personaPrefix.length > 0) on = true; }
@@ -1723,7 +1739,7 @@ window.__ModuleLoader__.load({
 
       const statusCounts = { on: 0, off: 0, modified: 0 };
       for (const row of rows) {
-        const on = row.channel === "messages" ? true : enabledFor(draft, row.channel, row.name);
+        const on = rowEnabled(draft, row);
         const replaced = row.channel === "sections" || row.channel === "contexts" ? hasReplace(draft, row.channel, row.name) : false;
         if (on) statusCounts.on += 1; else statusCounts.off += 1;
         if (!on || replaced) statusCounts.modified += 1;
@@ -1853,7 +1869,7 @@ window.__ModuleLoader__.load({
                     }, groupAllOn(group) ? t("entries.groupDisableAll") : t("entries.groupEnableAll"))
                   ),
                   collapsed[group.key] ? null : group.rows.map((item) => h("div", { key: item.row.channel + ":" + item.row.name + (item.row.step == null ? "" : ":" + item.row.step), className: "cp-row" },
-                    item.row.channel === "messages" ? h("span", { style: { width: 30, flex: "0 0 auto" } }) : h(Toggle, { on: item.on, disabled: item.locked, onChange: () => toggleEntry(item) }),
+                    !editableRow(item.row) ? h("span", { style: { width: 30, flex: "0 0 auto" } }) : h(Toggle, { on: item.on, disabled: item.locked, onChange: () => toggleEntry(item) }),
                     h("span", { className: "cp-name" }, item.row.name),
                     channel === "all" ? h("span", { className: "cp-badge" }, channelLabel(item.row.channel)) : null,
                     h("span", { className: "cp-badge" }, originText(item.row)),
