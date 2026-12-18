@@ -1888,8 +1888,18 @@ await call('save-profile', { profile: { ...profile, id: 'profile-1', label: 'cle
 const previousDefault = (await call('state', {})).value.defaultProfile
 const pageDefault = await call('set-default', { id: 'toolset' })
 if (!pageDefault.ok) throw new Error('page default setup failed')
+const waitForTree = async (getTree, predicate, message, timeout = 5000) => {
+  const deadline = Date.now() + timeout
+  for (;;) {
+    if (predicate(getTree())) return
+    if (Date.now() >= deadline) throw new Error(message)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+const waitForUi = (predicate, message, timeout) => waitForTree(() => page.tree(), predicate, message, timeout)
 let page = mount(pageComponent, {})
 await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'main page did not load')
 let tree = page.tree()
 if (!textOf(tree).includes('harness:identity')) throw new Error('page did not render capture rows')
 if (!textOf(tree).includes('entries.visibleChars')) throw new Error('page did not show the visible character total')
@@ -1925,12 +1935,18 @@ const openProfileTree = async () => {
 const profileRow = (id) => findAll(page.tree(), (node) => node.props && node.props.className === 'cp-profile-row')
   .find((row) => findAll(row, (node) => node.props && node.props.className === 'cp-profile-id' && textOf(node) === id).length > 0)
 const clickProfileAction = async (id, glyph) => {
+  const before = (await call('state', {})).value.profiles.length
   await openProfileTree()
   const row = profileRow(id)
   if (!row) throw new Error('profile tree row missing: ' + id)
   const button = findAll(row, (node) => node.type === 'button' && textOf(node) === glyph)[0]
   if (!button) throw new Error('profile tree action missing: ' + id + ' ' + glyph)
   button.props.onClick()
+  await waitForValue(
+    async () => (await call('state', {})).value,
+    (value) => value.profiles.length > before,
+    'profile tree action did not create a profile: ' + id + ' ' + glyph,
+  )
   await settle()
 }
 await clickProfileAction('profile-1', '↳')
@@ -2114,6 +2130,7 @@ const clientDraftRootProfile = {
 if (!(await call('save-profile', { profile: clientDraftRootProfile })).ok) throw new Error('draft source save failed')
 page = mount(pageComponent, {})
 await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'draft page did not load')
 openProfileTree()
 await settle()
 const clientDraftPick = findAll(profileRow('draft-src'), (node) => node.type === 'button' && node.props.role === 'treeitem')[0]
@@ -2167,6 +2184,7 @@ if (!stagedConditional || stagedConditional.on !== false || stagedConditional.pr
 // session sent, rows the profile disabled, and global entries it never had.
 const sessionView = mount(sessionViewComponent, { sessionId: 'session-test' })
 await settle()
+await waitForTree(() => sessionView.tree(), (currentTree) => textOf(currentTree).includes('sessionView.title'), 'session view did not load')
 tree = sessionView.tree()
 if (!textOf(tree).includes('sessionView.title')) throw new Error('session view did not render')
 if (!textOf(tree).includes('entries.visibleChars')) throw new Error('session view did not show the visible character total')
@@ -2194,6 +2212,7 @@ rpcHandler = (channel, endpoint, payload) => {
 }
 page = mount(pageComponent, {})
 await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'client save page did not load')
 await selectProfile('client-save')
 await settle()
 const toggleEntryRow = (name) => {
@@ -2213,14 +2232,14 @@ if (typeof releaseClientApply !== 'function') throw new Error('apply RPC was not
 toggleEntryRow('agent-instructions')
 await settle()
 releaseClientApply()
-await settle(20)
+const midSavedProfile = await waitForValue(
+  async () => (await call('state', {})).value.profiles.find((entry) => entry.id === 'client-save'),
+  (profileEntry) => profileEntry && profileEntry.messages.names.includes('time-context'),
+  'first save did not persist the submitted draft',
+)
+await settle()
 if (!textOf(page.tree()).includes('page.apply.unsaved')) {
   throw new Error('an edit made during save was cleared when the response arrived')
-}
-const midSaveState = await call('state', {})
-const midSavedProfile = midSaveState.value.profiles.find((entry) => entry.id === 'client-save')
-if (!midSavedProfile || !midSavedProfile.messages.names.includes('time-context')) {
-  throw new Error('first save did not persist the submitted draft: ' + JSON.stringify(midSavedProfile && midSavedProfile.messages))
 }
 if (midSavedProfile.messages.names.includes('agent-instructions')) {
   throw new Error('in-flight edit was already included in the first request')
@@ -2229,12 +2248,15 @@ rpcHandler = (channel, endpoint, payload) => call(endpoint, payload || {})
 const applyAgain = findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'page.apply.apply')[0]
 if (!applyAgain) throw new Error('apply button missing after first save')
 applyAgain.props.onClick()
-await settle(20)
-const finalSaveState = await call('state', {})
-const finalSavedProfile = finalSaveState.value.profiles.find((entry) => entry.id === 'client-save')
-if (!finalSavedProfile || !finalSavedProfile.messages.names.includes('agent-instructions')) {
-  throw new Error('edit made during save was lost on the next apply: ' + JSON.stringify(finalSavedProfile && finalSavedProfile.messages))
-}
+const finalSavedProfile = await waitForValue(
+  async () => (await call('state', {})).value.profiles.find((entry) => entry.id === 'client-save'),
+  (profileEntry) => profileEntry && profileEntry.messages.names.includes('agent-instructions'),
+  'edit made during save was lost on the next apply',
+)
+await waitForUi(
+  (currentTree) => !textOf(currentTree).includes('page.apply.unsaved'),
+  'drafts were not cleared after the second save',
+)
 if (textOf(page.tree()).includes('page.apply.unsaved')) throw new Error('drafts were not cleared after the second save')
 page.unmount()
 console.log('CLIENT INFLIGHT DRAFT OK')
@@ -2247,6 +2269,7 @@ const defaultBeforeDrawer = (await call('state', {})).value.profiles.find((entry
 rpcHandler = (channel, endpoint, payload) => call(endpoint, payload || {})
 page = mount(pageComponent, {})
 await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'drawer page did not load')
 await selectProfile('client-other')
 await settle()
 const identityRow = entryRow('harness:identity')
@@ -2254,7 +2277,10 @@ if (!identityRow) throw new Error('drawer fixture row missing')
 const editLink = findAll(identityRow, (node) => node.type === 'button' && textOf(node) === 'entries.action.edit')[0]
 if (!editLink) throw new Error('drawer edit link missing')
 editLink.props.onClick()
-await settle(40)
+await waitForUi(
+  () => findAll(page.tree(), (node) => node.type === 'textarea' && String(node.props && node.props.className || '').includes('cp-textarea')).length > 0,
+  'drawer textarea missing',
+)
 let drawerTextarea = findAll(page.tree(), (node) => node.type === 'textarea' && String(node.props && node.props.className || '').includes('cp-textarea'))[0]
 if (!drawerTextarea) {
   const drawerNodes = findAll(page.tree(), (node) => node.props && String(node.props.className || '').includes('cp-drawer'))
@@ -2266,8 +2292,17 @@ const drawerDelete = await call('delete-profile', { id: 'client-other' })
 if (!drawerDelete.ok) throw new Error('drawer fixture delete failed: ' + JSON.stringify(drawerDelete.error))
 const refreshButton = findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'page.refresh')[0]
 if (!refreshButton) throw new Error('page refresh button missing')
+let refreshCompleted = false
+const previousRefreshHandler = rpcHandler
+rpcHandler = async (channel, endpoint, payload) => {
+  const result = await call(endpoint, payload || {})
+  if (endpoint === 'state') refreshCompleted = true
+  return result
+}
 refreshButton.props.onClick()
-await settle(20)
+await waitForValue(async () => refreshCompleted, Boolean, 'refresh did not complete')
+refreshCompleted = false
+await settle()
 const drawerAfterDelete = page.tree()
 if (!textOf(drawerAfterDelete).includes('drawer.targetGone')) throw new Error('drawer did not mark its deleted target')
 drawerTextarea = findAll(drawerAfterDelete, (node) => node.type === 'textarea' && String(node.props && node.props.className || '').includes('cp-textarea'))[0]
@@ -2286,7 +2321,9 @@ if (JSON.stringify(defaultAfterDrawer.sections) !== JSON.stringify(defaultBefore
 // Recreating a profile with the same id must not resurrect the old drawer target.
 if (!(await call('save-profile', { profile: drawerOther })).ok) throw new Error('drawer id reuse save failed')
 refreshButton.props.onClick()
-await settle(20)
+await waitForValue(async () => refreshCompleted, Boolean, 'reuse refresh did not complete')
+rpcHandler = previousRefreshHandler
+await settle()
 const drawerAfterReuse = page.tree()
 if (!textOf(drawerAfterReuse).includes('drawer.targetGone')) throw new Error('reused profile id resurrected a deleted drawer target')
 const reusedStage = findAll(drawerAfterReuse, (node) => node.type === 'button' && textOf(node) === 'drawer.stage')[0]
@@ -2321,6 +2358,7 @@ rpcHandler = (channel, endpoint, payload) => {
 }
 page = mount(pageComponent, {})
 await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'binding page did not load')
 const clientBindingsTab = findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'page.tab.bindings')[0]
 if (!clientBindingsTab) throw new Error('bindings tab missing for baseline test')
 clientBindingsTab.props.onClick()
@@ -2359,6 +2397,7 @@ console.log('CLIENT BINDING BASELINE OK')
 
 const chip = mount(chipComponent, { sessionId: 'session-test' })
 await settle()
+await waitForTree(() => chip.tree(), (currentTree) => findAll(currentTree, (node) => node.type === 'button' && node.props['aria-haspopup'] === 'menu').length > 0, 'chip did not load')
 tree = chip.tree()
 const chipButton = findAll(tree, (node) => node.type === 'button' && node.props['aria-haspopup'] === 'menu')[0]
 if (!chipButton) throw new Error('chip button missing')
