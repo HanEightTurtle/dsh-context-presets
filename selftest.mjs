@@ -192,6 +192,15 @@ const settle = async (rounds = 10) => {
   for (let index = 0; index < rounds; index += 1) await new Promise((resolve) => setTimeout(resolve, 0))
 }
 const bindingsRevFrom = async (rpcCall) => (await rpcCall('state', {})).value.bindingsRev
+const waitForValue = async (probe, predicate, message, timeout = 5000) => {
+  const deadline = Date.now() + timeout
+  for (;;) {
+    const value = await probe()
+    if (predicate(value)) return value
+    if (Date.now() >= deadline) throw new Error(message + ' (last: ' + JSON.stringify(value) + ')')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
 
 function findAll(node, predicate, found = []) {
   if (node === null || node === undefined) return found
@@ -770,13 +779,20 @@ if (previewState.value.sessionPinned !== false) throw new Error('assembly locked
 if (!previewState.value.capture || previewState.value.capture.profileId !== 'codex') throw new Error('preview capture missing')
 previewModel = 'other-model'
 for (const fn of handlers.get('agent:session/event') || []) fn(session2, { type: 'model/selection', data: { provider: 'cpa', model: 'other-model' } })
-await new Promise((resolve) => setTimeout(resolve, 40))
-const switchedPreview = await call('state', { session: 'session-new' })
-if (switchedPreview.value.sessionPinned !== false) throw new Error('model switch pinned early')
-if (switchedPreview.value.resolved !== 'default') throw new Error('unbound model did not preview default: ' + switchedPreview.value.resolved)
+const switchedPreview = await waitForValue(
+  async () => (await call('state', { session: 'session-new' })).value,
+  (value) => value.resolved === 'default',
+  'unbound model did not preview default',
+)
+if (switchedPreview.sessionPinned !== false) throw new Error('model switch pinned early')
+if (switchedPreview.resolved !== 'default') throw new Error('unbound model did not preview default: ' + switchedPreview.resolved)
 previewModel = 'deepseek-flash'
 for (const fn of handlers.get('agent:session/event') || []) fn(session2, { type: 'model/selection', data: { provider: 'cpa', model: 'deepseek-flash' } })
-await new Promise((resolve) => setTimeout(resolve, 40))
+await waitForValue(
+  async () => (await call('state', { session: 'session-new' })).value,
+  (value) => value.resolved === 'codex',
+  'unbound model did not return to codex',
+)
 const pre2 = (handlers.get('agent:agent/pre-step') || []).slice(-1)[0]
 if (pre2 === undefined) throw new Error('second pre-step handler missing')
 const claimed = [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }]
@@ -788,12 +804,19 @@ if (locked.value.sessionPinned !== true) throw new Error('first human turn did n
 if (locked.value.sessionProfile !== 'codex') throw new Error('first human turn used wrong profile: ' + locked.value.sessionProfile)
 previewModel = 'other-model'
 for (const fn of handlers.get('agent:session/event') || []) fn(session2, { type: 'model/selection', data: { provider: 'cpa', model: 'other-model' } })
-await new Promise((resolve) => setTimeout(resolve, 40))
-const autoOther = await call('state', { session: 'session-new', selection: { provider: 'cpa', model: 'other-model' } })
-if (autoOther.value.sessionProfile !== 'default') throw new Error('auto session did not switch to default: ' + autoOther.value.sessionProfile)
+const autoOther = await waitForValue(
+  async () => (await call('state', { session: 'session-new', selection: { provider: 'cpa', model: 'other-model' } })).value,
+  (value) => value.sessionProfile === 'default',
+  'auto session did not switch to default',
+)
+if (autoOther.sessionProfile !== 'default') throw new Error('auto session did not switch to default: ' + autoOther.sessionProfile)
 previewModel = 'deepseek-flash'
 for (const fn of handlers.get('agent:session/event') || []) fn(session2, { type: 'model/selection', data: { provider: 'cpa', model: 'deepseek-flash' } })
-await new Promise((resolve) => setTimeout(resolve, 40))
+await waitForValue(
+  async () => (await call('state', { session: 'session-new', selection: { provider: 'cpa', model: 'deepseek-flash' } })).value,
+  (value) => value.sessionProfile === 'codex',
+  'auto session did not switch back',
+)
 const autoBack = await call('state', { session: 'session-new', selection: { provider: 'cpa', model: 'gpt-6.2-sol' } })
 if (autoBack.value.sessionProfile !== 'codex') throw new Error('auto session did not switch back: ' + autoBack.value.sessionProfile)
 previewModel = 'gpt-6.2-sol'
@@ -858,10 +881,13 @@ const wsSwitch = await call('state', { session: 'session-workspace', selection: 
 if (wsSwitch.value.resolved !== 'default') throw new Error('model switch overrode the workspace binding: ' + wsSwitch.value.resolved)
 wsModel = 'other-model'
 for (const fn of handlers.get('agent:session/event') || []) fn(wsSession, { type: 'model/selection', data: { provider: 'cpa', model: 'other-model' } })
-await new Promise((resolve) => setTimeout(resolve, 40))
-const wsPreviewSwitch = await call('state', { session: 'session-workspace', selection: { provider: 'cpa', model: 'other-model' } })
-if (wsPreviewSwitch.value.resolved !== 'default' || wsPreviewSwitch.value.sessionPinned !== false) {
-  throw new Error('pre-send model switch left the workspace binding: ' + JSON.stringify({ resolved: wsPreviewSwitch.value.resolved, pinned: wsPreviewSwitch.value.sessionPinned }))
+const wsPreviewSwitch = await waitForValue(
+  async () => (await call('state', { session: 'session-workspace', selection: { provider: 'cpa', model: 'other-model' } })).value,
+  (value) => value.resolved === 'default' && value.sessionPinned === false,
+  'pre-send model switch left the workspace binding',
+)
+if (wsPreviewSwitch.resolved !== 'default' || wsPreviewSwitch.sessionPinned !== false) {
+  throw new Error('pre-send model switch left the workspace binding: ' + JSON.stringify({ resolved: wsPreviewSwitch.resolved, pinned: wsPreviewSwitch.sessionPinned }))
 }
 wsModel = 'deepseek-flash'
 const wsPre = (handlers.get('agent:agent/pre-step') || []).slice(-1)[0]
@@ -873,9 +899,12 @@ const wsAuto = await call('state', { session: 'session-workspace', selection: { 
 if (wsAuto.value.sessionProfile !== 'default') throw new Error('first turn ignored the workspace binding: ' + wsAuto.value.sessionProfile)
 wsModel = 'other-model'
 for (const fn of handlers.get('agent:session/event') || []) fn(wsSession, { type: 'model/selection', data: { provider: 'cpa', model: 'other-model' } })
-await new Promise((resolve) => setTimeout(resolve, 40))
-const wsSync = await call('state', { session: 'session-workspace', selection: { provider: 'cpa', model: 'other-model' } })
-if (wsSync.value.sessionProfile !== 'default') throw new Error('model switch repinned away from the workspace: ' + wsSync.value.sessionProfile)
+const wsSync = await waitForValue(
+  async () => (await call('state', { session: 'session-workspace', selection: { provider: 'cpa', model: 'other-model' } })).value,
+  (value) => value.sessionProfile === 'default',
+  'model switch repinned away from the workspace',
+)
+if (wsSync.sessionProfile !== 'default') throw new Error('model switch repinned away from the workspace: ' + wsSync.sessionProfile)
 const wsManual = await call('set-session', { session: 'session-workspace', profile: 'codex', selection: { provider: 'cpa', model: 'other-model' } })
 if (wsManual.value.sessionProfile !== 'codex' || wsManual.value.sessionMode !== 'manual') throw new Error('manual pick did not override the workspace binding')
 const wsBack = await call('set-session', { session: 'session-workspace', profile: 'auto', selection: { provider: 'cpa', model: 'deepseek-flash' } })
