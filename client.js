@@ -1,4 +1,4 @@
-// dsh-context-presets client half (v0.6.1).
+// dsh-context-presets client half (v0.7.0).
 //
 // The main panel is the global catalog. Every edit is staged; "应用" writes.
 // Tabs: entries / merged workspace-and-model bindings / overview. Profile
@@ -92,7 +92,7 @@ window.__ModuleLoader__.load({
       "entries.badge.risk": "风险",
       "entries.badge.riskTitle": "宿主环境事实：禁用或改写后，模型将不知道当前工作目录 / 沙箱 / 审批状态",
       "entries.badge.ineffective": "开关未生效",
-      "entries.badge.ineffectiveTitle": "该工具由 scope/preset 注册，restrict 无法拦截",
+      "entries.badge.ineffectiveTitle": "该工具由当前会话作用域自行注册，restrict 无法从请求中移除（调用已由 guard 拦截）",
       "entries.badge.ptc": "SDK 内",
       "entries.size": "{chars} 字符",
       "entries.action.edit": "原文/编辑",
@@ -184,6 +184,7 @@ window.__ModuleLoader__.load({
       "drawer.size": "{chars} 字符 · 源 {source} 字符",
       "drawer.risk": "这是宿主环境事实：禁用或改写后，模型将不再知道当前工作目录 / 沙箱状态 / 审批状态。",
       "drawer.missing": "这次捕获里没有这条。先发一条消息，或点“重新扫描”。",
+      "drawer.targetGone": "目标预设已被删除；这里的编辑内容保留供复制，但不会写入其他预设。",
       "share.export": "导出预设",
       "share.import": "导入预设",
       "share.exportHint": "复制下面的 JSON 分享给别人。导出的是当前草稿（未应用的修改也会包含）。",
@@ -299,7 +300,7 @@ window.__ModuleLoader__.load({
       "entries.badge.risk": "Risk",
       "entries.badge.riskTitle": "Host environment fact: after disabling or rewriting it the model no longer knows the working directory / sandbox / approval state",
       "entries.badge.ineffective": "Toggle inactive",
-      "entries.badge.ineffectiveTitle": "Registered at the scope/preset layer; restrict cannot block it",
+      "entries.badge.ineffectiveTitle": "Registered in the session's own scope; restrict cannot remove it from the request (calls are blocked by a guard)",
       "entries.badge.ptc": "Inside SDK",
       "entries.size": "{chars} chars",
       "entries.action.edit": "Source / edit",
@@ -391,6 +392,7 @@ window.__ModuleLoader__.load({
       "drawer.size": "{chars} chars · source {source} chars",
       "drawer.risk": "Host environment fact: after disabling or rewriting it the model no longer knows the working directory / sandbox / approval state.",
       "drawer.missing": "This capture has no such entry. Send a message, or press “Rescan”.",
+      "drawer.targetGone": "The target profile was deleted; this edit stays here so you can copy it, but it will not be written to another profile.",
       "share.export": "Export profile",
       "share.import": "Import profile",
       "share.exportHint": "Copy the JSON below to share it. The current draft is exported, including unapplied edits.",
@@ -477,8 +479,6 @@ window.__ModuleLoader__.load({
     const RPC_CHANNEL = "/context-presets-rpc";
     const PANEL_ID = "context-presets";
     let bridge = null;
-    let sessionIdSource = null;
-    let readSessionId = null;
     let modelDirectories = null;
 
     function readModelSelection(sessionId) {
@@ -1094,7 +1094,7 @@ window.__ModuleLoader__.load({
       }, h("span", { style: { position: "absolute", top: 1, left: on ? 14 : 1, width: 13, height: 13, borderRadius: 999, background: on ? "var(--dsw-alias-label-primary-foreground)" : "var(--dsw-alias-label-secondary)", transition: "left 120ms ease" } }));
     }
 
-    function Drawer({ target, onClose, onStage }) {
+    function Drawer({ target, onClose, onStage, targetGone }) {
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState(null);
       const [value, setValue] = useState("");
@@ -1124,7 +1124,12 @@ window.__ModuleLoader__.load({
       }, [target]);
 
       const editable = typeof onStage === "function" && (target.channel === "sections" || target.channel === "contexts");
-      const stage = (next) => { onStage(next); onClose(); };
+      const stage = (next) => {
+        if (targetGone) return;
+        const accepted = onStage(next);
+        if (accepted === false) return;
+        onClose();
+      };
 
       return h("div", { className: "cp-drawer", onClick: (event) => { if (event.target === event.currentTarget) onClose(); } },
         h("div", { className: "cp-drawer-card", role: "dialog", "aria-modal": true, "aria-label": target.name, tabIndex: -1, ref: cardRef },
@@ -1136,6 +1141,7 @@ window.__ModuleLoader__.load({
             h("button", { className: "cp-btn", onClick: onClose }, t("common.close"))
           ),
           target.locked ? h("div", { className: "cp-notice" }, t("entries.inheritedNote")) : null,
+          targetGone ? h("div", { className: "cp-notice" }, t("drawer.targetGone")) : null,
           target.row && target.row.risk === true
             ? h("div", { className: "cp-notice" }, t("drawer.risk"))
             : null,
@@ -1143,10 +1149,10 @@ window.__ModuleLoader__.load({
           loading ? h("div", { className: "cp-muted" }, t("drawer.loading")) : null,
           !loading && !editable ? h("pre", { className: "cp-pre" }, value) : null,
           !loading && editable ? h("div", { className: "cp-muted" }, t("drawer.hint")) : null,
-          !loading && editable ? h("textarea", { className: "cp-textarea", value, spellCheck: false, onChange: (event) => setValue(event.target.value) }) : null,
+          !loading && editable ? h("textarea", { className: "cp-textarea", value, spellCheck: false, readOnly: targetGone === true, onChange: (event) => setValue(event.target.value) }) : null,
           !loading && editable ? h("div", { className: "cp-toolbar" },
-            h("button", { className: "cp-btn primary", onClick: () => stage(value) }, t("drawer.stage")),
-            h("button", { className: "cp-btn", onClick: () => stage(null) }, t("drawer.reset")),
+            h("button", { className: "cp-btn primary", disabled: targetGone === true, onClick: () => stage(value) }, t("drawer.stage")),
+            h("button", { className: "cp-btn", disabled: targetGone === true, onClick: () => stage(null) }, t("drawer.reset")),
             h("span", { className: "cp-muted" }, t("drawer.size", { chars: fmt(value.length), source: fmt(source.length) }))
           ) : null
         )
@@ -1347,6 +1353,8 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = useState("");
       const [collapsed, setCollapsed] = useState({});
       const [drawer, setDrawer] = useState(null);
+      const [drawerGone, setDrawerGone] = useState(false);
+      const drawerRef = useRef(null);
       const [drafts, setDrafts] = useState({});
       const [bindings, setBindings] = useState([]);
       const [dragBinding, setDragBinding] = useState(null);
@@ -1358,6 +1366,15 @@ window.__ModuleLoader__.load({
       // A poll that started before the user edited a binding must not replace it
       // when it lands: the ref is written synchronously, unlike a state closure.
       const bindingsDirtyRef = useRef(false);
+      // Baseline revision of the server binding table the local draft was
+      // edited from; sent with an apply so stale whole-table submissions are
+      // rejected instead of overwriting another panel's rows.
+      const bindingsRevRef = useRef(null);
+      // Monotonic local edit versions let a completed save clear only drafts
+      // that were not edited again while the RPC was in flight.
+      const bindingsVersionRef = useRef(0);
+      const draftVersionsRef = useRef(new Map());
+      const draftSeqRef = useRef(0);
       // Binding ids whose profile field the user changed in this draft. A
       // server-side remap (deleted profile, possibly with a reused id) may
       // override the profile of every other row, but never a row the user is
@@ -1365,6 +1382,10 @@ window.__ModuleLoader__.load({
       const profileTouchedRef = useRef(new Set());
       const revRef = useRef(null);
       const markBindingsDirty = (dirty) => { bindingsDirtyRef.current = dirty; setBindingsDirty(dirty); };
+      const touchDraft = (id) => {
+        draftSeqRef.current += 1;
+        draftVersionsRef.current.set(id, draftSeqRef.current);
+      };
 
       const applyState = useCallback((next) => {
         if (!next) return;
@@ -1377,6 +1398,7 @@ window.__ModuleLoader__.load({
           const incoming = orderBindings(next.bindings || []);
           if (bindingsDirtyRef.current !== true) {
             profileTouchedRef.current.clear();
+            bindingsRevRef.current = typeof next.bindingsRev === "string" ? next.bindingsRev : null;
             return incoming;
           }
           // Keep the user's unsaved table, but reconcile rows whose profile no
@@ -1415,7 +1437,10 @@ window.__ModuleLoader__.load({
           const copy = {};
           for (const id of ids) {
             if (alive.has(id)) copy[id] = previous[id];
-            else changed = true;
+            else {
+              changed = true;
+              draftVersionsRef.current.delete(id);
+            }
           }
           return changed ? copy : previous;
         });
@@ -1424,6 +1449,15 @@ window.__ModuleLoader__.load({
           const fallback = (next.profiles || []).find((profile) => profile.id === next.defaultProfile) || (next.profiles || [])[0];
           return fallback ? fallback.id : null;
         });
+        // Latch a deleted drawer target for the rest of that drawer's lifetime
+        // in separate state: keeping the target object identity stable avoids
+        // re-running the drawer's load effect and overwriting local edits.
+        const currentDrawer = drawerRef.current;
+        if (currentDrawer && currentDrawer.profileId !== undefined
+          && !(next.profiles || []).some((profile) => profile.id === currentDrawer.profileId)) {
+          drawerRef.current = { ...currentDrawer, gone: true };
+          setDrawerGone(true);
+        }
       }, []);
 
       const load = useCallback(() => rpc("state", revRef.current ? { knownRev: revRef.current } : {})
@@ -1485,12 +1519,29 @@ window.__ModuleLoader__.load({
       const capture = state.capture && state.capture.scope === "global" ? state.capture : null;
 
       const editDraft = (mutator) => {
+        touchDraft(selected.id);
         setDrafts((previous) => {
           const base = previous[selected.id] || JSON.parse(JSON.stringify(selected));
           const copy = JSON.parse(JSON.stringify(base));
           mutator(copy);
           return { ...previous, [selected.id]: copy };
         });
+      };
+      const editDraftFor = (profileId, mutator) => {
+        if (!profilesById.has(profileId)) return false;
+        touchDraft(profileId);
+        setDrafts((previous) => {
+          const saved = profilesById.get(profileId);
+          if (!saved) return previous;
+          const base = previous[profileId] || JSON.parse(JSON.stringify(saved));
+          const copy = JSON.parse(JSON.stringify(base));
+          const ids = [...new Set([...profilesById.keys(), ...Object.keys(previous)])];
+          const parentId = profileParent(copy, ids);
+          const parent = parentId === null ? null : effectiveDraftProfile(parentId, previous, profilesById, ids);
+          mutator(copy, parent);
+          return { ...previous, [profileId]: copy };
+        });
+        return true;
       };
       const toggleEntry = (item) => {
         if (item.locked) return;
@@ -1506,21 +1557,69 @@ window.__ModuleLoader__.load({
       };
       const discardAll = () => {
         setDrafts({});
+        draftVersionsRef.current.clear();
         setBindings(orderBindings(state.bindings || []));
+        bindingsRevRef.current = typeof state.bindingsRev === "string" ? state.bindingsRev : null;
+        bindingsVersionRef.current += 1;
         profileTouchedRef.current.clear();
         markBindingsDirty(false);
       };
       const applyAll = async () => {
         setBusy(true); setError(null);
+        const submittedIds = Object.keys(drafts);
+        const submittedDraftVersions = new Map(submittedIds.map((id) => [id, draftVersionsRef.current.get(id)]));
+        const submittedBindingsVersion = bindingsVersionRef.current;
+        const submitsBindings = bindingsDirtyRef.current === true;
         try {
           // One RPC, one lock/read/persist cycle, one snapshot response.
           const payload = { profiles: Object.values(drafts) };
-          if (bindingsDirty) { payload.bindings = bindings; payload.format = "unified"; }
+          if (submitsBindings) {
+            payload.bindings = bindings;
+            payload.format = "unified";
+            payload.bindingsBaseRev = bindingsRevRef.current;
+          }
           const next = await rpc("apply", payload);
-          setDrafts({}); profileTouchedRef.current.clear(); markBindingsDirty(false);
+          const acceptedBindingsRev = next && typeof next.bindingsAcceptedRev === "string"
+            ? next.bindingsAcceptedRev
+            : (next && typeof next.bindingsRev === "string" ? next.bindingsRev : null);
+          if (submitsBindings && acceptedBindingsRev !== null) {
+            // Local edits made during the save are based on the submitted
+            // table, which the server just accepted. Use the revision the
+            // server accepted (not the later snapshot revision, which may
+            // belong to another writer) as their baseline. When no newer
+            // local edit exists, applyState adopts next.bindingsRev below.
+            bindingsRevRef.current = acceptedBindingsRev;
+          }
+          setDrafts((previous) => {
+            let changed = false;
+            const copy = { ...previous };
+            for (const id of submittedIds) {
+              if (Object.prototype.hasOwnProperty.call(copy, id)
+                && draftVersionsRef.current.get(id) === submittedDraftVersions.get(id)) {
+                delete copy[id];
+                draftVersionsRef.current.delete(id);
+                changed = true;
+              }
+            }
+            return changed ? copy : previous;
+          });
+          if (submitsBindings && bindingsVersionRef.current === submittedBindingsVersion) {
+            profileTouchedRef.current.clear();
+            markBindingsDirty(false);
+          }
           applyState(next);
         } catch (reason) { setError(String(reason && reason.message ? reason.message : reason)); } finally { setBusy(false); }
       };
+      const stageDrawer = (target, value) => editDraftFor(target.profileId, (copy, parent) => {
+        const ch = copy[target.channel];
+        if (!ch) return;
+        if (value === null || value === undefined) {
+          delete ch.replace[target.name];
+        } else {
+          ch.replace[target.name] = value;
+          if (parent !== null) setBranchEnabled(copy, parent, target.channel, target.name, true);
+        }
+      });
 
       const notify = (message) => {
         setNotice(message);
@@ -1586,6 +1685,7 @@ window.__ModuleLoader__.load({
           for (const profile of [...context, ...list]) merged.set(profile.id, profile);
           const profilesToSave = [...merged.values()];
           const clearedDraftIds = context.map((profile) => profile.id);
+          const clearedDraftVersions = new Map(clearedDraftIds.map((id) => [id, draftVersionsRef.current.get(id)]));
           const createIds = list.map((profile) => profile.id);
           setBusy(true);
           const request = profilesToSave.length === 1
@@ -1596,8 +1696,16 @@ window.__ModuleLoader__.load({
             if (clearedDraftIds.length > 0) {
               setDrafts((previous) => {
                 const copy = { ...previous };
-                for (const id of clearedDraftIds) delete copy[id];
-                return copy;
+                let changed = false;
+                for (const id of clearedDraftIds) {
+                  if (Object.prototype.hasOwnProperty.call(copy, id)
+                    && draftVersionsRef.current.get(id) === clearedDraftVersions.get(id)) {
+                    delete copy[id];
+                    draftVersionsRef.current.delete(id);
+                    changed = true;
+                  }
+                }
+                return changed ? copy : previous;
               });
             }
             setSelectedId(selectedProfileId);
@@ -1878,11 +1986,21 @@ window.__ModuleLoader__.load({
                     item.row.channel === "contexts" && item.row.risk === true && (!item.on || item.replaced)
                       ? h("span", { className: "cp-badge warn", title: t("entries.badge.riskTitle") }, t("entries.badge.risk"))
                       : null,
-                    item.row.sent === false ? h("span", { className: "cp-badge" }, t("entries.badge.ptc")) : null,
+                    item.row.sdk === true || (item.row.sdk === undefined && item.row.sent === false)
+                      ? h("span", { className: "cp-badge" }, t("entries.badge.ptc"))
+                      : null,
+                    item.row.ineffective === true
+                      ? h("span", { className: "cp-badge warn", title: t("entries.badge.ineffectiveTitle") }, t("entries.badge.ineffective"))
+                      : null,
                     item.row.step ? h("span", { className: "cp-badge" }, t("entries.step", { step: item.row.step })) : null,
                     h("span", { className: "cp-grow" }),
                     h("span", { className: "cp-size" }, charsOf(item.row.chars)),
-                    h("button", { className: "cp-link", onClick: () => setDrawer({ channel: item.row.channel, name: item.row.name, row: item.row, draft, locked: item.locked, session: capture ? capture.sessionId : null }) },
+                    h("button", { className: "cp-link", onClick: () => {
+                      const nextDrawer = { channel: item.row.channel, name: item.row.name, row: item.row, draft, locked: item.locked, session: capture ? capture.sessionId : null, profileId: selected.id };
+                      drawerRef.current = nextDrawer;
+                      setDrawerGone(false);
+                      setDrawer(nextDrawer);
+                    } },
                       item.locked ? t("entries.action.view") : (item.row.channel === "sections" || item.row.channel === "contexts" ? t("entries.action.edit") : t("entries.action.view")))
                   ))
                 ))
@@ -1902,6 +2020,7 @@ window.__ModuleLoader__.load({
         }
         for (const id of [...profileTouchedRef.current]) if (!kept.has(id)) profileTouchedRef.current.delete(id);
         setBindings(orderBindings(next));
+        bindingsVersionRef.current += 1;
         markBindingsDirty(true);
       };
       const dropAfterPointer = (event) => {
@@ -2071,16 +2190,9 @@ window.__ModuleLoader__.load({
         body,
         drawer ? h(Drawer, {
           target: drawer,
-          onClose: () => setDrawer(null),
-          onStage: drawer.locked ? undefined : (value) => editDraft((copy) => {
-            const ch = copy[drawer.channel];
-            if (value === null || value === undefined) {
-              delete ch.replace[drawer.name];
-            } else {
-              ch.replace[drawer.name] = value;
-              if (isBranch) setBranchEnabled(copy, selectedParent, drawer.channel, drawer.name, true);
-            }
-          }),
+          targetGone: drawerGone === true || drawer.gone === true || (drawer.profileId !== undefined && !profilesById.has(drawer.profileId)),
+          onClose: () => { drawerRef.current = null; setDrawerGone(false); setDrawer(null); },
+          onStage: drawer.locked || drawer.profileId === undefined ? undefined : (value) => stageDrawer(drawer, value),
         }) : null,
         share ? h(ShareDialog, { mode: share.mode, initialText: share.text, error: share.error, onClose: () => setShare(null), onImport: importProfile }) : null
       );
@@ -2089,6 +2201,7 @@ window.__ModuleLoader__.load({
     function sessionStatusOf(row, inSession) {
       if (!inSession) return "absent";
       if (row.present === false) return "absent";
+      if (row.ineffective === true) return row.on === false ? "off" : "on";
       if (row.blocked === true) return "off";
       if (row.on === false) return row.present === true && row.blocked === false ? "absent" : "off";
       return "on";
@@ -2272,7 +2385,12 @@ window.__ModuleLoader__.load({
                     item.row.channel === "contexts" && item.row.risk === true && item.status !== "on"
                       ? h("span", { className: "cp-badge warn", title: tr("entries.badge.riskTitle") }, tr("entries.badge.risk"))
                       : null,
-                    item.row.sent === false ? h("span", { className: "cp-badge" }, tr("entries.badge.ptc")) : null,
+                    item.row.sdk === true || (item.row.sdk === undefined && item.row.sent === false)
+                      ? h("span", { className: "cp-badge" }, tr("entries.badge.ptc"))
+                      : null,
+                    item.row.ineffective === true
+                      ? h("span", { className: "cp-badge warn", title: tr("entries.badge.ineffectiveTitle") }, tr("entries.badge.ineffective"))
+                      : null,
                     item.row.step ? h("span", { className: "cp-badge" }, tr("entries.step", { step: item.row.step })) : null,
                     h("span", { className: "cp-grow" }),
                     h("span", { className: "cp-size" }, charsOf(item.row.chars)),
@@ -2295,16 +2413,9 @@ window.__ModuleLoader__.load({
     }
 
     function DockChip(props) {
-      const propSessionId = pickSessionId(props);
-      const [fallbackId, setFallbackId] = useState(() => (readSessionId ? readSessionId() : null));
-      useEffect(() => {
-        if (!sessionIdSource) return undefined;
-        const update = () => setFallbackId(readSessionId ? readSessionId() : null);
-        update();
-        if (typeof sessionIdSource.subscribe === "function") return sessionIdSource.subscribe(update);
-        return undefined;
-      }, []);
-      const sessionId = propSessionId || fallbackId;
+      // conversation.input.right is a strict session-scoped slot: its standard
+      // props include sessionId, so no adapter or global state is needed.
+      const sessionId = pickSessionId(props);
       const [snapshot, setSnapshot] = useState(null);
       const [open, setOpen] = useState(false);
       const [busy, setBusy] = useState(false);
@@ -2497,43 +2608,61 @@ window.__ModuleLoader__.load({
         try {
           const sessions = scope.sessions;
           if (!sessions || typeof sessions.fork !== "function") return;
-          sessions.__dshContextPresetsForkBridge = bridge;
-          if (sessions.fork.__dshContextPresetsForkHook === true) return;
-          const original = sessions.fork;
-          const wrapped = async function (options) {
-            const childId = await original.call(this, options);
-            const parentId = options && typeof options.sessionId === "string" ? options.sessionId : null;
-            const forward = (this && this.__dshContextPresetsForkBridge) || sessions.__dshContextPresetsForkBridge;
-            if (parentId !== null && typeof childId === "string" && childId.length > 0 && typeof forward === "function") {
-              try { await forward("inherit-session", { parent: parentId, child: childId }); } catch (error) { /* inheritance is best-effort */ }
+          const install = () => {
+            // Unwrap a wrapper left by an earlier apply (HMR overlap) instead
+            // of nesting it, and keep the descriptor of the true original so
+            // teardown never restores a stale wrapper.
+            let original = sessions.fork;
+            let storedDescriptor = null;
+            let hasStoredDescriptor = false;
+            const visited = new Set();
+            while (typeof original === "function" && original.__dshContextPresetsForkHook === true && !visited.has(original)) {
+              visited.add(original);
+              if (Object.prototype.hasOwnProperty.call(original, "__dshContextPresetsOriginal")
+                && typeof original.__dshContextPresetsOriginal === "function") {
+                if (Object.prototype.hasOwnProperty.call(original, "__dshContextPresetsDescriptor")) {
+                  storedDescriptor = original.__dshContextPresetsDescriptor;
+                  hasStoredDescriptor = true;
+                }
+                original = original.__dshContextPresetsOriginal;
+              } else {
+                break;
+              }
             }
-            return childId;
+            if (typeof original !== "function") return;
+            const descriptor = hasStoredDescriptor
+              ? storedDescriptor
+              : (Object.prototype.hasOwnProperty.call(sessions, "fork")
+                ? Object.getOwnPropertyDescriptor(sessions, "fork")
+                : null);
+            const wrapped = async function (options) {
+              const childId = await original.call(this, options);
+              const parentId = options && typeof options.sessionId === "string" ? options.sessionId : null;
+              if (parentId !== null && typeof childId === "string" && childId.length > 0) {
+                try { await bridge("inherit-session", { parent: parentId, child: childId }); } catch (error) { /* inheritance is best-effort */ }
+              }
+              return childId;
+            };
+            wrapped.__dshContextPresetsForkHook = true;
+            wrapped.__dshContextPresetsOriginal = original;
+            wrapped.__dshContextPresetsDescriptor = descriptor;
+            sessions.fork = wrapped;
+            return () => {
+              try {
+                if (sessions.fork !== wrapped) return;
+                if (descriptor !== null && descriptor !== undefined) Object.defineProperty(sessions, "fork", descriptor);
+                else delete sessions.fork;
+              } catch (error) { /* the fork hook is optional */ }
+            };
           };
-          wrapped.__dshContextPresetsForkHook = true;
-          sessions.fork = wrapped;
+          if (typeof scope.effect === "function") scope.effect(install, "context-presets: fork bridge");
+          else ctx.effect(install, "context-presets: fork bridge");
         } catch (error) { /* the fork hook is optional */ }
       });
       if (ctx.locale && typeof ctx.locale.register === "function") {
         ctx.effect(() => ctx.locale.register(LOCALE_NS, { zh: ZH, en: EN }), "context-presets: dictionaries");
         t = ctx.locale.bind(LOCALE_NS);
       }
-      if (typeof ctx.inject === "function") ctx.inject(["uiSession"], (scope) => {
-        try {
-          const adapter = scope.uiSession && scope.uiSession.adapter;
-          const source = adapter && adapter.current;
-          if (source && typeof source.getSnapshot === "function") {
-            sessionIdSource = source;
-            readSessionId = () => {
-              try {
-                const binding = source.getSnapshot();
-                if (binding && typeof binding.key === "string" && binding.key.length > 0) return binding.key;
-                if (binding && binding.props && typeof binding.props.sessionId === "string" && binding.props.sessionId.length > 0) return binding.props.sessionId;
-              } catch (error) { /* keep the fallback unavailable */ }
-              return null;
-            };
-          }
-        } catch (error) { /* slot props remain the primary path */ }
-      });
       if (typeof ctx.inject === "function") ctx.inject(["modelDirectories"], (scope) => {
         modelDirectories = scope.modelDirectories || null;
       });
@@ -2560,7 +2689,7 @@ window.__ModuleLoader__.load({
       }, SessionPresetsView));
     }
 
-    const inject = ["slots", "connection", "modelDirectories", "locale", "sessions"];
+    const inject = ["slots", "connection", "locale"];
 
     exports.apply = apply;
     exports.inject = inject;

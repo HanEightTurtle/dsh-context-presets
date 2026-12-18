@@ -1,5 +1,31 @@
 # 更新记录
 
+## 0.7.0 — 2026-12-18
+
+以当前 DSH 0.3.0-rc.3 为宿主起点，移除 DSH 0.2.x 兼容层和历史分支。
+
+- 宿主基线收紧为 `@deepseek-ai/dsh` `>=0.3.0-rc.3 <0.4.0-0`；`react` / `react-dom` 收紧为 `^19.3.1`（DSH 0.3 客户端运行时为 React 19）。
+- Host 只按 DSH 0.3 宿主 API 工作：工具列表使用 `ctx.tools.getAll()` 与注册 layer 的直接 `ToolDefinition`，prompt sections 读取分组 `Map<string, SectionRegistration[]>`，步骤准入读取 `toolStep.declarations`；移除 `schemas`/`definitions`、`ToolRegistration` 包装、`NamedEntries` sections 与 `toolSet` 兼容分支。
+- 面板 RPC 只注册到宿主公开的 `connection.rpc.handle`，移除 `webServer.register` + `connection.admit` 手动路由回退；Host 导出 `inject` 只保留 `tools`/`systemPrompt`，`connection`/`webServer` 经 `ctx.inject(['connection', 'webServer'])` 可选接入（`rpc.handle` 挂载路由需要 WebServer 已就绪），handler 只接受 owner peer（其他返回 `context-presets/forbidden`）。
+- 按 DSH 0.3 运行语义收紧宿主 hook：禁用系统提示段落改用空文本撤回（省略段落在 0.3 会保留旧指令）；`complete: true` 段落通过 agent scope 同名 section 影子控制，捕获只列出实际生效段并保留影子改写前的原文与“已改写”标记；工具限制传预设完整的 `deny` 列表（覆盖 apply 后才出现的 included registry/MCP 工具）并跳过保留的 `run_code`，会话捕获把当前可见工具与快照取并集；`session/event` 改为 agent scope 监听，补捕直接写入与 `model/selection`；投影读取改用 `getProjections`（`modelSelection` 读 `next`/`lastUsed`），可选服务统一经 `ctx.get()` 读取；included registry（如 `AgentToolRegistry` 的 document/plan/team/web 工具）纳入清单与会话捕获。
+- 补充 DSH 0.3 会话注入 kind（`latest-reminder`、`todo-reminder`、`session-auto-resume`、`cua-activity`/`cua-inputs-released`/`cua-held-inputs`），并把本插件的 section/context 影子从全局清单过滤掉。
+- 修复预设声称生效、实际请求未生效的问题：`model/selection` 与宿主 `agent-preset/selected` 在事件同步阶段通过 agent scope 直接服务同步更新 restrict/guard、complete 与上下文影子、技能影子及工具快照（再异步落盘），切换后的第一步即使用新预设的工具与完整提示词；宿主预设切换强制重建依赖宿主 scope 的快照。
+- 工具限制可信度：继承工具继续用 `restrict({ deny })`；当前 agent 自身 scope 注册/自身 include 的工具绕过 restrict 时，安装 agent scope `tools.guard` 拦截执行并在捕获/会话页标「开关未生效」，不再谎报已禁用。PTC 会话区分根入口直接发送（`run_code`）、SDK 内可用与未准入/禁用，`toolStep.declarations` 空数组按空准入集合处理。
+- 全局清单按 scope 识别本插件的 section/context 影子，不再建立跨会话同名黑名单；单个会话的影子不会删除全局或其它会话的真实原文，非空原文覆盖空占位。
+- Client 导出 `inject` 只保留 `slots`/`connection`/`locale`，`sessions` 与 `modelDirectories` 改走 `ctx.inject` 可选接入；输入框徽标直接使用 session 槽位的 `sessionId` 标准 prop，不再读取 `uiSession` adapter 内部结构；fork 包裹安装到 effect 生命周期、卸载时按函数身份恢复原始 `sessions.fork`，重叠 apply 时复用/替换旧 wrapper 而不嵌套转发。
+- selftest 的宿主夹具统一为 DSH 0.3 形状，保留 PTC/root 限制、分组 layers、`toolStep` 准入、技能影子 `source` 与 `connection.rpc.handle` 错误 envelope 回归；补充严格服务访问（未 inject 属性抛错）、前向工具 deny 与迟到工具捕获、complete 段落原文/已改写捕获、客户端 fork hook 重叠卸载回归，以及按宿主执行顺序驱动的直接 scope 回归（模型/宿主预设切换第一步、自层工具 guard 与未生效标记、空 declarations、PTC 三态、多会话影子隔离）；旧插件 state/catalog 迁移保持不变。
+- 审查修复：state 写盘改为在独立候选状态上执行并在持久化成功后替换内存，写盘失败不再泄漏未保存配置；文件锁竞争/权限/IO 失败直接拒绝写入，释放锁前校验 owner token；锁文件不再按年龄自动抢占（崩溃遗留锁人工确认后移除），过期锁无竞态风险。
+- 审查修复：`apply`/`save-profile` 对预设数量与文本上限严格校验并整体拒绝超限提交（不再静默截断禁用列表/文本），加载旧数据仍容错归一化；父级修改合并到分支后若超出替换表/条目上限也整体拒绝。
+- 审查修复：绑定表 RPC 增加独立基线摘要 `bindingsRev`/`bindingsBaseRev`，过期整表提交返回冲突错误，避免多面板编辑互相覆盖；客户端保存完成后按本地编辑版本只清理未再次改动的草稿/绑定草稿，保存期间的继续编辑不再丢失。
+- 审查修复：段落编辑抽屉固定打开时的 `profileId`，目标预设被删除后保留编辑内容供复制、禁止写入回落预设并提示目标已删除。
+- 审查修复：所有用户改写文本（普通段落、运行时上下文、complete section、persona）统一先解析已知变量、未知占位符保留字面量并关闭宿主二次插值，避免 `renderPrompt` 报错；上下文影子在变量变化时重建，手动固定预设切模型仍同步刷新 complete/上下文影子。
+- 审查修复：PTC 捕获在 `stage()` 时固化当步 SDK 可见名称集合；捕获候选与已准入捕获分离，`agent/pre-step` 拒绝/取消/空决策/组装失败/`turn/end`/agent 释放时丢弃候选与步骤缓冲，保留上次真实步骤捕获；缺少候选的 pre-step 不混入旧捕获。
+- 审查修复：锁忙时的会话 attach/pin 持久化失败不再导致会话缺失监听/过滤，继续用只读有效预设（子会话按父级）运行；PTC `stage()` 同时保存 SDK 工具定义快照，步骤内出现后又在懒生成前消失的 MCP/动态工具仍保留在捕获里。
+- 审查修复：锁忙时子会话的继承重试改为事务内 only-if-unpinned，不会覆盖其他实例已写入的手动固定；`state` 快照在异步捕获/工作区解析完成后统一读取当前 state/revision，避免旧 state 配新 revision；PTC 优先使用宿主步骤固定 bindings；无候选步骤从 `step/start` 到 `step/end`/`turn/end` 抑制会话事件观察；合并分支在重新归一化前即校验上限；抽屉目标删除状态锁存，复用的同名预设不能重新启用旧编辑。
+- 审查修复：删除当前预设或会话被清理后复核并清除过期的内存 pin 标记，后续用户消息会重新固定会话；延迟的捕获物化在 `skills.list()` 返回后复核步骤是否已被更新步骤取代，避免旧捕获覆盖新捕获与 catalog。
+- 审查修复：`state` 快照先解析工作区，再用配对的捕获与 revision 返回，避免工作区解析期间准入的新步骤造成旧捕获配新 revision。
+- `npm run check`、`npm test` 通过。
+
 ## 0.6.1 — 2026-12-18
 
 过渡版本：适配当前 DSH 0.3.0-rc.3 的宿主 API 变化，同时保留 DSH 0.2.x 可用；下一版本 0.7.0 起只支持 DSH 0.3.0-rc.3 及更新版本。

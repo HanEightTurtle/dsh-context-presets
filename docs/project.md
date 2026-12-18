@@ -12,21 +12,24 @@
 
 ## 当前状态与宿主基线
 
-- 插件版本：`0.6.1`（`package.json` 与 `index.js` 的 `export const version` 必须一致）。
-- 宿主基线：`@deepseek-ai/dsh` `>=0.2.2-rc.5 <0.2.3-0 || >=0.2.3-rc.1 <0.3.0-0 || >=0.3.0-rc.3 <0.4.0-0`（optional peer，过渡版本兼容 DSH 0.2.x 与当前 0.3.0-rc.3）；`react` / `react-dom` `^18.2.0 || ^19.3.1` 为 optional peer；`dsh.client.immediately = true`，注入 connection、locale、ui-conversation、ui-model-selection。Host 侧同时兼容 0.2 与 0.3 的 tools（`schemas`/`definitions` 与 `getAll`/layer 定义）和 systemPrompt layers（NamedEntries 与分组 Map），步骤准入兼容 `toolSet` 与 `toolStep`。
+- 插件版本：`0.7.0`（`package.json` 与 `index.js` 的 `export const version` 必须一致）。
+- 宿主基线：`@deepseek-ai/dsh` `>=0.3.0-rc.3 <0.4.0-0`（optional peer，以当前 DSH 0.3.0-rc.3 为起点，不再兼容 0.2.x）；`react` / `react-dom` `^19.3.1` 为 optional peer；`dsh.client.immediately = true`，注入 connection、locale、ui-conversation、ui-model-selection。Host 侧只使用 DSH 0.3 API：tools 的 `getAll`/layer 直接 `ToolDefinition`（含 `AgentToolRegistry` 等 included registry）、systemPrompt 的分组 `Map<string, SectionRegistration[]>` 与 complete section、步骤准入的 `toolStep.declarations`、`sessionProjections.getProjections`、按 agent scope 派发的 `session/event`；Host 导出 `inject` 只用 `tools`/`systemPrompt`，面板 RPC 通过 `ctx.inject(['connection', 'webServer'])` 走 `connection.rpc.handle` 并只接受 owner peer。
 - 包形态：标准 DSH bundle（`dsh.bundle.patch` 指向 `./cordis.patch.yml`），包含 `locale/*.json`、`icon.svg`、`icon-180.png`；`scripts/check-manifest.mjs` 校验版本/文件/元数据/图标/locale 对齐。
-- 持久化：state 格式 v6、catalog 格式 v1、预设导出 `kind: dsh-context-presets/profile` 格式 v1；state 版本高于当前插件时拒绝加载与写回。
+- 持久化：state 格式 v6、catalog 格式 v1、预设导出 `kind: dsh-context-presets/profile` 格式 v1；state 版本高于当前插件时拒绝加载与写回；写入在独立候选状态上执行，持久化成功后替换内存并更新 revision；文件锁竞争/权限/IO 失败拒绝写入并校验释放归属，不按年龄自动抢占锁（崩溃遗留锁人工确认后移除）。
 
 ## 范围与约束
 
 ### 功能边界
 
-- 条目只有「启用/排除」两种状态，没有 `only` 模式；技能按名禁用通过注册同名不可调用影子技能实现（带 `source: 'runtime'`），工具 schema 只能开关不能改写。
+- 条目只有「启用/排除」两种状态，没有 `only` 模式；技能按名禁用通过注册同名不可调用影子技能实现（带 `source: 'runtime'`），工具 schema 只能开关不能改写；工具禁用通过 `tools.restrict({ deny })` 实现，预设的完整 deny 列表（含 apply 后才出现的 included registry/MCP 工具）直接传入，保留的 PTC 程序入口 `run_code` 不传给 restrict；当前 agent 自身 scope 注册/include 的工具不受 restrict 影响，以 agent scope `tools.guard` 拦截执行并在捕获标「开关未生效」。
+- 模型切换与宿主 `agent-preset/selected` 切换在事件同步阶段通过 agent scope 直接服务应用工具限制/guard、complete 与上下文影子、技能影子及快照，保证切换后的第一步即使用新预设；手动固定预设切换模型时保持预设 id 不变，但仍同步重建依赖当前模型变量的 complete 与上下文影子；complete/上下文影子按 scope 识别，单个会话影子不影响全局清单原文。
+- 系统提示段落禁用/改写通过 waterfall 的「空文本撤回」生效；宿主 preset 使用 `complete: true` 提示时，改动通过 agent scope 的同名 section 影子生效，会话捕获只列实际生效的 complete 段落并保留影子改写前的原文与「已改写」标记。
 - 会话中注入通过 `agent/pre-step` 决策过滤可抑制的注入，直接写入会话的 `tool-registry`、`compaction checkpoint`、由装配重建的 `runtime-context` 及段落/上下文派生的 `system/message` 不在禁用覆盖范围内（`runtime-context` 由运行时上下文条目的开关/改写控制）。
 - 不估算 token：行大小、分组总量、概览都是字符数；真实 token 只来自宿主实测。
 - 全局清单扫描启动 1.5s 后自动执行，面板请求时清单超过 30s 重扫；只保留进程能看到的 live agent/session/workspace 与已落盘捕获。
 - 分支只保存自己的 `own` 增量；父级已启用/改写的条目由父级控制并同步，分支只能启用或改写父级未启用的条目；persona 前后缀属于分支自身。
-- 绑定表上限 400 行（加载外来文档硬上限 1000 行），配置/会话/预设均有显式数量与文本上限；超限拒绝保存而不是静默截断。
+- 绑定表上限 400 行（加载外来文档硬上限 1000 行），配置/会话/预设均有显式数量与文本上限；`apply`/`save-profile` 对用户提交严格校验、超限整体拒绝，加载旧数据仍按容错规则归一化；绑定表提交携带基线摘要，过期整表提交拒绝。
+- 所有用户改写文本（普通段落、运行时上下文、complete section、persona）都先按当前 scope 解析已知变量、未知/非法占位符保留字面量，并关闭宿主二次插值；捕获只记录本步骤实际准入的内容，拒绝/空组装/失败步骤不覆盖上次准入捕获。
 
 ### 数据与安全
 

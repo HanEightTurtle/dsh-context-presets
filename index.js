@@ -12,20 +12,23 @@
 // when a client asks for the panel. A step nobody looks at therefore costs no
 // schema stringify, no per-character scan and no disk write.
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 
 export const name = 'context-presets'
-export const inject = ['tools', 'systemPrompt', 'webServer']
-export const version = '0.6.1'
+// The host half does not depend on the web transport: the panel RPC attaches
+// through ctx.inject(['connection', 'webServer']) when both services exist.
+export const inject = ['tools', 'systemPrompt']
+export const version = '0.7.0'
 
 const RPC_PATH = '/context-presets-rpc'
 // state.json and catalog.json are the only documents that outlive the process,
 // so they are the only two that carry a format version.
 const STATE_VERSION = 6
 const CATALOG_VERSION = 1
-const MAX_BODY_BYTES = 4 * 1024 * 1024
 const MAX_TEXT = 200000
+const MAX_DESCRIPTION = 4000
 const MAX_NAMES = 200
 const MAX_REPLACE = 200
 const MAX_PROFILES = 100
@@ -53,18 +56,35 @@ const SKILLS_TTL_MS = 30000
 const INVENTORY_TTL_MS = 30000
 const RISK_CONTEXTS = new Set(['working-directory:current', 'sandbox:policy', 'approval:policy'])
 const PROFILE_CHANNELS = ['sections', 'contexts', 'skills', 'tools', 'messages']
+// Marks definitions this plugin registers as scoped shadows, so inventory
+// scans can skip session-specific overrides and keep the host entries.
+const SHADOW_MARK = '__contextPresetsShadow'
+// Carries the pre-shadow source text of a complete section to the capture.
+const SHADOW_SOURCE = Symbol('contextPresetsShadowSource')
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 
-// ---------------------------------------------------------------- host compat
-// DSH 0.2.x and 0.3.x expose different tool/prompt registry shapes. These
-// helpers keep one plugin binary usable across both without depending on a
-// single host release. They deliberately prefer the modern public API when
-// present and fall back to the 0.2 API (or registered layers for scoped
-// listings the 0.3 root registry does not expose).
-function modelToolSchema(raw) {
-  if (!isObject(raw)) return null
-  const definition = isObject(raw.definition) ? raw.definition : raw
+/** Read an optional service through ctx.get() so Cordis inject rules are respected. */
+function optionalService(ctx, name) {
+  if (!isObject(ctx) || typeof name !== 'string' || name.length === 0) return null
+  try {
+    if (typeof ctx.get === 'function') {
+      const value = ctx.get(name)
+      if (value !== undefined && value !== null) return value
+    }
+  } catch (error) { /* optional services are best effort */ }
+  try {
+    const value = ctx[name]
+    return value === undefined ? null : value
+  } catch (error) { /* undeclared Cordis services throw on direct access */ }
+  return null
+}
+
+// ------------------------------------------------------------- DSH 0.3 APIs
+// DSH 0.3 (>=0.3.0-rc.3) exposes tool definitions through getAll() and
+// registered layers, grouped prompt sections, and ToolStep declarations.
+function modelToolSchema(definition) {
+  if (!isObject(definition)) return null
   const name = typeof definition.name === 'string' ? definition.name : ''
   if (name.length === 0) return null
   const schema = {
@@ -76,101 +96,400 @@ function modelToolSchema(raw) {
   return schema
 }
 
+/** Tool definitions offered by the registries a layer includes. */
+function includedToolDefinitions(layer, scope) {
+  const out = []
+  if (!isObject(layer) || !isObject(layer.includes) || typeof layer.includes.values !== 'function') return out
+  try {
+    for (const source of layer.includes.values()) {
+      if (!isObject(source) || typeof source.getAll !== 'function') continue
+      let definitions = []
+      try {
+        definitions = scope === undefined ? source.getAll() : source.getAll(scope)
+      } catch (error) {
+        if (scope !== undefined) { try { definitions = source.getAll() } catch (ignored) { definitions = [] } }
+      }
+      for (const definition of definitions || []) if (isObject(definition)) out.push(definition)
+    }
+  } catch (error) { /* included registries are optional */ }
+  return out
+}
+
 /**
- * Model-facing tool schemas visible to a scope on either host version.
- * 0.2 has schemas()/definitions(); 0.3 has getAll() returning full
- * definitions (and a PTC root that exposes only run_code). Registered layers
- * fill in the per-scope inventory so dormant/preset tools and PTC-bound tools
- * remain visible to the catalog.
+ * Model-facing tool schemas visible to a scope. getAll() returns the selected
+ * root's entries (a PTC root exposes only run_code); registered layers fill in
+ * the per-scope inventory so dormant, preset and PTC-bound tools remain
+ * visible to the catalog.
  */
 function listToolSchemas(tools, scope) {
   if (!isObject(tools)) return []
   const result = new Map()
-  const add = (raw) => {
-    const schema = modelToolSchema(raw)
+  const add = (definition) => {
+    const schema = modelToolSchema(definition)
     if (schema !== null && !result.has(schema.name)) result.set(schema.name, schema)
   }
-  const callScoped = (method) => {
-    const list = scope === undefined ? method() : method(scope)
-    for (const raw of list || []) add(raw)
-  }
-  let modern = false
   if (typeof tools.getAll === 'function') {
-    modern = true
-    try { callScoped(tools.getAll) } catch (error) { /* root registry may be unavailable */ }
+    try {
+      const list = scope === undefined ? tools.getAll() : tools.getAll(scope)
+      for (const definition of list || []) add(definition)
+    } catch (error) { /* root registry may be unavailable */ }
     // A native root lists every visible tool; a PTC root lists only run_code.
     // Only supplement from registered layers when the root list is absent or
     // restricted to the PTC program entry (or not yet filled).
     if (result.size > 0 && [...result.keys()].some((name) => name !== 'run_code')) return [...result.values()]
-  } else if (typeof tools.schemas === 'function') {
-    try {
-      callScoped(tools.schemas)
-      return [...result.values()]
-    } catch (error) { /* fall through to definitions/layers */ }
-  }
-  if (!modern && typeof tools.definitions === 'function') {
-    try {
-      callScoped(tools.definitions)
-      if (result.size > 0) return [...result.values()]
-    } catch (error) { /* fall through to layers */ }
   }
   const layers = tools.layers
-  if (isObject(layers) && typeof layers.merge === 'function') {
-    try {
-      const merged = layers.merge(scope, (layer) => layer.tools)
-      if (merged && typeof merged.entries === 'function') {
-        for (const [name, value] of merged.entries()) {
-          const definition = isObject(value) && isObject(value.definition) ? value.definition : value
-          if (!isObject(definition)) continue
-          add({ ...definition, name: typeof definition.name === 'string' && definition.name.length > 0 ? definition.name : name })
+  if (isObject(layers)) {
+    if (typeof layers.merge === 'function') {
+      try {
+        const merged = layers.merge(scope, (layer) => layer.tools)
+        if (merged && typeof merged.entries === 'function') {
+          for (const [name, value] of merged.entries()) {
+            const definition = isObject(value) ? value : null
+            if (!isObject(definition)) continue
+            add({ ...definition, name: typeof definition.name === 'string' && definition.name.length > 0 ? definition.name : name })
+          }
         }
+      } catch (error) { /* layer listing is optional */ }
+    }
+    // Included registries (AgentToolRegistry and similar) are not part of
+    // layer.tools. The unscoped read lists their registered tools for the
+    // inventory; a scoped read keeps only the tools added for that agent.
+    for (const definition of includedToolDefinitions(layers.global, scope)) add(definition)
+    try {
+      if (typeof layers.chainLayers === 'function') {
+        for (const layer of layers.chainLayers(scope) || []) for (const definition of includedToolDefinitions(layer, scope)) add(definition)
+      } else if (scope !== undefined && isObject(layers.scoped) && typeof layers.scoped.get === 'function') {
+        for (const definition of includedToolDefinitions(layers.scoped.get(scope), scope)) add(definition)
       }
-    } catch (error) { /* layer listing is optional */ }
+    } catch (error) { /* layer chain is optional */ }
   }
   return [...result.values()]
 }
 
-/** Prompt section definitions from a 0.2 NamedEntries or 0.3 grouped Map layer. */
+/**
+ * Resolve a service through an agent's scoped context so methods called on it
+ * carry that scope (for example tools.restrict() and systemPrompt.section()).
+ * Returns null when the host exposes only the injected fiber form, which the
+ * plugin still supports as an asynchronous fallback.
+ */
+function directService(agent, name) {
+  try {
+    const scope = agent && agent.ctx
+    if (!isObject(scope) || typeof scope.get !== 'function') return null
+    const service = scope.get(name)
+    return service === undefined || service === null ? null : service
+  } catch (error) { /* optional service is unavailable */ }
+  return null
+}
+
+/** Names one scoped tool layer can offer before restrictions. */
+function layerToolNames(layer, scope) {
+  const names = new Map()
+  if (!isObject(layer)) return names
+  try {
+    if (typeof layer.candidates === 'function') {
+      const candidates = layer.candidates(scope)
+      if (candidates && typeof candidates.entries === 'function') {
+        for (const [name] of candidates) names.set(String(name), true)
+        return names
+      }
+    }
+  } catch (error) { /* fall back to the layer tables */ }
+  try {
+    const tools = layer.tools
+    if (isObject(tools)) {
+      if (typeof tools.entries === 'function') {
+        for (const [name, definition] of tools.entries()) {
+          names.set(String(isObject(definition) && definition.name ? definition.name : name), true)
+        }
+      } else if (typeof tools.keys === 'function') {
+        for (const name of tools.keys()) names.set(String(name), true)
+      } else if (typeof tools.values === 'function') {
+        for (const definition of tools.values()) {
+          if (isObject(definition) && typeof definition.name === 'string') names.set(definition.name, true)
+        }
+      }
+    }
+  } catch (error) { /* layer tables are optional */ }
+  for (const definition of includedToolDefinitions(layer, scope)) {
+    if (isObject(definition) && typeof definition.name === 'string') names.set(definition.name, true)
+  }
+  return names
+}
+
+/**
+ * Registered tools a scope currently sees through the tools service layers,
+ * including its included registries but before the root's own entries. In a
+ * PTC session these are exactly the SDK bindings the root includes; inherited
+ * restrictions apply, while the scope's own registrations stay visible.
+ */
+function visibleServiceToolNames(tools, scope) {
+  if (!isObject(tools)) return null
+  const layers = tools.layers
+  if (!isObject(layers)) return null
+  if (typeof layers.chainLayers !== 'function' || typeof layers.peek !== 'function') return null
+  try {
+    const chain = layers.chainLayers(scope) || []
+    const own = layers.peek(scope)
+    const inherited = new Map()
+    const addAll = (target, source) => {
+      for (const name of source.keys()) target.set(name, true)
+    }
+    addAll(inherited, layerToolNames(layers.global, scope))
+    for (const layer of chain) {
+      if (layer !== own) addAll(inherited, layerToolNames(layer, scope))
+    }
+    for (const name of [...inherited.keys()]) {
+      let admitted = true
+      for (const layer of chain) {
+        try {
+          if (typeof layer.admits === 'function' && !layer.admits(name)) { admitted = false; break }
+        } catch (error) { admitted = false; break }
+      }
+      if (!admitted) inherited.delete(name)
+    }
+    if (own !== undefined) addAll(inherited, layerToolNames(own, scope))
+    return new Set(inherited.keys())
+  } catch (error) { /* layers are optional */ }
+  return null
+}
+
+function candidateToolSchema(value, fallbackName) {
+  let definition = value
+  if (isObject(definition) && Array.isArray(definition.definitions) && definition.definitions.length > 0) {
+    definition = definition.definitions[0]
+  }
+  if (!isObject(definition)) return null
+  const name = typeof definition.name === 'string' && definition.name.length > 0 ? definition.name : fallbackName
+  return modelToolSchema({ ...definition, name })
+}
+
+/**
+ * The model-facing definitions behind visibleServiceToolNames: a step-time
+ * snapshot for PTC SDK bindings, read from the same layer candidates without
+ * requiring a later authoritative view. Used by stage() so a tool that appears
+ * for one step and disappears before lazy materialization still has its row.
+ */
+function visibleServiceToolDefinitions(tools, scope) {
+  if (!isObject(tools)) return null
+  const layers = tools.layers
+  if (!isObject(layers)) return null
+  if (typeof layers.chainLayers !== 'function' || typeof layers.peek !== 'function') return null
+  try {
+    const chain = layers.chainLayers(scope) || []
+    const own = layers.peek(scope)
+    const inherited = new Map()
+    const addLayer = (layer) => {
+      if (!isObject(layer)) return
+      try {
+        if (typeof layer.candidates === 'function') {
+          const candidates = layer.candidates(scope)
+          if (candidates && typeof candidates.entries === 'function') {
+            for (const [name, value] of candidates.entries()) {
+              const schema = candidateToolSchema(value, name)
+              if (schema !== null) inherited.set(schema.name, schema)
+            }
+            return
+          }
+        }
+      } catch (error) { /* fall back to tables/includes */ }
+      try {
+        const table = layer.tools
+        if (isObject(table)) {
+          if (typeof table.entries === 'function') {
+            for (const [name, definition] of table.entries()) {
+              const schema = candidateToolSchema(definition, name)
+              if (schema !== null) inherited.set(schema.name, schema)
+            }
+          } else if (typeof table.values === 'function') {
+            for (const definition of table.values()) {
+              const schema = candidateToolSchema(definition, '')
+              if (schema !== null) inherited.set(schema.name, schema)
+            }
+          }
+        }
+      } catch (error) { /* layer tables are optional */ }
+      for (const definition of includedToolDefinitions(layer, scope)) {
+        const schema = candidateToolSchema(definition, '')
+        if (schema !== null) inherited.set(schema.name, schema)
+      }
+    }
+    addLayer(layers.global)
+    for (const layer of chain) {
+      if (layer !== own) addLayer(layer)
+    }
+    for (const name of [...inherited.keys()]) {
+      let admitted = true
+      for (const layer of chain) {
+        try {
+          if (typeof layer.admits === 'function' && !layer.admits(name)) { admitted = false; break }
+        } catch (error) { admitted = false; break }
+      }
+      if (!admitted) inherited.delete(name)
+    }
+    if (own !== undefined) addLayer(own)
+    return inherited
+  } catch (error) { /* layers are optional */ }
+  return null
+}
+
+/**
+ * DSH 0.3 PTC roots pin their bindings per ToolStep. Use the host's own
+ * binding query when available so a capture records exactly the step's SDK
+ * bindings (and their definitions), not a later registry view.
+ */
+function pinnedPtcStepDefinitions(tools, scope, toolStep) {
+  if (!isObject(tools) || !isObject(toolStep) || typeof tools.selectBaseRoot !== 'function') return null
+  try {
+    const root = tools.selectBaseRoot(scope)
+    if (!isObject(root) || typeof root.bindings !== 'function') return null
+    if (typeof root.declaredBy === 'function' && !root.declaredBy(toolStep)) return null
+    const list = root.bindings(scope, toolStep)
+    if (!Array.isArray(list)) return null
+    const map = new Map()
+    for (const definition of list) {
+      const schema = candidateToolSchema(definition, '')
+      if (schema !== null) map.set(schema.name, schema)
+    }
+    return map
+  } catch (error) { /* fall back to the layer view */ }
+  return null
+}
+
+/** Prompt section definitions from a grouped Map<string, SectionRegistration[]> layer. */
 function layerSectionDefinitions(layer) {
   const out = []
   const sections = isObject(layer) ? layer.sections : null
   if (!isObject(sections) || typeof sections.values !== 'function') return out
   try {
-    for (const raw of sections.values()) {
-      const list = Array.isArray(raw) ? raw : [raw]
-      for (const item of list) {
-        const definition = isObject(item) && isObject(item.definition) ? item.definition : item
-        if (isObject(definition)) out.push(definition)
+    for (const registrations of sections.values()) {
+      if (!Array.isArray(registrations)) continue
+      for (const registration of registrations) {
+        if (isObject(registration) && isObject(registration.definition) && registration.definition[SHADOW_MARK] !== true) out.push(registration.definition)
       }
     }
   } catch (error) { /* layer is optional */ }
   return out
 }
 
-/** Tool definition inside a 0.2 ToolRegistration wrapper or a 0.3 direct ToolDefinition. */
-function layerToolDefinition(value) {
-  if (!isObject(value)) return null
-  return isObject(value.definition) ? value.definition : value
+/** Effective prompt section definitions visible to a scope, in layer order. */
+function effectivePromptSections(systemPrompt, scope) {
+  const result = new Map()
+  const layers = systemPrompt && systemPrompt.layers
+  if (!isObject(layers)) return result
+  const applyLayer = (layer) => {
+    const sections = isObject(layer) ? layer.sections : null
+    if (!isObject(sections) || typeof sections.values !== 'function') return
+    try {
+      for (const registrations of sections.values()) {
+        if (!Array.isArray(registrations)) continue
+        for (const registration of registrations) {
+          const definition = isObject(registration) && isObject(registration.definition) ? registration.definition : null
+          if (!definition || typeof definition.name !== 'string' || definition[SHADOW_MARK] === true) continue
+          result.set(definition.name, definition)
+        }
+      }
+    } catch (error) { /* layer is optional */ }
+  }
+  applyLayer(layers.global)
+  try {
+    if (typeof layers.chainLayers === 'function') {
+      for (const layer of layers.chainLayers(scope) || []) applyLayer(layer)
+    } else if (scope !== undefined && isObject(layers.scoped) && typeof layers.scoped.get === 'function') {
+      applyLayer(layers.scoped.get(scope))
+    }
+  } catch (error) { /* layer chain is optional */ }
+  return result
 }
 
-/** Names admitted by the current step, from 0.2 toolSet or 0.3 toolStep. */
+/** Evaluate the registered prompt variables for one agent scope. */
+function promptVariablesFor(ctx, agent) {
+  const values = {}
+  try {
+    const systemPrompt = ctx && ctx.systemPrompt ? ctx.systemPrompt : null
+    const layers = systemPrompt && systemPrompt.layers
+    if (!isObject(layers) || typeof layers.merge !== 'function') return values
+    const merged = layers.merge(agent, (layer) => layer.variables)
+    if (!merged || typeof merged.entries !== 'function') return values
+    const context = { scope: agent, agent, session: agent.session, modelSelection: usableSelection(readSelection(agent)) || undefined }
+    for (const [name, provider] of merged.entries()) {
+      if (typeof name !== 'string' || typeof provider !== 'function') continue
+      try {
+        const value = provider(context)
+        if (typeof value === 'string') values[name] = value
+      } catch (error) { /* one provider may need a fuller context */ }
+    }
+  } catch (error) { /* variables are optional */ }
+  return values
+}
+
+/**
+ * Scoped section shadows needed to make a profile edit effective when the
+ * host preset uses a complete prompt section (which the host restores after
+ * the waterfall and therefore cannot be changed there).
+ */
+function completeShadowPlan(ctx, agent, profile) {
+  const sections = effectivePromptSections(ctx && ctx.systemPrompt ? ctx.systemPrompt : null, agent)
+  if (sections.size === 0) return []
+  const completeDefinitions = []
+  for (const definition of sections.values()) {
+    if (isObject(definition) && definition.complete === true && typeof definition.name === 'string' && definition.name.length > 0) completeDefinitions.push(definition)
+  }
+  if (completeDefinitions.length === 0) return []
+  const channel = isObject(profile.sections) ? profile.sections : emptyChannel()
+  const rawPrefix = isObject(profile.prompt) && typeof profile.prompt.prefix === 'string' ? profile.prompt.prefix.trim() : ''
+  const variables = promptVariablesFor(ctx, agent)
+  const prefix = rawPrefix.length > 0 ? interpolate(rawPrefix, variables) : null
+  const replacements = isObject(channel.replace) ? channel.replace : {}
+  const context = { scope: agent, agent, session: agent && agent.session, modelSelection: usableSelection(readSelection(agent)) || undefined }
+  const plan = []
+  for (const definition of completeDefinitions) {
+    const name = definition.name
+    const allowed = channelAllows(channel, name)
+    const replacement = Object.prototype.hasOwnProperty.call(replacements, name) ? replacements[name] : undefined
+    const personaText = name === 'deployment:persona-prefix' && prefix !== null ? prefix : null
+    if (allowed && typeof replacement !== 'string' && personaText === null) continue
+    const shadow = { ...definition, [SHADOW_MARK]: true }
+    let original = ''
+    if (typeof definition.text === 'string') original = definition.text
+    else if (typeof definition.text === 'function') {
+      try {
+        const value = definition.text(context)
+        if (typeof value === 'string') original = value
+      } catch (error) { /* keep the source empty when evaluation is unavailable */ }
+    }
+    shadow[SHADOW_SOURCE] = original
+    if (personaText !== null) {
+      shadow.text = personaText
+      shadow.interpolate = false
+      shadow.complete = allowed ? definition.complete === true : false
+    } else if (allowed && typeof replacement === 'string') {
+      shadow.text = interpolate(replacement, variables)
+      shadow.interpolate = false
+    } else {
+      // Release the complete role but keep the source text so the waterfall
+      // can withdraw it while the capture still shows the original text.
+      shadow.complete = false
+    }
+    plan.push(shadow)
+  }
+  plan.sort((left, right) => String(left.name).localeCompare(String(right.name)))
+  return plan
+}
+
+/** Names admitted by the current step, from its toolStep declarations. */
 function admittedToolNames(context) {
   if (!isObject(context)) return null
   try {
-    const toolSet = context.toolSet
-    if (toolSet && typeof toolSet.view === 'function') {
-      const view = toolSet.view(context.scope)
-      // A disposed selection also views as empty; an empty admission set
-      // carries no information, so leave it unknown rather than marking
-      // every visible tool as not included.
-      if (view && typeof view.keys === 'function' && (typeof view.size !== 'number' || view.size > 0)) return new Set(view.keys())
-    }
     const toolStep = context.toolStep
-    if (isObject(toolStep) && Array.isArray(toolStep.declarations) && toolStep.declarations.length > 0) {
+    if (isObject(toolStep) && Array.isArray(toolStep.declarations)) {
       const names = toolStep.declarations
         .map((definition) => String(isObject(definition) && definition.name ? definition.name : ''))
         .filter((name) => name.length > 0)
-      if (names.length > 0) return new Set(names)
+      // An empty declarations array is a legitimate step admitting no tools,
+      // not missing selection data.
+      return new Set(names)
     }
   } catch (error) { /* step selection is optional */ }
   return null
@@ -265,7 +584,7 @@ function subagentParentOf(session) {
 function selectionForSession(ctx, sessionId) {
   let agent = null
   try {
-    const registry = ctx && ctx.agents ? ctx.agents : (typeof ctx.get === 'function' ? ctx.get('agents') : null)
+    const registry = optionalService(ctx, 'agents')
     agent = registry && typeof registry.get === 'function' ? registry.get(sessionId) : null
   } catch (error) { /* registry is optional for diagnostics */ }
   const current = readSelection(agent)
@@ -273,12 +592,10 @@ function selectionForSession(ctx, sessionId) {
   try {
     const projections = typeof ctx.get === 'function' ? ctx.get('sessionProjections') : null
     const session = agent && agent.session ? agent.session : null
-    if (projections && session && typeof projections.snapshot === 'function') {
+    if (projections && session && typeof projections.getProjections === 'function') {
       let cut = null
-      try { cut = projections.snapshot(session, ['modelSelection']) } catch (error) { cut = projections.snapshot(session) }
+      try { cut = projections.getProjections(session, ['modelSelection']) } catch (error) { cut = projections.getProjections(session) }
       const value = cut && cut.values ? cut.values.modelSelection : null
-      const pending = value && value.pending
-      if (isObject(pending) && typeof pending.model === 'string') return pending
       const next = value && (value.next || value.lastUsed)
       if (isObject(next) && typeof next.model === 'string') return next
     }
@@ -336,7 +653,7 @@ function groupOf(channel, name) {
 }
 
 // First-party prompt namespaces. Tool provenance is not exposed by the host
-// (`tools.schemas()` whitelists only name/description/parameters), so tools are
+// (the model-facing schema keeps only name/description/parameters), so tools are
 // attributed by the MCP naming convention and otherwise default to the host.
 // This deliberately carries no third-party product names: a plugin that wants
 // a different label has to be named by the host, not guessed here.
@@ -386,6 +703,8 @@ const PRESET_MESSAGE_MODULES = {
   'repeat-tool-reminder': ['repeat-tool-reminder'],
   'tmux-context': ['tmux-context'],
   'tool-goal': ['tool-goal'],
+  'latest-reminder': ['latest-reminder'],
+  'todo-reminder': ['tool-todo'],
 }
 
 // Reverse view used for the global inventory: a declared preset row advertises
@@ -405,7 +724,9 @@ const HOST_MESSAGE_KINDS = [
   'schedule', 'goal', 'compact-checkpoint', 'user-approval', 'user-question-reply',
   'subagent-settled', 'agent-message', 'team-message', 'session-reference',
   'ptc-mode', 'action-cards', 'skill-invocation', 'repeat-tool-reminder',
-  'tmux-context', 'tool-goal', 'cordis-host-runner', 'webhook',
+  'tmux-context', 'tool-goal', 'latest-reminder', 'todo-reminder',
+  'session-auto-resume', 'cua-activity', 'cua-inputs-released', 'cua-held-inputs',
+  'cordis-host-runner', 'webhook',
 ]
 
 // Messages whose producer appends them directly to the session (or that the
@@ -579,7 +900,7 @@ function normalizeProfile(raw, fallbackId) {
   const id = isObject(raw) && typeof raw.id === 'string' && raw.id.trim().length > 0 ? raw.id.trim() : fallbackId
   const profile = emptyProfile(id, isObject(raw) && typeof raw.label === 'string' ? raw.label.trim() : id)
   if (!isObject(raw)) return profile
-  if (typeof raw.description === 'string') profile.description = raw.description.slice(0, 4000)
+  if (typeof raw.description === 'string') profile.description = raw.description.slice(0, MAX_DESCRIPTION)
   profile.sections = normalizeChannel(raw.sections)
   profile.contexts = normalizeChannel(raw.contexts)
   profile.skills = normalizeChannel(raw.skills)
@@ -598,6 +919,61 @@ function normalizeProfile(raw, fallbackId) {
     profile.parentId = parentId.length > 0 && parentId !== id && parentId.length <= 200 ? parentId : null
   }
   return profile
+}
+
+/**
+ * Strict validation for user-submitted profiles (RPC apply / save-profile).
+ * Loading persisted or foreign documents stays tolerant through normalizeProfile;
+ * an interactive submission must never be silently truncated into a weaker
+ * preset (for example dropping the 201st disabled tool).
+ */
+function validateSubmittedProfile(raw) {
+  if (!isObject(raw)) throw new Error('profile is required')
+  if (raw.label !== undefined && typeof raw.label !== 'string') throw new Error('profile label must be a string')
+  if (raw.description !== undefined) {
+    if (typeof raw.description !== 'string') throw new Error('profile description must be a string')
+    if (raw.description.length > MAX_DESCRIPTION) throw new Error('profile description exceeds max length (max ' + MAX_DESCRIPTION + ' characters)')
+  }
+  if (raw.prompt !== undefined) {
+    if (!isObject(raw.prompt)) throw new Error('profile prompt must be an object')
+    for (const field of ['prefix', 'suffix']) {
+      const value = raw.prompt[field]
+      if (value === undefined) continue
+      if (typeof value !== 'string') throw new Error('profile prompt.' + field + ' must be a string')
+      if (value.length > MAX_TEXT) throw new Error('profile prompt.' + field + ' exceeds max text length (max ' + MAX_TEXT + ' characters)')
+    }
+  }
+  const validateNames = (names, label) => {
+    if (names === undefined) return
+    if (!Array.isArray(names)) throw new Error(label + ' names must be an array')
+    if (names.length > MAX_NAMES) throw new Error('too many ' + label + ' entries (max ' + MAX_NAMES + ')')
+    for (const name of names) {
+      if (typeof name !== 'string') throw new Error(label + ' entry names must be strings')
+      const trimmed = name.trim()
+      if (trimmed.length === 0 || trimmed.length > 200) throw new Error(label + ' entry name must be 1-200 characters')
+    }
+  }
+  for (const channel of PROFILE_CHANNELS) {
+    const rawChannel = raw[channel]
+    if (rawChannel === undefined) continue
+    if (!isObject(rawChannel)) throw new Error('profile ' + channel + ' must be an object')
+    validateNames(rawChannel.names, channel)
+    if (rawChannel.replace !== undefined) {
+      if (!isObject(rawChannel.replace)) throw new Error('profile ' + channel + '.replace must be an object')
+      const entries = Object.entries(rawChannel.replace)
+      if (entries.length > MAX_REPLACE) throw new Error('too many ' + channel + ' replacements (max ' + MAX_REPLACE + ')')
+      for (const [key, value] of entries) {
+        const trimmed = key.trim()
+        if (trimmed.length === 0 || key.length > 200) throw new Error(channel + ' replacement key must be 1-200 characters')
+        if (typeof value !== 'string') throw new Error(channel + ' replacement for "' + trimmed + '" must be a string')
+        if (value.length > MAX_TEXT) throw new Error(channel + ' replacement for "' + trimmed + '" exceeds max text length (max ' + MAX_TEXT + ' characters)')
+      }
+    }
+  }
+  if (raw.own !== undefined && raw.own !== null) {
+    if (!isObject(raw.own)) throw new Error('profile own must be an object')
+    for (const channel of PROFILE_CHANNELS) validateNames(raw.own[channel], 'own ' + channel)
+  }
 }
 
 /** Empty branch-owned entry set. Only parent-disabled entries can appear here. */
@@ -699,7 +1075,7 @@ function profileTreeDepth(profiles, id, seen = new Set()) {
  * this pass the stored `own` and replacement come back the next time an
  * ancestor disables that entry (or when no reload happens between edits).
  */
-function renormalizeDescendants(state, rootId) {
+function renormalizeDescendants(state, rootId, strict = false) {
   if (!isObject(state.profiles[rootId])) return
   const descendants = profileSubtreeIds(state.profiles, rootId)
     .filter((id) => id !== rootId)
@@ -714,7 +1090,34 @@ function renormalizeDescendants(state, rootId) {
       continue
     }
     if (!isObject(profile.own)) profile.own = deriveOwn(effectiveProfile(state, parentId), profile)
-    state.profiles[id] = normalizeBranchProfile(state, profile, parentId)
+    state.profiles[id] = normalizeBranchProfile(state, profile, parentId, strict)
+  }
+}
+
+/**
+ * Reject a write whose merged/stored descendant channels exceed the explicit
+ * limits. A parent edit can combine its own replacements with a branch's owned
+ * entries and push the branch past MAX_REPLACE even though each submitted
+ * profile was individually within bounds; validating only raw input would
+ * persist an over-cap branch that effectiveProfile() later silently truncates.
+ */
+function validateMergedProfiles(state) {
+  if (!isObject(state) || !isObject(state.profiles)) return
+  for (const [id, profile] of Object.entries(state.profiles)) {
+    if (!isObject(profile)) continue
+    for (const channel of PROFILE_CHANNELS) {
+      validateMergedChannel(profile[channel], id, channel)
+    }
+  }
+}
+
+function validateMergedChannel(config, id, channel) {
+  if (!isObject(config)) return
+  if (Array.isArray(config.names) && config.names.length > MAX_NAMES) {
+    throw new Error('merged profile "' + id + '" ' + channel + ' exceeds max ' + MAX_NAMES + ' entries')
+  }
+  if (isObject(config.replace) && Object.keys(config.replace).length > MAX_REPLACE) {
+    throw new Error('merged profile "' + id + '" ' + channel + ' exceeds max ' + MAX_REPLACE + ' replacements')
   }
 }
 
@@ -807,13 +1210,21 @@ function deriveOwn(parent, stored) {
 }
 
 /** Store a branch as its effective config plus the entries it owns. */
-function normalizeBranchProfile(state, submitted, parentId) {
+function normalizeBranchProfile(state, submitted, parentId, strict = false) {
   const parent = effectiveProfile(state, parentId)
   if (!parent) return submitted
+  // Strict writes must reject an already-over-cap input before
+  // mergeBranchChannel() re-normalizes and silently caps it.
+  if (strict) {
+    for (const channel of PROFILE_CHANNELS) validateMergedChannel(submitted[channel], submitted.id, channel)
+  }
   const own = filterOwn(parent, submitted.own)
   const result = { ...submitted, parentId, own }
   for (const channel of PROFILE_CHANNELS) {
     result[channel] = mergeBranchChannel(parent[channel], submitted[channel], own[channel])
+  }
+  if (strict) {
+    for (const channel of PROFILE_CHANNELS) validateMergedChannel(result[channel], result.id, channel)
   }
   return result
 }
@@ -874,6 +1285,12 @@ function bindingRank(binding) {
  */
 function orderBindings(bindings) {
   return bindings.slice().sort((left, right) => bindingRank(right) - bindingRank(left))
+}
+
+/** Opaque optimistic-concurrency token for one normalized binding table. */
+function bindingsDigest(bindings) {
+  const rows = Array.isArray(bindings) ? bindings : []
+  return createHash('sha256').update(JSON.stringify(rows)).digest('hex')
 }
 
 function normalizeBinding(raw, profiles, usedIds) {
@@ -1115,12 +1532,6 @@ function channelAllows(channel, name) {
   return !(Array.isArray(channel.names) ? channel.names : []).includes(name)
 }
 
-function channelText(channel, name, original) {
-  if (!isObject(channel) || !isObject(channel.replace)) return original
-  const replacement = channel.replace[name]
-  return typeof replacement === 'string' ? replacement : original
-}
-
 function selectDeny(channel, names) {
   if (!isObject(channel) || channel.mode !== 'except') return []
   return names.filter((name) => channel.names.includes(name))
@@ -1144,12 +1555,27 @@ function insertSectionOrdered(sections, section) {
 
 function applyProfile(assembly, profile) {
   const variables = assembly.variables
+  const inputComplete = (assembly.sections || []).find((section) => isObject(section) && typeof section.name === 'string' && section.complete === true) || null
   const sections = []
   for (const section of assembly.sections || []) {
     if (!isObject(section) || typeof section.name !== 'string') continue
-    if (!channelAllows(profile.sections, section.name)) continue
-    const text = channelText(profile.sections, section.name, typeof section.text === 'string' ? section.text : '')
-    sections.push(text === section.text ? section : { ...section, text })
+    if (!channelAllows(profile.sections, section.name)) {
+      // DSH 0.3 keeps a previously admitted section when the waterfall omits
+      // it; an active empty section is what withdraws its instructions.
+      // Retirement notices are host lifecycle output and must pass through.
+      sections.push(section.retire === true ? section : { ...section, text: '', interpolate: false })
+      continue
+    }
+    const replacement = isObject(profile.sections) && isObject(profile.sections.replace)
+      ? profile.sections.replace[section.name]
+      : undefined
+    if (typeof replacement === 'string') {
+      // Resolve known variables here and disable host interpolation so a
+      // literal {{unknown}} the user typed cannot make renderPrompt throw.
+      sections.push({ ...section, text: interpolate(replacement, variables), interpolate: false })
+    } else {
+      sections.push(section)
+    }
   }
   // Resolve the variables this layer knows here, then keep interpolate:false so
   // an unknown {{group}} the user typed stays literal instead of making
@@ -1172,10 +1598,19 @@ function applyProfile(assembly, profile) {
   for (const context of assembly.contexts || []) {
     if (!isObject(context) || typeof context.name !== 'string') continue
     if (!channelAllows(profile.contexts, context.name)) continue
-    const text = channelText(profile.contexts, context.name, typeof context.text === 'string' ? context.text : '')
-    contexts.push(text === context.text ? context : { ...context, text })
+    const replacement = isObject(profile.contexts) && isObject(profile.contexts.replace)
+      ? profile.contexts.replace[context.name]
+      : undefined
+    if (typeof replacement === 'string') {
+      contexts.push({ ...context, text: interpolate(replacement, variables), interpolate: false })
+    } else {
+      contexts.push(context)
+    }
   }
-  return { ...assembly, sections, contexts }
+  // A complete prompt section is restored by the host after the waterfall, so
+  // it remains the sole section regardless of waterfall edits. A profile can
+  // change it through a scoped section shadow installed by applyScoped.
+  return { ...assembly, sections: inputComplete !== null ? [inputComplete] : sections, contexts }
 }
 
 // ---------------------------------------------------------------- store
@@ -1262,7 +1697,6 @@ async function retireLegacyStorage(store) {
     else console.warn('[context-presets] legacy catalog.json is newer than storages; leaving it in place')
   } catch (error) { /* no authoritative catalog yet */ }
 }
-const LOCK_STALE_MS = 10000
 const LOCK_ATTEMPTS = 12
 
 class Store {
@@ -1405,43 +1839,73 @@ class Store {
     }
   }
 
-  /** Cross-process, best-effort exclusive write lock, with a stale-lock timeout. */
+  /**
+   * Cross-process exclusive write lock. Lock contention, permission errors and
+   * I/O failures are errors: a mutation must never fall back to an unlocked
+   * write while another writer may still own the file. A lock file is never
+   * removed automatically: a live writer can pause longer than any age
+   * threshold, and two observers racing to steal an "old" lock could delete a
+   * fresh successor. A leftover lock after a crash is recovered manually after
+   * checking that no DSH instance is writing. Release verifies our own token so
+   * a lock that was manually replaced by another writer is not deleted.
+   */
   async acquireLock() {
     const path = statePath() + '.lock'
     try {
       await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     } catch (error) {
-      console.warn('[context-presets] state directory unavailable; writing without a lock', error)
-      return null
+      const wrapped = new Error('state lock directory unavailable: ' + String(error && error.message ? error.message : error))
+      wrapped.code = error && (error.code === 'EACCES' || error.code === 'EPERM')
+        ? 'context-presets/lock-permission'
+        : 'context-presets/lock-io'
+      wrapped.cause = error
+      throw wrapped
     }
+    const token = process.pid + ':' + Date.now() + ':' + Math.random().toString(36).slice(2, 10)
     for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt += 1) {
       let handle = null
       try {
         handle = await open(path, 'wx', 0o600)
       } catch (error) {
         if (error && error.code !== 'EEXIST') {
-          console.warn('[context-presets] state lock failed; writing without it', error)
-          return null
+          const wrapped = new Error('state lock cannot be created: ' + String(error && error.message ? error.message : error))
+          wrapped.code = error && (error.code === 'EACCES' || error.code === 'EPERM')
+            ? 'context-presets/lock-permission'
+            : 'context-presets/lock-io'
+          wrapped.cause = error
+          throw wrapped
         }
       }
       if (handle !== null) {
-        try { await handle.writeFile(String(process.pid)) } catch (error) { /* diagnostic only */ }
+        try {
+          await handle.writeFile(token)
+        } catch (error) {
+          try { await handle.close() } catch (closeError) { /* best effort */ }
+          try { await unlink(path) } catch (unlinkError) { /* best effort */ }
+          const wrapped = new Error('state lock ownership write failed: ' + String(error && error.message ? error.message : error))
+          wrapped.code = 'context-presets/lock-io'
+          wrapped.cause = error
+          throw wrapped
+        }
         try { await handle.close() } catch (error) { /* the lock is still ours */ }
         return async () => {
-          try { await unlink(path) } catch (error) { /* already gone */ }
+          try {
+            const owner = await readFile(path, 'utf8')
+            if (owner !== token) {
+              console.warn('[context-presets] state lock ownership changed; not removing another writer lock')
+              return
+            }
+            await unlink(path)
+          } catch (error) {
+            if (!error || error.code !== 'ENOENT') console.warn('[context-presets] state lock release failed', error)
+          }
         }
       }
-      try {
-        const info = await stat(path)
-        if (Date.now() - info.mtimeMs > LOCK_STALE_MS) {
-          await unlink(path)
-          continue
-        }
-      } catch (error) { /* another process released it */ }
       await new Promise((resolve) => setTimeout(resolve, 25 + attempt * 15))
     }
-    console.warn('[context-presets] state lock is busy; writing without it')
-    return null
+    const busy = new Error('state lock is busy; refusing to write without it (if no other DSH instance is writing, remove ' + path + ' after confirming it is stale)')
+    busy.code = 'context-presets/lock-busy'
+    throw busy
   }
 
   mutate(fn) {
@@ -1452,12 +1916,16 @@ class Store {
         await this.refresh()
         if (this.futureVersion) throw new Error('state.json was written by a newer dsh-context-presets; refusing to overwrite it')
         if (this.loadFailed) throw new Error('state.json could not be read; refusing to overwrite it')
-        const result = await fn(this.state)
-        await this.persist()
+        // Mutate a detached candidate first: a failed write must leave both the
+        // in-memory state and its revision exactly as they were before the call.
+        const candidate = JSON.parse(JSON.stringify(this.state))
+        const result = await fn(candidate)
+        await this.persist(candidate)
+        this.state = candidate
         this.bump()
         return result
       } finally {
-        if (release !== null) await release()
+        await release()
       }
     }
     const task = this.chain.then(run, run)
@@ -1465,20 +1933,25 @@ class Store {
     return task
   }
 
-  async persist() {
+  async persist(state = this.state) {
     if (this.futureVersion) throw new Error('state.json was written by a newer dsh-context-presets; refusing to overwrite it')
     if (this.loadFailed) throw new Error('state.json could not be read; refusing to overwrite it')
     const path = statePath()
     await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-    const text = JSON.stringify(this.state, null, 2) + '\n'
+    const text = JSON.stringify(state, null, 2) + '\n'
     const temporary = path + '.tmp-' + process.pid + '-' + Date.now()
     try {
       await writeFile(path + '.bak', await readFile(path, 'utf8'), { encoding: 'utf8', mode: 0o600 })
     } catch (error) {
       // first write: nothing to keep
     }
-    await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 })
-    await rename(temporary, path)
+    try {
+      await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 })
+      await rename(temporary, path)
+    } catch (error) {
+      try { await unlink(temporary) } catch (cleanupError) { /* temporary may not exist */ }
+      throw error
+    }
     this.primaryValid = true
     if (this.fromLegacy) {
       this.fromLegacy = false
@@ -1496,7 +1969,7 @@ class Store {
   sessionFor(sessionId) {
     if (typeof sessionId !== 'string' || sessionId.length === 0) return null
     try {
-      const registry = this.ctx && this.ctx.agents ? this.ctx.agents : (typeof this.ctx.get === 'function' ? this.ctx.get('agents') : null)
+      const registry = optionalService(this.ctx, 'agents')
       const agent = registry && typeof registry.get === 'function' ? registry.get(sessionId) : null
       if (agent && agent.session) return agent.session
     } catch (error) { /* registry is optional */ }
@@ -1576,6 +2049,51 @@ class Store {
     return path
   }
 
+  /**
+   * The synchronous spelling of workspacePathFor used when a request is
+   * about to start (a model or agent-preset switch). It reads the cached and
+   * registered paths immediately; the asynchronous path still canonicalizes
+   * an unregistered cwd through resolveByPath on the next normal resolution.
+   */
+  workspacePathForSync(sessionId, session) {
+    const key = typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : ''
+    if (key.length > 0 && this.workspacePaths.has(key)) return this.workspacePaths.get(key)
+    const registry = (() => {
+      try { return this.ctx && typeof this.ctx.get === 'function' ? this.ctx.get('workspaceRegistry') : null } catch (error) { return null }
+    })()
+    let workspaces = null
+    try {
+      if (registry && typeof registry.list === 'function') workspaces = registry.list()
+    } catch (error) { /* registry listing is optional */ }
+    const member = Array.isArray(workspaces) && key.length > 0
+      ? workspaces.find((entry) => isObject(entry) && Array.isArray(entry.sessionIds) && entry.sessionIds.includes(key))
+      : null
+    const memberPath = member && typeof member.path === 'string' ? normalizeWorkspacePath(member.path) : ''
+    const target = isObject(session) ? session : this.sessionFor(key)
+    const header = target && isObject(target.header) ? target.header : null
+    const cwd = header && typeof header.cwd === 'string' ? header.cwd.trim() : ''
+    if (cwd.length === 0) {
+      if (memberPath.length === 0) return null
+      this.cacheWorkspacePath(key, memberPath)
+      return memberPath
+    }
+    let path = normalizeWorkspacePath(cwd)
+    let canonical = false
+    if (Array.isArray(workspaces)) {
+      const pathKey = workspacePathKey(cwd)
+      const workspace = member
+        || workspaces.find((entry) => isObject(entry) && workspacePathKey(entry.path) === pathKey)
+      const known = workspace && typeof workspace.path === 'string' ? normalizeWorkspacePath(workspace.path) : ''
+      if (known.length > 0) {
+        path = known
+        canonical = true
+      }
+    }
+    if (path.length === 0) return null
+    if (canonical) this.cacheWorkspacePath(key, path)
+    return path
+  }
+
   cacheWorkspacePath(key, path) {
     if (typeof key !== 'string' || key.length === 0) return
     this.workspacePaths.set(key, path)
@@ -1583,8 +2101,7 @@ class Store {
   }
 
   /** The first binding row matching this session, in table order. */
-  bindingFor(selection, workspacePath) {
-    const state = this.state
+  bindingFor(selection, workspacePath, state = this.state) {
     const bindings = state && Array.isArray(state.bindings) ? state.bindings : []
     for (const binding of bindings) {
       if (bindingMatches(binding, selection, workspacePath) && state.profiles[binding.profile]) return binding
@@ -1596,9 +2113,8 @@ class Store {
    * Resolution order: manual override is applied by the caller, then the first
    * matching workspace/model row, then the default profile.
    */
-  resolveFor(selection, workspacePath) {
-    const state = this.state
-    const binding = this.bindingFor(selection, workspacePath)
+  resolveFor(selection, workspacePath, state = this.state) {
+    const binding = this.bindingFor(selection, workspacePath, state)
     if (binding && state.profiles[binding.profile]) return binding.profile
     return state.defaultProfile
   }
@@ -1608,8 +2124,7 @@ class Store {
    * session pinned under the old table would keep its profile until the model
    * changes, which made new workspace bindings look inert.
    */
-  async rebindAutoSessions() {
-    await this.ready()
+  async autoSessionPaths() {
     const paths = new Map()
     for (const [sessionId, entry] of Object.entries(this.state.sessions)) {
       if (!isObject(entry) || entry.mode === 'manual' || typeof entry.profile !== 'string') continue
@@ -1620,6 +2135,34 @@ class Store {
       // dropping it to the default because a workspace row exists.
       if (path !== null) paths.set(sessionId, path)
     }
+    return paths
+  }
+
+  rebindSessionsInState(state, paths = null) {
+    const resolved = paths instanceof Map ? new Map(paths) : new Map()
+    for (const [sessionId, entry] of Object.entries(state.sessions)) {
+      if (!isObject(entry) || entry.mode === 'manual' || typeof entry.profile !== 'string') continue
+      if (resolved.has(sessionId)) continue
+      const live = this.workspacePathForSync(sessionId)
+      const path = live || (typeof entry.workspace === 'string' && entry.workspace.length > 0 ? entry.workspace : null)
+      if (path !== null) resolved.set(sessionId, path)
+    }
+    for (const [sessionId, path] of resolved) {
+      const entry = state.sessions[sessionId]
+      if (!isObject(entry) || entry.mode === 'manual' || typeof entry.profile !== 'string') continue
+      const selection = typeof entry.model === 'string' && entry.model.length > 0
+        ? { model: entry.model, provider: entry.provider }
+        : selectionForSession(this.ctx, sessionId)
+      const profileId = this.resolveFor(selection, path, state)
+      if (!state.profiles[profileId]) continue
+      entry.profile = profileId
+      entry.workspace = path
+    }
+  }
+
+  async rebindAutoSessions() {
+    await this.ready()
+    const paths = await this.autoSessionPaths()
     if (paths.size === 0) return
     let changed = false
     for (const [sessionId, path] of paths) {
@@ -1635,17 +2178,7 @@ class Store {
     }
     if (!changed) return
     await this.mutate((state) => {
-      for (const [sessionId, path] of paths) {
-        const entry = state.sessions[sessionId]
-        if (!isObject(entry) || entry.mode === 'manual' || typeof entry.profile !== 'string') continue
-        const selection = typeof entry.model === 'string' && entry.model.length > 0
-          ? { model: entry.model, provider: entry.provider }
-          : selectionForSession(this.ctx, sessionId)
-        const profileId = this.resolveFor(selection, path)
-        if (!state.profiles[profileId]) continue
-        entry.profile = profileId
-        entry.workspace = path
-      }
+      this.rebindSessionsInState(state, paths)
     })
   }
 
@@ -1665,6 +2198,72 @@ class Store {
     return effectiveProfile(state, id)
       || effectiveProfile(state, state.defaultProfile)
       || state.profiles[state.defaultProfile]
+  }
+
+  /**
+   * Resolve the profile a request about to start must use without waiting for
+   * disk I/O. Model and host-preset transitions use this so tool restrictions
+   * and complete prompt shadows are installed before ToolStep.capture() and
+   * systemPrompt.assemble() run for the next step.
+   */
+  profileForSync(sessionId, selection, session) {
+    const state = this.state
+    if (!isObject(state)) return null
+    const entry = typeof sessionId === 'string' && sessionId.length > 0 ? state.sessions[sessionId] : undefined
+    const currentSelection = usableSelection(selection) || storedSelection(entry)
+    if (isObject(entry) && entry.mode === 'auto' && currentSelection) {
+      const livePath = this.workspacePathForSync(sessionId, session)
+      const savedPath = typeof entry.workspace === 'string' && entry.workspace.length > 0 ? entry.workspace : null
+      const path = livePath || savedPath
+      const modelChanged = usableSelection(selection)
+        && typeof entry.model === 'string' && entry.model !== selection.model
+      if (path !== null) {
+        const target = this.resolveFor(currentSelection, path)
+        if (target !== entry.profile || modelChanged || entry.workspace !== path) {
+          const chosen = state.profiles[target] || state.profiles[state.defaultProfile]
+          return chosen ? (effectiveProfile(state, chosen.id) || chosen) : null
+        }
+      } else if (modelChanged) {
+        const target = this.resolveFor(currentSelection, null)
+        const chosen = state.profiles[target] || state.profiles[state.defaultProfile]
+        return chosen ? (effectiveProfile(state, chosen.id) || chosen) : null
+      }
+    }
+    if (isObject(entry) && typeof entry.profile === 'string' && state.profiles[entry.profile]) {
+      return effectiveProfile(state, entry.profile) || state.profiles[entry.profile]
+    }
+    const livePath = this.workspacePathForSync(sessionId, session)
+    const savedPath = isObject(entry) && typeof entry.workspace === 'string' && entry.workspace.length > 0 ? entry.workspace : null
+    const id = this.resolveFor(currentSelection, livePath || savedPath)
+    return effectiveProfile(state, id)
+      || effectiveProfile(state, state.defaultProfile)
+      || state.profiles[state.defaultProfile]
+  }
+
+  /** Read-only effective profile lookup by id for persistence-failure fallbacks. */
+  profileForIdSync(profileId) {
+    const state = this.state
+    if (!isObject(state) || typeof profileId !== 'string') return null
+    return effectiveProfile(state, profileId) || state.profiles[profileId] || null
+  }
+
+  /**
+   * Read-only effective profile for a session, used when a persistence failure
+   * (for example a busy state lock) prevents pinning. A session without a
+   * recorded pin resolves through the normal binding rules; a recorded pin
+   * keeps following its profile id.
+   */
+  profileForSessionReadonly(sessionId, selection) {
+    const state = this.state
+    if (!isObject(state) || typeof sessionId !== 'string' || sessionId.length === 0) return null
+    const entry = state.sessions[sessionId]
+    if (isObject(entry) && typeof entry.profile === 'string' && state.profiles[entry.profile]) {
+      return effectiveProfile(state, entry.profile) || state.profiles[entry.profile]
+    }
+    try {
+      return this.profileForSync(sessionId, selection)
+    } catch (error) { /* fallback resolution is best effort */ }
+    return null
   }
 
   /**
@@ -1725,7 +2324,36 @@ class Store {
     return this.mutate((state) => {
       const parent = state.sessions[parentSessionId]
       const parentProfile = isObject(parent) && typeof parent.profile === 'string' && state.profiles[parent.profile] ? parent.profile : null
-      const profileId = parentProfile || this.resolveFor(selection, livePath)
+      const profileId = parentProfile || this.resolveFor(selection, livePath, state)
+      if (!state.profiles[profileId]) return null
+      state.sessions[childSessionId] = {
+        profile: profileId,
+        mode: isObject(parent) && parent.mode === 'manual' ? 'manual' : 'auto',
+        provider: isObject(parent) && typeof parent.provider === 'string' ? parent.provider : (selection && typeof selection.provider === 'string' ? selection.provider : null),
+        model: isObject(parent) && typeof parent.model === 'string' ? parent.model : (selection && typeof selection.model === 'string' ? selection.model : null),
+        workspace: isObject(parent) && typeof parent.workspace === 'string' && parent.workspace.length > 0 ? parent.workspace : (livePath || null),
+        at: Date.now(),
+      }
+      trimSessions(state)
+      return effectiveProfile(state, profileId) || state.profiles[profileId]
+    })
+  }
+
+  /** Retry a pending fork/subagent inheritance only if nobody has recorded a pin yet. */
+  async inheritSessionIfUnpinned(childSessionId, parentSessionId) {
+    if (typeof childSessionId !== 'string' || childSessionId.length === 0) return null
+    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0 || parentSessionId === childSessionId) return null
+    await this.ready()
+    const selection = usableSelection(selectionForSession(this.ctx, parentSessionId))
+    const livePath = await this.workspacePathFor(parentSessionId)
+    return this.mutate((state) => {
+      const existing = state.sessions[childSessionId]
+      if (isObject(existing) && typeof existing.profile === 'string' && state.profiles[existing.profile]) {
+        return effectiveProfile(state, existing.profile) || state.profiles[existing.profile]
+      }
+      const parent = state.sessions[parentSessionId]
+      const parentProfile = isObject(parent) && typeof parent.profile === 'string' && state.profiles[parent.profile] ? parent.profile : null
+      const profileId = parentProfile || this.resolveFor(selection, livePath, state)
       if (!state.profiles[profileId]) return null
       state.sessions[childSessionId] = {
         profile: profileId,
@@ -1784,7 +2412,7 @@ class Store {
       // the session to the default profile (and erasing its workspace).
       const path = livePath || (typeof current.workspace === 'string' && current.workspace.length > 0 ? current.workspace : null)
       const currentSelection = usableSelection(selection) || storedSelection(current) || initialSelection
-      const profileId = this.resolveFor(currentSelection, path)
+      const profileId = this.resolveFor(currentSelection, path, state)
       const chosen = state.profiles[profileId] || state.profiles[state.defaultProfile]
       state.sessions[sessionId] = {
         profile: chosen.id,
@@ -1814,7 +2442,7 @@ class Store {
       const currentSelection = usableSelection(selection) || storedSelection(current) || initialSelection
       const profileId = isObject(current) && typeof current.profile === 'string' && current.profile !== 'auto' && state.profiles[current.profile]
         ? current.profile
-        : this.resolveFor(currentSelection, path)
+        : this.resolveFor(currentSelection, path, state)
       const chosen = state.profiles[profileId] || state.profiles[state.defaultProfile]
       state.sessions[sessionId] = {
         profile: chosen.id,
@@ -1836,11 +2464,21 @@ function createCaptureStore(ctx) {
   // kept: the panel can only show the last step, and a recent-steps history was
   // never read by any endpoint.
   const staged = new Map()
+  // Candidate captures from system-prompt/assemble. A candidate replaces the
+  // confirmed capture only when the step actually reaches request admission
+  // (host session/event step/start); a rejected or failed step drops it.
+  const pending = new Map()
+  // Message rows returned by the latest pre-step decision, held until admission.
+  const pendingMessages = new Map()
+  // Sessions whose pre-step stepped forward without an assembled candidate
+  // (for example the candidate was evicted). Post-start session appends for
+  // that step must not be merged into the previous admitted capture.
+  const ignoreObservation = new Set()
   // Materialized (or disk-loaded) captures, insertion order is LRU order.
   const built = new Map()
   const messagesBySession = new Map()
   // Direct session event injections observed while a pre-step decision is
-  // still pending; stageMessages merges them instead of dropping them with the
+  // still pending; commitStep merges them instead of dropping them with the
   // previous step's rows.
   const observedDuringStep = new Map()
   const skillsBySession = new Map()
@@ -2001,8 +2639,8 @@ function createCaptureStore(ctx) {
     const info = { system: null, tools: null, messages: null, window: null }
     try {
       const projections = ctx.get('sessionProjections')
-      if (session && projections && typeof projections.snapshot === 'function') {
-        const cut = projections.snapshot(session, ['contextBreakdown'])
+      if (session && projections && typeof projections.getProjections === 'function') {
+        const cut = projections.getProjections(session, ['contextBreakdown'])
         const raw = cut && cut.values ? cut.values.contextBreakdown : null
         if (raw) {
           const system = Math.max(0, Math.round(Number(raw.systemTokens) || 0))
@@ -2044,12 +2682,17 @@ function createCaptureStore(ctx) {
     return list
   }
 
-  const rowOf = (source, channel, appliedByName, variables, ownerId) => {
+  const rowOf = (source, channel, appliedByName, variables, ownerId, channelConfig) => {
     const name = String(source && source.name ? source.name : '')
     const sourceText = interpolate(source && typeof source.text === 'string' ? source.text : '', variables)
     const applied = appliedByName.get(name)
-    const on = applied !== undefined
-    const effective = on ? interpolate(typeof applied.text === 'string' ? applied.text : '', variables) : sourceText
+    const appliedText = applied !== undefined
+      ? (applied.interpolate === false
+        ? (typeof applied.text === 'string' ? applied.text : '')
+        : interpolate(typeof applied.text === 'string' ? applied.text : '', variables))
+      : sourceText
+    const on = applied !== undefined && (channelAllows(channelConfig, name) || appliedText.length > 0)
+    const effective = on ? appliedText : sourceText
     const origin = resolveSource(channel, name, ownerId)
     return {
       name,
@@ -2061,7 +2704,7 @@ function createCaptureStore(ctx) {
       on,
       present: true,
       blocked: !on,
-      overridden: applied !== undefined && applied.text !== source.text,
+      overridden: on && applied !== undefined && applied.text !== source.text,
       text: clampText(effective),
       source: clampText(sourceText),
     }
@@ -2077,8 +2720,21 @@ function createCaptureStore(ctx) {
     const ptc = (pristine.sections || []).some((section) => section && section.name === 'tools:sdk')
     const appliedSections = new Map((applied.sections || []).map((section) => [section.name, section]))
     const appliedContexts = new Map((applied.contexts || []).map((context) => [context.name, context]))
-    const sections = (pristine.sections || []).filter(isObject).map((section) => rowOf(section, 'sections', appliedSections, variables, ownerId))
-    const contexts = (pristine.contexts || []).filter(isObject).map((context) => rowOf(context, 'contexts', appliedContexts, variables, ownerId))
+    const appliedComplete = (applied.sections || []).find((section) => isObject(section) && section.complete === true) || null
+    const pristineSections = (pristine.sections || []).filter(isObject)
+    // A complete prompt section suppresses every other section in the host;
+    // list only that effective section in the session capture.
+    const sectionSources = appliedComplete === null ? pristineSections : pristineSections.filter((section) => section.name === appliedComplete.name)
+    const sections = sectionSources.map((section) => rowOf(section, 'sections', appliedSections, variables, ownerId, profile.sections))
+    // A complete section shadow carries the edited text in the assembly
+    // already, so restore the original source and rewrite flag here.
+    for (const row of sections) {
+      if (!(entry.sectionOriginals instanceof Map) || !entry.sectionOriginals.has(row.name)) continue
+      const original = interpolate(entry.sectionOriginals.get(row.name), variables)
+      row.source = clampText(original)
+      if (row.on && row.text !== row.source) row.overridden = true
+    }
+    const contexts = (pristine.contexts || []).filter(isObject).map((context) => rowOf(context, 'contexts', appliedContexts, variables, ownerId, profile.contexts))
     // A scoped shadow makes the assembly already carry the replacement, so the
     // pristine/applied comparison can no longer see the edit.
     for (const row of contexts) {
@@ -2098,27 +2754,52 @@ function createCaptureStore(ctx) {
     for (const section of applied.sections || []) {
       if (!isObject(section)) continue
       if (sections.some((row) => row.name === section.name)) continue
-      const text = interpolate(typeof section.text === 'string' ? section.text : '', variables)
+      const text = section.interpolate === false
+        ? (typeof section.text === 'string' ? section.text : '')
+        : interpolate(typeof section.text === 'string' ? section.text : '', variables)
       const origin = resolveSource('sections', section.name, ownerId)
       sections.push({ name: section.name, channel: 'sections', group: groupOf('sections', section.name), origin: origin.origin, provider: origin.provider, chars: text.length, on: true, present: true, blocked: false, overridden: true, text: clampText(text), source: '' })
     }
     const toolMap = new Map()
-    let visibleTools = null
     const stepDefinitions = Array.isArray(entry.toolDefinitions) ? entry.toolDefinitions : null
-    if (stepDefinitions !== null) {
-      visibleTools = new Set(stepDefinitions.map((tool) => String(tool && tool.name ? tool.name : '')))
-    }
     for (const tool of listToolSchemas(ctx.tools, undefined)) toolMap.set(tool.name, tool)
     // The agent view decides whether a row is actually present. Inspect the
     // registered definitions rather than the step's selection: a capture is
     // materialized after the step, when that selection may already be closed.
     const scopedTools = listToolSchemas(ctx.tools, entry.scope)
-    if (visibleTools === null) visibleTools = new Set(scopedTools.map((tool) => String(tool && tool.name ? tool.name : '')))
+    // A tool added to an included registry after the profile was applied must
+    // still count as present; keep the earlier snapshot as a fallback for
+    // preset-scoped entries that are no longer registered.
+    const visibleTools = new Set()
+    for (const tool of stepDefinitions || []) visibleTools.add(String(tool && tool.name ? tool.name : ''))
+    for (const tool of scopedTools) visibleTools.add(String(tool && tool.name ? tool.name : ''))
     for (const tool of scopedTools) toolMap.set(tool.name, tool)
     // Preset-scoped tools may no longer be registered when the capture is
     // materialized; the step-time definitions keep the row and its text.
     for (const tool of stepDefinitions || []) {
       if (tool && typeof tool.name === 'string' && !toolMap.has(tool.name)) toolMap.set(tool.name, tool)
+    }
+    // A PTC SDK binding can be registered for this step and disappear before
+    // the capture is materialized. Its step-time definition snapshot (and a
+    // minimal synthesized row as last resort) keeps it visible in the capture.
+    const sdkNames = !ptc
+      ? null
+      : entry.sdkSnapshotTaken === true
+        ? (entry.sdkNames instanceof Set ? entry.sdkNames : null)
+        : visibleServiceToolNames(ctx.tools, entry.scope)
+    if (sdkNames instanceof Set) {
+      for (const definition of Array.isArray(entry.sdkDefinitions) ? entry.sdkDefinitions : []) {
+        const name = String(isObject(definition) && definition.name ? definition.name : '')
+        if (name.length === 0 || name === 'run_code' || !sdkNames.has(name)) continue
+        // A same-name binding may have been replaced after the step; the
+        // step-time definition is what the program actually saw.
+        toolMap.set(name, definition)
+      }
+      for (const rawName of sdkNames) {
+        const name = String(rawName || '')
+        if (name.length === 0 || toolMap.has(name)) continue
+        toolMap.set(name, { name, description: '', parameters: { type: 'object' } })
+      }
     }
     const tools = []
     // The step's admitted set is what the model could actually call; without it
@@ -2128,14 +2809,45 @@ function createCaptureStore(ctx) {
       const name = String(tool && tool.name ? tool.name : '')
       const text = JSON.stringify(tool)
       const origin = resolveSource('tools', name, ownerId)
-      const blocked = entry.denied instanceof Set && entry.denied.has(name)
+      const isDenied = entry.denied instanceof Set && entry.denied.has(name)
       // present = registered for this agent; on = actually included this step.
       // A global-only or conditionally unavailable tool is present=false or
       // admitted=false, which the session view reports as "not included"
       // instead of a failed toggle.
-      const present = visibleTools !== null ? (visibleTools.has(name) || blocked) : true
-      const on = present && !blocked && (admitted === null || admitted.has(name))
-      tools.push({ name, channel: 'tools', group: groupOf('tools', name), origin: origin.origin, provider: origin.provider, chars: text.length, on, present, blocked, overridden: false, sent: !ptc, text: clampText(text), source: clampText(text) })
+      const present = visibleTools.has(name) || isDenied || (ptc && sdkNames !== null && sdkNames.has(name))
+      let on = false
+      let blocked = false
+      let ineffective = false
+      let sent = false
+      let sdk = false
+      if (!ptc) {
+        const schemaVisible = admitted === null ? null : admitted.has(name)
+        ineffective = isDenied && schemaVisible === true
+        blocked = isDenied && !ineffective
+        on = present && !blocked && (admitted === null || admitted.has(name))
+        sent = true
+      } else if (name === 'run_code') {
+        const admittedDirect = admitted === null ? present : admitted.has(name)
+        ineffective = isDenied && admittedDirect
+        blocked = isDenied && !admittedDirect
+        on = present && admittedDirect && !blocked
+        sent = admittedDirect
+      } else {
+        const authoritative = sdkNames !== null
+        const fallbackDeclared = admitted !== null && [...admitted].some((item) => item !== 'run_code')
+        const inSdk = authoritative
+          ? sdkNames.has(name)
+          : fallbackDeclared
+            ? (admitted.has(name) && !isDenied)
+            : (visibleTools.has(name) && !isDenied)
+        const declaredDirect = admitted !== null && admitted.has(name)
+        sent = declaredDirect
+        sdk = inSdk && !declaredDirect
+        ineffective = isDenied && (declaredDirect || sdk)
+        blocked = isDenied && !ineffective
+        on = (declaredDirect || sdk) && !blocked
+      }
+      tools.push({ name, channel: 'tools', group: groupOf('tools', name), origin: origin.origin, provider: origin.provider, chars: text.length, on, present, blocked, sdk, sent, ineffective, overridden: false, text: clampText(text), source: clampText(text) })
     }
     const skills = (skillList || []).map((skill) => {
       const name = String(skill.name || '')
@@ -2195,22 +2907,47 @@ function createCaptureStore(ctx) {
     if (!entry) return built.get(sessionId) || null
     if (entry.capture !== null) return entry.capture
     if (entry.building !== null) return entry.building
-    entry.building = (async () => {
-      const skillList = await skillSummaries(entry.agent, sessionId)
-      const capture = build(entry, skillList)
-      entry.capture = capture
-      entry.building = null
-      built.delete(sessionId)
-      built.set(sessionId, capture)
-      trimBuilt()
-      bump()
-      schedulePersist()
-      return capture
-    })().catch((error) => {
+    const attempt = (async () => {
+      let current = entry
+      let skillList = await skillSummaries(current.agent, sessionId)
+      // A newer admitted step may land while skills.list() is awaited. Never
+      // publish this stale capture over the newer stage; rebuild against the
+      // current staged entry instead.
+      while (true) {
+        const latest = staged.get(sessionId)
+        if (latest !== current) {
+          current.building = null
+          if (!latest) return built.get(sessionId) || null
+          if (latest.capture !== null) return latest.capture
+          if (latest.building !== null) return latest.building
+          current = latest
+          skillList = await skillSummaries(current.agent, sessionId)
+          continue
+        }
+        const capture = build(current, skillList)
+        current.capture = capture
+        current.building = null
+        built.delete(sessionId)
+        built.set(sessionId, capture)
+        trimBuilt()
+        bump()
+        schedulePersist()
+        return capture
+      }
+    })()
+    entry.building = attempt
+    return attempt.catch((error) => {
       entry.building = null
       throw error
     })
-    return entry.building
+  }
+
+  const readSessionCapture = async (sessionId) => {
+    const sessionCapture = typeof sessionId === 'string' && sessionId.length > 0 ? await materialize(sessionId) : null
+    if (sessionCapture !== null) return sessionCapture
+    if (globalCapture !== null) return globalCapture
+    const newest = Array.from(built.values()).pop()
+    return newest || null
   }
 
   const truncate = (capture, caps) => {
@@ -2367,6 +3104,7 @@ function createCaptureStore(ctx) {
             } catch (error) { /* layer is optional */ }
             try {
               for (const entry of layer.contexts && typeof layer.contexts.values === 'function' ? layer.contexts.values() : []) {
+                if (isObject(entry) && entry[SHADOW_MARK] === true) continue
                 addSource(target, 'contexts', String(entry && entry.name ? entry.name : ''), ownerId, skipExisting)
               }
             } catch (error) { /* layer is optional */ }
@@ -2386,10 +3124,15 @@ function createCaptureStore(ctx) {
         const layerSet = ctx.tools && ctx.tools.layers
         if (isObject(layerSet)) {
           const collectTools = (layer, target, ownerId, skipExisting) => {
-            if (!isObject(layer) || !isObject(layer.tools) || typeof layer.tools.entries !== 'function' || !isObject(target)) return
-            try {
-              for (const [name] of layer.tools.entries()) addSource(target, 'tools', name, ownerId, skipExisting)
-            } catch (error) { /* layer is optional */ }
+            if (!isObject(layer) || !isObject(target)) return
+            if (isObject(layer.tools) && typeof layer.tools.entries === 'function') {
+              try {
+                for (const [name] of layer.tools.entries()) addSource(target, 'tools', name, ownerId, skipExisting)
+              } catch (error) { /* layer is optional */ }
+            }
+            for (const definition of includedToolDefinitions(layer, undefined)) {
+              if (isObject(definition) && typeof definition.name === 'string') addSource(target, 'tools', definition.name, ownerId, skipExisting)
+            }
           }
           collectTools(layerSet.global, nextGlobalSources, null, false)
           if (layerSet.scoped && typeof layerSet.scoped.entries === 'function') {
@@ -2443,15 +3186,56 @@ function createCaptureStore(ctx) {
         const provider = origin.origin === 'preset' ? origin.provider : (skill && skill.provider ? skill.provider : 'skill catalog')
         return { name, channel: 'skills', group: 'skills', origin: origin.origin, provider, chars: text.length, on: true, overridden: false, text: clampText(text), source: clampText(text) }
       }
-      const mergeAssembly = (assembly, ownerId) => {
+      const scopeShadowKeys = (scope) => {
+        const keys = new Set()
+        try {
+          const systemPrompt = ctx.systemPrompt
+          if (!isObject(systemPrompt)) return keys
+          const layers = systemPrompt.layers
+          const inspectSections = (layer) => {
+            const sections = isObject(layer) ? layer.sections : null
+            if (!isObject(sections) || typeof sections.values !== 'function') return
+            try {
+              for (const registrations of sections.values()) {
+                if (!Array.isArray(registrations)) continue
+                for (const registration of registrations) {
+                  const definition = isObject(registration) && isObject(registration.definition) ? registration.definition : null
+                  if (definition && definition[SHADOW_MARK] === true && typeof definition.name === 'string') {
+                    keys.add('sections:' + definition.name)
+                  }
+                }
+              }
+            } catch (error) { /* layer is optional */ }
+          }
+          if (scope === undefined) return keys
+          if (typeof layers.chainLayers === 'function') {
+            for (const layer of layers.chainLayers(scope) || []) inspectSections(layer)
+          } else if (isObject(layers.scoped) && typeof layers.scoped.get === 'function') {
+            inspectSections(layers.scoped.get(scope))
+          }
+          if (isObject(layers) && typeof layers.merge === 'function') {
+            const contexts = layers.merge(scope, (layer) => layer.contexts)
+            if (contexts && typeof contexts.entries === 'function') {
+              for (const [name, entry] of contexts) {
+                if (isObject(entry) && entry[SHADOW_MARK] === true) keys.add('contexts:' + name)
+              }
+            }
+          }
+        } catch (error) { /* layer inspection is optional */ }
+        return keys
+      }
+      const mergeAssembly = (assembly, ownerId, scope) => {
         if (!isObject(assembly)) return
         const variables = isObject(assembly.variables) ? assembly.variables : {}
+        const shadows = scopeShadowKeys(scope)
         for (const section of assembly.sections || []) {
           if (!isObject(section) || typeof section.name !== 'string') continue
+          if (shadows.has('sections:' + section.name)) continue
           put(sectionMap, sectionRow(section, variables, undefined, ownerId))
         }
         for (const entry of assembly.contexts || []) {
           if (!isObject(entry) || typeof entry.name !== 'string') continue
+          if (shadows.has('contexts:' + entry.name)) continue
           put(contextMap, contextRow(entry, variables, undefined, ownerId))
         }
         for (const tool of assembly.tools || []) {
@@ -2493,30 +3277,36 @@ function createCaptureStore(ctx) {
         if (!isObject(layer)) return
         try {
           for (const section of layerSectionDefinitions(layer)) {
-            if (!isObject(section) || typeof section.name !== 'string' || sectionMap.has(section.name)) continue
+            if (!isObject(section) || typeof section.name !== 'string') continue
             put(sectionMap, sectionRow(section, {}, scope, ownerId))
           }
         } catch (error) { /* layer is optional */ }
         try {
           for (const entry of layer.contexts && typeof layer.contexts.values === 'function' ? layer.contexts.values() : []) {
-            if (!isObject(entry) || typeof entry.name !== 'string' || contextMap.has(entry.name)) continue
+            if (!isObject(entry) || typeof entry.name !== 'string' || entry[SHADOW_MARK] === true) continue
             put(contextMap, contextRow(entry, {}, scope, ownerId))
           }
         } catch (error) { /* layer is optional */ }
       }
       const mergeToolLayer = (layer, ownerId) => {
-        if (!isObject(layer) || !isObject(layer.tools)) return
-        try {
-          for (const [name, registration] of layer.tools.entries()) {
-            const definition = layerToolDefinition(registration)
-            if (!isObject(definition)) continue
-            put(toolMap, toolRow({ name: definition.name || name, description: definition.description, parameters: definition.parameters }, ownerId))
-          }
-        } catch (error) { /* layer is optional */ }
+        if (!isObject(layer)) return
+        if (isObject(layer.tools)) {
+          try {
+            for (const [name, definition] of layer.tools.entries()) {
+              if (!isObject(definition)) continue
+              const schema = modelToolSchema({ ...definition, name: definition.name || name })
+              if (schema !== null) put(toolMap, toolRow(schema, ownerId))
+            }
+          } catch (error) { /* layer is optional */ }
+        }
+        for (const definition of includedToolDefinitions(layer, undefined)) {
+          const schema = modelToolSchema(definition)
+          if (schema !== null) put(toolMap, toolRow(schema, ownerId))
+        }
       }
 
       // Global layer first; later non-empty scoped rows win the same name.
-      try { mergeAssembly(await ctx.systemPrompt.assemble({}), null) } catch (error) { /* global assembly is optional */ }
+      try { mergeAssembly(await ctx.systemPrompt.assemble({}), null, undefined) } catch (error) { /* global assembly is optional */ }
       mergeTools(undefined, null)
       await mergeSkills({}, null)
       const baseSkillNames = new Set(skillMap.keys())
@@ -2542,7 +3332,7 @@ function createCaptureStore(ctx) {
       const cwds = new Set()
       for (const agent of liveAgents) {
         const ownerId = agentPresetById.get(agent) || null
-        try { mergeAssembly(await ctx.systemPrompt.assemble({ scope: agent }), ownerId) } catch (error) { /* one scope may fail */ }
+        try { mergeAssembly(await ctx.systemPrompt.assemble({ scope: agent }), ownerId, agent) } catch (error) { /* one scope may fail */ }
         mergeTools(agent, ownerId)
         const header = agent && agent.session && agent.session.header ? agent.session.header : null
         const cwd = header && typeof header.cwd === 'string' ? header.cwd : undefined
@@ -2686,24 +3476,53 @@ function createCaptureStore(ctx) {
     }
   }
 
+  const scheduleInventoryFor = (rows) => {
+    // A new injection kind should show up in the global entries page without
+    // waiting for the panel's 30s TTL. Coalesce bursts into one scan.
+    const known = new Set((globalCapture && Array.isArray(globalCapture.messages) ? globalCapture.messages : []).map((row) => row && row.name))
+    if (inventoryTimer === null && rows.some((row) => isObject(row) && !known.has(row.name))) {
+      inventoryTimer = setTimeout(() => {
+        inventoryTimer = null
+        void rescan().catch((error) => console.warn('[context-presets] inventory refresh failed', error))
+      }, 1200)
+    }
+  }
+
   return {
     /** Stage one assembled step. Cheap: no measurement, no stringify, no I/O. */
-    stage(context, sessionId, profile, pristine, applied, denied, contextOriginals, toolDefinitions) {
+    stage(context, sessionId, profile, pristine, applied, denied, contextOriginals, toolDefinitions, sectionOriginals) {
       const agent = context.agent
       const admitted = admittedToolNames(context)
-      staged.delete(sessionId)
-      staged.set(sessionId, {
+      const ptc = (pristine.sections || []).some((section) => isObject(section) && section.name === 'tools:sdk')
+      // PTC bindings are pinned by the step's ToolStep. Snapshot the visible
+      // SDK names now, while that step is current; materializing later (after
+      // another preset or model switch) must not rewrite this capture.
+      const pinnedSdkSchemas = ptc ? pinnedPtcStepDefinitions(ctx.tools, context.scope, context.toolStep) : null
+      const liveSdkSchemas = pinnedSdkSchemas instanceof Map
+        ? pinnedSdkSchemas
+        : (ptc ? visibleServiceToolDefinitions(ctx.tools, context.scope) : null)
+      const liveSdkNames = liveSdkSchemas instanceof Map
+        ? new Set(liveSdkSchemas.keys())
+        : (ptc ? visibleServiceToolNames(ctx.tools, context.scope) : null)
+      const sdkNames = liveSdkNames instanceof Set ? new Set(liveSdkNames) : null
+      const sdkDefinitions = liveSdkSchemas instanceof Map ? Array.from(liveSdkSchemas.values()) : null
+      const sdkSnapshotTaken = ptc
+      pending.delete(sessionId)
+      pending.set(sessionId, {
         sessionId,
         agent,
         session: agent && agent.session ? agent.session : null,
         scope: context.scope,
-        toolSet: context.toolSet,
         admitted,
+        sdkNames,
+        sdkDefinitions,
+        sdkSnapshotTaken,
         profile,
         pristine,
         applied,
         denied: denied instanceof Set ? new Set(denied) : null,
         contextOriginals: contextOriginals instanceof Map ? new Map(contextOriginals) : null,
+        sectionOriginals: sectionOriginals instanceof Map ? new Map(sectionOriginals) : null,
         toolDefinitions: Array.isArray(toolDefinitions) ? toolDefinitions : null,
         modelSelection: isObject(context.modelSelection) ? context.modelSelection : null,
         presetId: presetForAgent(agent),
@@ -2712,41 +3531,69 @@ function createCaptureStore(ctx) {
         capture: null,
         building: null,
       })
-      while (staged.size > MAX_STAGED) staged.delete(staged.keys().next().value)
-      bump()
+      while (pending.size > MAX_STAGED) pending.delete(pending.keys().next().value)
     },
     beginStep(sessionId) {
       observedDuringStep.set(sessionId, [])
+      pendingMessages.delete(sessionId)
     },
-    stageMessages(sessionId, rows) {
+    prepareMessages(sessionId, rows) {
+      pendingMessages.set(sessionId, Array.isArray(rows) ? rows : [])
+    },
+    commitStep(sessionId) {
+      const candidate = pending.get(sessionId)
+      pending.delete(sessionId)
+      const list = pendingMessages.get(sessionId) || []
+      pendingMessages.delete(sessionId)
       const direct = observedDuringStep.get(sessionId)
       observedDuringStep.delete(sessionId)
-      const list = Array.isArray(rows) ? rows : []
       const merged = Array.isArray(direct) && direct.length > 0
-        ? [...direct.filter((row) => !list.some((item) => isObject(item) && item.name === row.name)), ...list]
+        ? [...direct.filter((row) => isObject(row) && !list.some((item) => isObject(item) && item.name === row.name)), ...list]
         : list
+      if (candidate === undefined) {
+        // No assembled candidate (assembly failed, was evicted, or a stale
+        // pre-step fired after abort): never mix this step's messages into the
+        // previous admitted capture.
+        ignoreObservation.add(sessionId)
+        return false
+      }
       messagesBySession.delete(sessionId)
       messagesBySession.set(sessionId, merged)
       while (messagesBySession.size > MAX_STAGED) messagesBySession.delete(messagesBySession.keys().next().value)
-      const entry = staged.get(sessionId)
-      if (entry) {
-        entry.messages = merged
-        entry.capture = null
-      }
+      candidate.messages = merged
+      candidate.capture = null
+      candidate.building = null
+      staged.delete(sessionId)
+      staged.set(sessionId, candidate)
+      while (staged.size > MAX_STAGED) staged.delete(staged.keys().next().value)
       bump()
-      // A new injection kind should show up in the global entries page without
-      // waiting for the panel's 30s TTL. Coalesce bursts into one scan.
-      const known = new Set((globalCapture && Array.isArray(globalCapture.messages) ? globalCapture.messages : []).map((row) => row && row.name))
-      if (inventoryTimer === null && merged.some((row) => row && !known.has(row.name))) {
-        inventoryTimer = setTimeout(() => {
-          inventoryTimer = null
-          void rescan().catch((error) => console.warn('[context-presets] inventory refresh failed', error))
-        }, 1200)
-      }
+      scheduleInventoryFor(merged)
+      return true
+    },
+    discardStep(sessionId) {
+      pending.delete(sessionId)
+      pendingMessages.delete(sessionId)
+      observedDuringStep.delete(sessionId)
+      ignoreObservation.delete(sessionId)
+    },
+    finishStep(sessionId) {
+      ignoreObservation.delete(sessionId)
     },
     presetOwnerOf,
+    /** Skill names the inventory has seen across live and persisted sessions. */
+    knownSkillNames() {
+      const names = new Set()
+      if (globalCapture && Array.isArray(globalCapture.skills)) {
+        for (const row of globalCapture.skills) if (isObject(row) && typeof row.name === 'string') names.add(row.name)
+      }
+      for (const capture of built.values()) {
+        for (const row of capture.skills || []) if (isObject(row) && typeof row.name === 'string') names.add(row.name)
+      }
+      return names
+    },
     /** Add a model-visible injection appended outside pre-step (developer tool notes, compaction checkpoints). */
     observeMessage(sessionId, message, owner) {
+      if (ignoreObservation.has(sessionId)) return false
       const row = messageRow(message, null, owner, null, false)
       if (row === null) return false
       // During a pending pre-step decision, keep direct appends in a per-step
@@ -2756,10 +3603,11 @@ function createCaptureStore(ctx) {
       if (direct !== undefined) {
         if (direct.some((item) => isObject(item) && item.name === row.name)) return false
         direct.push(row)
+        return true
       }
       const current = messagesBySession.get(sessionId) || []
-      if (direct === undefined && current.some((item) => isObject(item) && item.name === row.name)) return false
-      const next = current.some((item) => isObject(item) && item.name === row.name) ? current : current.concat([row])
+      if (current.some((item) => isObject(item) && item.name === row.name)) return false
+      const next = current.concat([row])
       messagesBySession.delete(sessionId)
       messagesBySession.set(sessionId, next)
       while (messagesBySession.size > MAX_STAGED) messagesBySession.delete(messagesBySession.keys().next().value)
@@ -2770,13 +3618,7 @@ function createCaptureStore(ctx) {
       }
       built.delete(sessionId)
       bump()
-      const known = new Set((globalCapture && Array.isArray(globalCapture.messages) ? globalCapture.messages : []).map((item) => item && item.name))
-      if (inventoryTimer === null && !known.has(row.name)) {
-        inventoryTimer = setTimeout(() => {
-          inventoryTimer = null
-          void rescan().catch((error) => console.warn('[context-presets] inventory refresh failed', error))
-        }, 1200)
-      }
+      scheduleInventoryFor([row])
       return true
     },
     materialize,
@@ -2800,11 +3642,25 @@ function createCaptureStore(ctx) {
       // A session capture is the most precise answer, but a session that has
       // never been materialized must still show the complete inventory rather
       // than an empty entries page.
-      const sessionCapture = typeof sessionId === 'string' && sessionId.length > 0 ? await materialize(sessionId) : null
-      if (sessionCapture !== null) return sessionCapture
-      if (globalCapture !== null) return globalCapture
-      const newest = Array.from(built.values()).pop()
-      return newest || null
+      return readSessionCapture(sessionId)
+    },
+    /**
+     * Capture plus the exact revision it belongs to. The latest-capture check
+     * and the revision read happen synchronously after the awaited
+     * materialization, so a step admitted meanwhile is rebuilt instead of
+     * returning the old capture under the new revision.
+     */
+    forSessionWithRevision: async (sessionId) => {
+      while (true) {
+        const capture = await readSessionCapture(sessionId)
+        const entry = staged.get(sessionId)
+        if (entry !== undefined && entry.capture === null) continue
+        const latest = entry !== undefined
+          ? entry.capture
+          : (built.get(sessionId) || (globalCapture !== null ? globalCapture : (Array.from(built.values()).pop() || null)))
+        if (latest !== capture) continue
+        return { capture, rev }
+      }
     },
     /** Flush the pending debounced capture so a clean shutdown keeps the last step. */
     dispose: async () => {
@@ -2837,6 +3693,8 @@ function publicCapture(capture, stale) {
     risk: entry.risk,
     overridden: entry.overridden,
     sent: entry.sent,
+    sdk: entry.sdk,
+    ineffective: entry.ineffective,
     step: entry.step,
     preview: String(entry.text || '').slice(0, 280),
   })
@@ -2863,21 +3721,6 @@ function publicCapture(capture, stale) {
 }
 
 // ---------------------------------------------------------------- RPC helpers
-async function readBody(req) {
-  const chunks = []
-  let received = 0
-  for await (const chunk of req) {
-    received += chunk.byteLength
-    if (received > MAX_BODY_BYTES) {
-      const error = new Error('rpc body too large')
-      error.code = 'RPC_BODY_TOO_LARGE'
-      throw error
-    }
-    chunks.push(chunk)
-  }
-  return Buffer.concat(chunks).toString('utf8')
-}
-
 const foldError = (error) => ({ ok: false, error: { code: 'context-presets/error', message: String(error && error.message ? error.message : error), details: {} } })
 
 const revisionOf = (store, captureStore) => store.revision() + ':' + captureStore.revision()
@@ -2915,29 +3758,38 @@ function profileIdOf(incoming) {
 }
 
 async function snapshot(store, captureStore, sessionId, ctx, clientSelection, view) {
+  // Resolve the workspace first, then fetch the capture together with the
+  // capture revision it belongs to, and finally take one synchronous state
+  // snapshot. A step admitted while workspace lookup is pending is therefore
+  // already part of the returned capture/revision pair.
+  const resolvedWorkspace = typeof sessionId === 'string' && sessionId.length > 0 ? await store.workspacePathFor(sessionId) : null
+  const sessionWithRev = view === 'chip'
+    ? { capture: null, rev: captureStore.revision() }
+    : await captureStore.forSessionWithRevision(sessionId)
+  const sessionCapture = sessionWithRev.capture
   const state = store.state
+  const stateRev = store.revision()
+  const captureRev = sessionWithRev.rev
   const session = typeof sessionId === 'string' && state.sessions[sessionId] ? state.sessions[sessionId] : null
   const pinned = isObject(session) && typeof session.profile === 'string' && isObject(state.profiles[session.profile])
-  const sessionCapture = view === 'chip' ? null : await captureStore.forSession(sessionId)
   const liveSelection = usableSelection(clientSelection) || (typeof sessionId === 'string' ? selectionForSession(ctx, sessionId) : null)
   const captureSelection = sessionCapture && sessionCapture.sessionId === sessionId && typeof sessionCapture.model === 'string' ? { model: sessionCapture.model } : null
   const selection = liveSelection || captureSelection || storedSelection(session)
   const storedWorkspace = session && typeof session.workspace === 'string' && session.workspace.length > 0 ? session.workspace : null
-  const resolvedWorkspace = typeof sessionId === 'string' && sessionId.length > 0 ? await store.workspacePathFor(sessionId) : null
   const workspacePath = resolvedWorkspace || storedWorkspace
-  const matched = store.bindingFor(selection, workspacePath)
+  const matched = store.bindingFor(selection, workspacePath, state)
   const matchedWorkspace = matched && typeof matched.workspace === 'string' ? matched.workspace : ''
   const workspaceBinding = matched && matchedWorkspace.length > 0 && state.profiles[matched.profile] ? matched.profile : null
   const manualProfile = isObject(session) && session.mode === 'manual' && state.profiles[session.profile] ? session.profile : null
   const base = {
     ok: true,
-    rev: revisionOf(store, captureStore),
+    rev: stateRev + ':' + captureRev,
     defaultProfile: state.defaultProfile,
     session: typeof sessionId === 'string' ? sessionId : null,
     sessionProfile: pinned ? session.profile : 'auto',
     sessionMode: session ? (session.mode || 'auto') : 'auto',
     sessionPinned: pinned,
-    resolved: manualProfile || store.resolveFor(selection, workspacePath),
+    resolved: manualProfile || store.resolveFor(selection, workspacePath, state),
     currentModel: selection && typeof selection.model === 'string' ? selection.model : null,
     workspace: workspacePath,
     workspaceBinding,
@@ -2956,6 +3808,7 @@ async function snapshot(store, captureStore, sessionId, ctx, clientSelection, vi
     ...base,
     profiles: Object.values(state.profiles).map((profile) => effectiveProfile(state, profile.id)).filter(isObject),
     bindings: state.bindings.map((binding, index) => ({ ...binding, invalid: bindingShadowed(state.bindings, index) })),
+    bindingsRev: bindingsDigest(state.bindings),
     workspaces: listWorkspaces(ctx),
     stale: captureStore.isStale(sessionCapture),
     scanning: captureStore.scanning(),
@@ -3065,14 +3918,29 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
         // throw midway would otherwise leave unpersisted edits in memory.
         const normalized = incoming.map((raw) => {
           const id = profileIdOf(raw)
+          validateSubmittedProfile(raw)
           return normalizeProfile({ ...raw, id }, id)
         })
+        // Resolve session workspaces before taking the write lock. Any session
+        // added meanwhile falls back to the sync workspace lookup inside the
+        // mutation, so the binding edit, profile edit, and auto-session repin
+        // all land in the same candidate state and the same atomic write.
+        const rebindPaths = hasBindingEdit ? await store.autoSessionPaths() : null
+        let acceptedBindingsRev = null
         await store.mutate((state) => {
           const ids = new Set(Object.keys(state.profiles))
           for (const profile of normalized) ids.add(profile.id)
           if (ids.size > MAX_PROFILES) throw new Error('too many profiles')
           const idList = Array.from(ids)
           for (const id of createIds) if (state.profiles[id]) throw new Error('profile already exists: ' + id)
+          // Binding submissions carry the revision of the table they were
+          // edited from. Two panels editing the same table cannot silently
+          // overwrite each other with whole-table replacements.
+          if (hasBindingEdit) {
+            const baseRev = typeof body.bindingsBaseRev === 'string' ? body.bindingsBaseRev : ''
+            if (baseRev.length === 0) throw new Error('bindings baseline is required; reload the panel before editing bindings')
+            if (baseRev !== bindingsDigest(state.bindings)) throw new Error('bindings changed on the server since they were loaded; discard the binding draft, then reapply your edits')
+          }
           // Validate the binding table before mutating any profile: a throw
           // after state.profiles was written would leave unpersisted edits in
           // memory, and a later refresh with the same file stamp would keep
@@ -3110,7 +3978,7 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
           for (const profile of ordered) {
             const parentId = parentForSubmission(state, profile, idList)
             if (parentId !== null) {
-              state.profiles[profile.id] = normalizeBranchProfile(state, profile, parentId)
+              state.profiles[profile.id] = normalizeBranchProfile(state, profile, parentId, true)
             } else {
               delete profile.own
               profile.parentId = null
@@ -3120,23 +3988,32 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
           // A parent edit changes every descendant's effective config. Rewrite
           // the stored deltas now so a later parent toggle cannot resurrect an
           // ownership the branch already lost.
-          for (const profile of ordered) renormalizeDescendants(state, profile.id)
-          if (nextBindings !== null) state.bindings = nextBindings
+          for (const profile of ordered) renormalizeDescendants(state, profile.id, true)
+          validateMergedProfiles(state)
+          if (nextBindings !== null) {
+            state.bindings = nextBindings
+            acceptedBindingsRev = bindingsDigest(state.bindings)
+            // A binding edit must reach sessions that were pinned under the old
+            // table; otherwise a newly added workspace binding only applies to
+            // future sessions and looks broken. Fold this into the same
+            // atomic write so a second mutation cannot fail after the first
+            // already committed.
+            store.rebindSessionsInState(state, rebindPaths)
+          }
           trimSessions(state)
         })
-        // A binding edit must reach sessions that were pinned under the old
-        // table; otherwise a newly added workspace binding only applies to
-        // future sessions and looks broken.
-        if (hasBindingEdit) await store.rebindAutoSessions()
         // Resolve every live agent now. agent/pre-step runs after tools.resolve,
         // so waiting for it would leave the next step's prompt and tool list on
         // different presets.
         await refreshLive()
-        return snapshot(store, captureStore, sessionId, ctx, null, view)
+        const result = await snapshot(store, captureStore, sessionId, ctx, null, view)
+        if (acceptedBindingsRev !== null) result.bindingsAcceptedRev = acceptedBindingsRev
+        return result
       }
       case 'save-profile': {
         const incoming = body.profile
         const id = profileIdOf(incoming)
+        validateSubmittedProfile(incoming)
         const createOnly = body.createOnly === true
         await store.mutate((state) => {
           if (createOnly && state.profiles[id]) throw new Error('profile already exists: ' + id)
@@ -3146,13 +4023,14 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
           const profile = normalizeProfile({ ...incoming, id }, id)
           const parentId = parentForSubmission(state, profile, Array.from(ids))
           if (parentId !== null) {
-            state.profiles[id] = normalizeBranchProfile(state, profile, parentId)
+            state.profiles[id] = normalizeBranchProfile(state, profile, parentId, true)
           } else {
             delete profile.own
             profile.parentId = null
             state.profiles[id] = profile
           }
-          renormalizeDescendants(state, id)
+          renormalizeDescendants(state, id, true)
+          validateMergedProfiles(state)
         })
         await refreshLive()
         return snapshot(store, captureStore, sessionId, ctx, null, view)
@@ -3207,8 +4085,8 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
         }
         const workspacePath = await store.workspacePathFor(sessionId)
           || (isObject(existing) && typeof existing.workspace === 'string' ? existing.workspace : null)
-        const autoId = profile === 'auto' ? store.resolveFor(selection, workspacePath) : null
         await store.mutate((state) => {
+          const autoId = profile === 'auto' ? store.resolveFor(selection, workspacePath, state) : null
           const id = profile === 'auto' ? autoId : profile
           const chosen = state.profiles[id] || state.profiles[state.defaultProfile]
           state.sessions[sessionId] = {
@@ -3256,10 +4134,19 @@ export function apply(ctx) {
     return isObject(session) && typeof session.profile === 'string' && isObject(store.state.profiles[session.profile])
   }
 
+  // A cached pinned flag can outlive the persisted session entry when the
+  // target profile is deleted or the session is evicted. Never let it suppress
+  // a later pin of a still-human session.
+  const syncPinnedFlag = (entry, sessionId) => {
+    if (!isObject(entry) || entry.pinned !== true) return
+    if (!isPinned(sessionId)) entry.pinned = false
+  }
+
   // The waterfall runs for every assembly; only real agent steps are captured
   // and transformed. Diagnostics (no agent) are left untouched.
   ctx.on('system-prompt/assemble', async (assembly, context, next) => {
     const resolved = await next()
+    let sessionId = null
     try {
       if (!isObject(context) || !context.agent || !context.agent.session) return resolved
       // A fresh subagent keeps the composition the delegation service built, but
@@ -3269,27 +4156,43 @@ export function apply(ctx) {
       const header = context.agent.session.header
       if (isObject(header) && header.origin === 'subagent' && subagentParentOf(context.agent.session) === null) return resolved
       await store.ready()
-      const sessionId = String(context.agent.session.id || 'unknown')
+      sessionId = String(context.agent.session.id || 'unknown')
       const entry = live.get(sessionId)
+      syncPinnedFlag(entry, sessionId)
+      if (entry && entry.pendingInherit !== null) await retryPendingInheritance(entry, sessionId)
       // Scan the event log only until the session is known to be pinned. After
       // the first human message this check is O(1) instead of O(history).
       if (entry === undefined || entry.pinned !== true) {
         if (hasHumanHistory(context.agent.session)) {
-          await store.pin(sessionId, context.modelSelection, context.agent.session)
-          if (entry) entry.pinned = true
+          if (!entry || entry.pendingInherit === null) {
+            await tryPinHumanSession(entry, sessionId, context.modelSelection, context.agent.session, true)
+          } else if (isPinned(sessionId)) {
+            entry.pinned = true
+          }
         } else if (entry && isPinned(sessionId)) {
           entry.pinned = true
         }
       }
-      const profile = await store.profileForStep(sessionId, context.modelSelection, context.agent.session)
+      const profile = await resolveStepProfile(entry, sessionId, context.modelSelection, context.agent.session, false)
+      if (!isObject(profile)) return resolved
       const applied = applyProfile(resolved, profile)
-      captureStore.stage(context, sessionId, profile, resolved, applied, entry ? entry.denied : null, entry ? entry.contextOriginals : null, entry ? entry.toolDefinitions : null)
+      captureStore.stage(context, sessionId, profile, resolved, applied, entry ? entry.denied : null, entry ? entry.contextOriginals : null, entry ? entry.toolDefinitions : null, entry ? entry.sectionOriginals : null)
       return applied
     } catch (error) {
+      if (sessionId !== null) captureStore.discardStep(sessionId)
       console.warn('[context-presets] apply failed', error)
       return resolved
     }
   })
+
+  const releaseHandles = (handles) => {
+    if (!Array.isArray(handles)) return
+    for (const dispose of handles.splice(0)) {
+      try {
+        if (typeof dispose === 'function') dispose()
+      } catch (error) { /* already gone */ }
+    }
+  }
 
   const releaseEntry = (entry) => {
     for (const dispose of entry.disposers.splice(0)) {
@@ -3297,13 +4200,254 @@ export function apply(ctx) {
         if (typeof dispose === 'function') dispose()
       } catch (error) { /* already gone */ }
     }
+    releaseHandles(entry.toolHandles)
+    releaseHandles(entry.skillHandles)
   }
 
-  const releaseContext = async (entry) => {
+  const releaseContext = (entry) => {
+    releaseHandles(entry.contextHandles)
     const fiber = entry.contextFiber
     entry.contextFiber = null
-    if (fiber === null) return
-    try { await fiber.dispose() } catch (error) { /* already gone */ }
+    if (fiber === null) return undefined
+    try { return fiber.dispose() } catch (error) { /* already gone */ }
+    return undefined
+  }
+
+  const releaseComplete = (entry) => {
+    releaseHandles(entry.completeHandles)
+    const fiber = entry.completeFiber
+    entry.completeFiber = null
+    if (fiber === null) return undefined
+    try { return fiber.dispose() } catch (error) { /* already gone */ }
+    return undefined
+  }
+
+  const hostPresetIdOf = (agent, explicit) => {
+    if (typeof explicit === 'string' && explicit.length > 0) return explicit
+    try {
+      const registry = ctx.get('agentPresets')
+      if (registry) {
+        if (agent && agent.ctx && typeof registry.composedPreset === 'function') {
+          const id = registry.composedPreset(agent.ctx)
+          if (typeof id === 'string' && id.length > 0) return id
+        }
+        if (agent && agent.session && typeof registry.presetForSession === 'function') {
+          const id = registry.presetForSession(agent.session)
+          if (typeof id === 'string' && id.length > 0) return id
+        }
+      }
+    } catch (error) { /* preset registry is optional */ }
+    return ''
+  }
+
+  const shadowSkill = (entry, skillsService, name) => {
+    if (!isObject(entry) || typeof name !== 'string' || name.length === 0) return
+    if (!(entry.skillShadowNames instanceof Set)) entry.skillShadowNames = new Set()
+    if (entry.skillShadowNames.has(name)) return
+    try {
+      const dispose = skillsService.register({
+        name,
+        description: 'Hidden by context presets',
+        content: '',
+        source: 'runtime',
+        provider: 'dsh-context-presets',
+        invocation: { modelInvocable: false, userInvocable: false },
+      })
+      if (typeof dispose === 'function') entry.skillHandles.push(dispose)
+      entry.skillShadowNames.add(name)
+    } catch (error) {
+      console.warn('[context-presets] skill restriction failed', error)
+    }
+  }
+
+  /**
+   * Apply every change that can affect the next request synchronously through
+   * the agent scope's direct service proxies. The host captures the tool step
+   * and assembles the prompt before agent/pre-step, so waiting for a fiber
+   * activation or disk write here would leave the first step on the old preset.
+   */
+  const applyDirectCritical = (agent, entry, profile, presetOverride) => {
+    if (!isObject(entry) || entry.disposed === true || !isObject(profile)) return null
+    const systemPrompt = directService(agent, 'systemPrompt')
+    const toolsService = directService(agent, 'tools')
+    if (systemPrompt === null || toolsService === null) return null
+    const skillsService = directService(agent, 'skills')
+    const presetId = hostPresetIdOf(agent, presetOverride)
+    const result = { toolChanged: false, skillChanged: false, contextChanged: false, completeChanged: false }
+
+    const wantsCompleteShadow = (isObject(profile.sections) && ((profile.sections.mode === 'except' && Array.isArray(profile.sections.names) && profile.sections.names.length > 0)
+      || (isObject(profile.sections.replace) && Object.keys(profile.sections.replace).length > 0)))
+      || (isObject(profile.prompt) && typeof profile.prompt.prefix === 'string' && profile.prompt.prefix.trim().length > 0)
+    const completePlan = wantsCompleteShadow ? completeShadowPlan(ctx, agent, profile) : []
+    const completeSignature = JSON.stringify({ preset: presetId, plan: completePlan })
+    if (entry.completeSignature !== completeSignature) {
+      entry.completeSignature = completeSignature
+      entry.sectionOriginals = new Map()
+      for (const shadow of completePlan) {
+        if (typeof shadow.name === 'string' && typeof shadow[SHADOW_SOURCE] === 'string') {
+          entry.sectionOriginals.set(shadow.name, shadow[SHADOW_SOURCE])
+        }
+      }
+      releaseComplete(entry)
+      for (const shadow of completePlan) {
+        try {
+          const dispose = systemPrompt.section(shadow)
+          if (typeof dispose === 'function') entry.completeHandles.push(dispose)
+        } catch (error) {
+          console.warn('[context-presets] complete section shadow skipped:', error)
+        }
+      }
+      result.completeChanged = true
+    }
+
+    const contextReplacements = isObject(profile.contexts) && isObject(profile.contexts.replace) ? profile.contexts.replace : {}
+    const contextVariables = Object.keys(contextReplacements).length > 0 ? promptVariablesFor(ctx, agent) : null
+    const contextResolved = contextVariables === null
+      ? null
+      : Object.fromEntries(Object.entries(contextReplacements).map(([name, text]) => [name, typeof text === 'string' ? interpolate(text, contextVariables) : text]))
+    const contextSignature = JSON.stringify({ preset: presetId, id: profile.id, contexts: profile.contexts, resolved: contextResolved })
+    if (entry.contextSignature !== contextSignature) {
+      entry.contextSignature = contextSignature
+      entry.contextOriginals = new Map()
+      releaseContext(entry)
+      const contextChannel = profile.contexts
+      const wantsContextShadow = isObject(contextChannel) && (contextChannel.mode !== 'all' || Object.keys(contextChannel.replace || {}).length > 0)
+      if (wantsContextShadow) {
+        try {
+          const layers = systemPrompt.layers
+          if (isObject(layers) && typeof layers.merge === 'function') {
+            const providers = layers.merge(agent, (layer) => layer.contexts)
+            const variables = contextVariables || promptVariablesFor(ctx, agent)
+            for (const [name, provider] of providers) {
+              if (typeof name !== 'string' || !isObject(provider)) continue
+              const replacement = isObject(contextChannel.replace) ? contextChannel.replace[name] : undefined
+              const allowed = channelAllows(contextChannel, name)
+              if (allowed && typeof replacement !== 'string') continue
+              const shadow = {
+                name,
+                order: Number.isFinite(provider.order) ? provider.order : 0,
+                text: allowed ? interpolate(replacement, variables) : '',
+                required: provider.required === true,
+                interpolate: false,
+                [SHADOW_MARK]: true,
+              }
+              try {
+                const original = typeof provider.text === 'string'
+                  ? provider.text
+                  : typeof provider.text === 'function'
+                    ? String(provider.text({ agent, scope: agent }) || '')
+                    : ''
+                if (original.length > 0) entry.contextOriginals.set(name, clampText(original))
+              } catch (error) { /* dynamic provider unavailable */ }
+              try {
+                const dispose = systemPrompt.context(shadow)
+                if (typeof dispose === 'function') entry.contextHandles.push(dispose)
+              } catch (error) { /* already provided in this exact layer */ }
+            }
+          }
+        } catch (error) {
+          console.warn('[context-presets] context shadow failed', error)
+        }
+      }
+      result.contextChanged = true
+    }
+
+    const toolSignature = JSON.stringify({ preset: presetId, id: profile.id, tools: profile.tools })
+    if (entry.toolSignature !== toolSignature) {
+      releaseHandles(entry.toolHandles)
+      entry.toolSignature = toolSignature
+      entry.denied = new Set()
+      entry.toolDefinitions = null
+      try {
+        const definitions = listToolSchemas(toolsService, agent)
+        entry.toolDefinitions = definitions.map((definition) => ({
+          name: String(definition.name || ''),
+          description: String(definition.description || ''),
+          parameters: definition.parameters,
+        }))
+        const deny = isObject(profile.tools) && profile.tools.mode === 'except' && Array.isArray(profile.tools.names)
+          ? [...new Set(profile.tools.names.filter((name) => typeof name === 'string' && name.length > 0 && name !== 'run_code'))]
+          : []
+        if (deny.length > 0) {
+          entry.denied = new Set(deny)
+          try {
+            const dispose = toolsService.restrict({ deny })
+            if (typeof dispose === 'function') entry.toolHandles.push(dispose)
+          } catch (error) {
+            console.warn('[context-presets] tool restriction skipped:', String(error && error.message ? error.message : error).slice(0, 240))
+          }
+          // A scope's own registrations and inclusions bypass restrict(). A
+          // scoped guard still blocks their execution; capture separately
+          // verifies whether the schema was really removed from the request.
+          if (typeof toolsService.guard === 'function') {
+            try {
+              const dispose = toolsService.guard((exec) => {
+                if (entry.disposed === true || !isObject(exec) || typeof exec.name !== 'string') return undefined
+                if (exec.agent !== undefined && exec.agent !== agent) return undefined
+                if (!(entry.denied instanceof Set) || !entry.denied.has(exec.name)) return undefined
+                return {
+                  reason: `tool "${exec.name}" is disabled by context presets`,
+                  info: { name: 'ContextPresetToolDisabled', code: 'CONTEXT_PRESET_TOOL_DISABLED' },
+                }
+              })
+              if (typeof dispose === 'function') entry.toolHandles.push(dispose)
+            } catch (error) {
+              console.warn('[context-presets] tool guard skipped:', String(error && error.message ? error.message : error).slice(0, 240))
+            }
+          }
+        }
+      } catch (error) {
+        console.warn('[context-presets] tool restriction failed', error)
+      }
+      result.toolChanged = true
+    }
+
+    const skillSignature = JSON.stringify({ preset: presetId, id: profile.id, skills: profile.skills })
+    if (entry.skillSignature !== skillSignature) {
+      releaseHandles(entry.skillHandles)
+      entry.skillShadowNames = new Set()
+      entry.skillSignature = skillSignature
+      entry.skillNames = null
+      if (skillsService !== null && typeof skillsService.register === 'function' && isObject(profile.skills) && profile.skills.mode === 'except') {
+        const known = new Set()
+        try {
+          if (typeof captureStore.knownSkillNames === 'function') {
+            for (const name of captureStore.knownSkillNames()) known.add(name)
+          }
+        } catch (error) { /* inventory is optional */ }
+        for (const name of selectDeny(profile.skills, [...known])) shadowSkill(entry, skillsService, name)
+      }
+      result.skillChanged = true
+      entry.pendingSkillDiscovery = true
+    }
+    return result
+  }
+
+  const applyDirectScoped = async (agent, entry, profile, presetOverride) => {
+    const result = applyDirectCritical(agent, entry, profile, presetOverride)
+    if (result === null) return false
+    const skillsService = directService(agent, 'skills')
+    if (entry.pendingSkillDiscovery === true && skillsService !== null && typeof skillsService.list === 'function'
+      && isObject(profile.skills) && profile.skills.mode === 'except' && Array.isArray(profile.skills.names) && profile.skills.names.length > 0) {
+      entry.pendingSkillDiscovery = false
+      try {
+        const header = agent.session && agent.session.header ? agent.session.header : null
+        const options = { scope: agent }
+        if (header && typeof header.cwd === 'string' && header.cwd.length > 0) options.cwd = header.cwd
+        const list = await skillsService.list(options)
+        if (entry.disposed === true) return true
+        const names = (list || []).map((skill) => String(skill && skill.name ? skill.name : '')).filter((name) => name.length > 0)
+        entry.skillNames = new Set(names)
+        const presetId = hostPresetIdOf(agent, presetOverride)
+        const skillSignature = JSON.stringify({ preset: presetId, id: profile.id, skills: profile.skills })
+        if (entry.skillSignature === skillSignature) {
+          for (const name of selectDeny(profile.skills, names)) shadowSkill(entry, skillsService, name)
+        }
+      } catch (error) {
+        console.warn('[context-presets] skill discovery failed', error)
+      }
+    }
+    return true
   }
 
   /**
@@ -3327,23 +4471,69 @@ export function apply(ctx) {
     }
     releaseEntry(entry)
     void releaseContext(entry)
+    void releaseComplete(entry)
+    captureStore.discardStep(entry.sessionId)
     if (live.get(entry.sessionId) === entry) live.delete(entry.sessionId)
   }
 
-  const applyScopedBody = async (agent, entry, profile) => {
+  const applyScopedBody = async (agent, entry, profile, presetOverride) => {
     try {
       if (entry.disposed === true) return
       entry.sessionId = String(agent.session && agent.session.id ? agent.session.id : '')
       if (!isObject(profile)) return
+      if (await applyDirectScoped(agent, entry, profile, presetOverride)) return
       // Tools/skills and runtime contexts change independently: a re-pin after a
       // context-only edit must rebuild the shadow providers without touching the
       // tool/skill fibers, and a tools-only edit must not re-register shadows
       // (each rebuild changes the assembled prompt and breaks the prompt cache).
       const toolSignature = JSON.stringify({ id: profile.id, tools: profile.tools, skills: profile.skills })
-      const contextSignature = JSON.stringify({ id: profile.id, contexts: profile.contexts })
+      const contextReplacements = isObject(profile.contexts) && isObject(profile.contexts.replace) ? profile.contexts.replace : {}
+      const contextVariables = Object.keys(contextReplacements).length > 0 ? promptVariablesFor(ctx, agent) : null
+      const contextResolved = contextVariables === null
+        ? null
+        : Object.fromEntries(Object.entries(contextReplacements).map(([name, text]) => [name, typeof text === 'string' ? interpolate(text, contextVariables) : text]))
+      const contextSignature = JSON.stringify({ id: profile.id, contexts: profile.contexts, resolved: contextResolved })
+      const wantsCompleteShadow = (isObject(profile.sections) && ((profile.sections.mode === 'except' && Array.isArray(profile.sections.names) && profile.sections.names.length > 0)
+        || (isObject(profile.sections.replace) && Object.keys(profile.sections.replace).length > 0)))
+        || (isObject(profile.prompt) && typeof profile.prompt.prefix === 'string' && profile.prompt.prefix.trim().length > 0)
+      const completePlan = wantsCompleteShadow ? completeShadowPlan(ctx, agent, profile) : []
+      const completeSignature = JSON.stringify(completePlan)
       const refreshTools = entry.signature !== toolSignature
       const refreshContext = entry.contextSignature !== contextSignature
-      if (!refreshTools && !refreshContext) return
+      const refreshComplete = entry.completeSignature !== completeSignature
+      if (!refreshTools && !refreshContext && !refreshComplete) return
+
+      if (refreshComplete) {
+        entry.completeSignature = completeSignature
+        entry.sectionOriginals = new Map()
+        for (const shadow of completePlan) {
+          if (typeof shadow.name === 'string' && typeof shadow[SHADOW_SOURCE] === 'string') {
+            entry.sectionOriginals.set(shadow.name, shadow[SHADOW_SOURCE])
+          }
+        }
+        await releaseComplete(entry)
+        if (completePlan.length > 0) {
+          try {
+            const completeFiber = agent.ctx.inject(['systemPrompt'], (scoped) => {
+              try {
+                for (const shadow of completePlan) {
+                  try {
+                    scoped.systemPrompt.section(shadow)
+                  } catch (error) {
+                    console.warn('[context-presets] complete section shadow skipped:', error)
+                  }
+                }
+              } catch (error) {
+                console.warn('[context-presets] complete section shadow failed', error)
+              }
+            })
+            entry.completeFiber = completeFiber
+            await completeFiber
+          } catch (error) {
+            console.warn('[context-presets] complete section shadow injection failed', error)
+          }
+        }
+      }
 
       let skillDiscoveryFailed = false
       if (refreshTools) {
@@ -3374,7 +4564,6 @@ export function apply(ctx) {
           const toolFiber = agent.ctx.inject(['tools'], (scoped) => {
             try {
               const definitions = listToolSchemas(scoped.tools, agent)
-              const names = definitions.map((definition) => definition.name)
               // Snapshot the model-facing subset while the scope is alive: a
               // capture materialized after the step may no longer see these
               // preset-scoped tools through the live registry.
@@ -3383,21 +4572,21 @@ export function apply(ctx) {
                 description: String(definition.description || ''),
                 parameters: definition.parameters,
               }))
-              const deny = selectDeny(profile.tools, names)
-              const attempt = (list) => {
-                if (list.length === 0) return
-                try {
-                  scoped.tools.restrict({ deny: list })
-                  for (const name of list) entry.denied.add(name)
-                } catch (error) {
-                  const message = String(error && error.message ? error.message : error)
-                  const unknown = Array.from(message.matchAll(/"([^"]+)"/g)).map((match) => match[1]).filter((name) => list.indexOf(name) >= 0)
-                  const next = list.filter((name) => unknown.indexOf(name) < 0)
-                  if (unknown.length > 0 && next.length > 0) attempt(next)
-                  else console.warn('[context-presets] tool restriction skipped:', message.slice(0, 240))
-                }
+              // DSH 0.3 restrict() accepts unknown deny names, so pass the
+              // profile's full deny list: tools from included registries or
+              // MCP servers can appear after this profile was applied, and the
+              // restriction must already cover them. The reserved PTC program
+              // entry stays callable.
+              const deny = isObject(profile.tools) && profile.tools.mode === 'except' && Array.isArray(profile.tools.names)
+                ? [...new Set(profile.tools.names.filter((name) => typeof name === 'string' && name.length > 0 && name !== 'run_code'))]
+                : []
+              if (deny.length === 0) return
+              try {
+                scoped.tools.restrict({ deny })
+                for (const name of deny) entry.denied.add(name)
+              } catch (error) {
+                console.warn('[context-presets] tool restriction skipped:', String(error && error.message ? error.message : error).slice(0, 240))
               }
-              attempt(deny)
             } catch (error) {
               console.warn('[context-presets] tool restriction failed', error)
             }
@@ -3454,6 +4643,7 @@ export function apply(ctx) {
                 // A scoped registration shadows the original provider, so refreshContext keeps the
                 // effective text (empty renders nothing) instead of restoring the host text.
                 const providers = layers.merge(agent, (layer) => layer.contexts)
+                const variables = contextVariables || promptVariablesFor(ctx, agent)
                 for (const [name, provider] of providers) {
                   if (typeof name !== 'string' || !isObject(provider)) continue
                   const replacement = isObject(contextChannel.replace) ? contextChannel.replace[name] : undefined
@@ -3462,10 +4652,11 @@ export function apply(ctx) {
                   const shadow = {
                     name,
                     order: Number.isFinite(provider.order) ? provider.order : 0,
-                    text: allowed ? replacement : '',
+                    text: allowed ? interpolate(replacement, variables) : '',
                     required: provider.required === true,
+                    interpolate: false,
+                    [SHADOW_MARK]: true,
                   }
-                  if (provider.interpolate !== undefined) shadow.interpolate = provider.interpolate
                   try {
                     const original = typeof provider.text === 'string' ? provider.text : typeof provider.text === 'function' ? String(provider.text({ agent, scope: agent }) || '') : ''
                     if (original.length > 0) entry.contextOriginals.set(name, clampText(original))
@@ -3494,9 +4685,12 @@ export function apply(ctx) {
 
   // One apply at a time per agent: a later profile must not dispose a fiber a
   // previous apply is still registering through.
-  const applyScoped = (agent, entry, profile) => {
+  const applyScoped = (agent, entry, profile, presetOverride) => {
     if (entry.disposed === true) return Promise.resolve()
-    const task = entry.chain.then(() => applyScopedBody(agent, entry, profile), () => applyScopedBody(agent, entry, profile))
+    const task = entry.chain.then(
+      () => applyScopedBody(agent, entry, profile, presetOverride),
+      () => applyScopedBody(agent, entry, profile, presetOverride),
+    )
     entry.chain = task.then(() => undefined, () => undefined)
     return task
   }
@@ -3518,15 +4712,88 @@ export function apply(ctx) {
         // (the host applies it asynchronously); using the agent's stale model
         // here would immediately undo the pin the RPC just wrote.
         const selection = usableSelection(selectionOverride) || readSelection(entry.agent)
-        const profile = await store.profileForStep(entry.sessionId, selection, entry.agent.session)
-        await applyScoped(entry.agent, entry, profile)
+        const profile = await resolveStepProfile(entry, entry.sessionId, selection, entry.agent.session)
+        if (isObject(profile)) await applyScoped(entry.agent, entry, profile)
       } catch (error) {
         console.warn('[context-presets] live refresh failed', error)
       }
     }
   }
 
+  /**
+   * Retry a pending subagent/fork inheritance before any pin happens. A busy
+   * lock must not turn the child into an unrelated auto session; until the
+   * inherited pin can be written, callers use the parent's read-only profile.
+   */
+  const retryPendingInheritance = async (entry, sessionId) => {
+    if (!isObject(entry) || typeof entry.pendingInherit !== 'string' || entry.pendingInherit.length === 0) return false
+    if (isPinned(sessionId)) {
+      entry.pendingInherit = null
+      entry.pinned = true
+      return true
+    }
+    try {
+      await store.inheritSessionIfUnpinned(sessionId, entry.pendingInherit)
+      entry.pendingInherit = null
+      if (isPinned(sessionId)) {
+        entry.pinned = true
+        return true
+      }
+      return false
+    } catch (error) {
+      console.warn('[context-presets] session inheritance persistence failed; continuing read-only', error)
+      return false
+    }
+  }
+
+  /** Read-only profile while a pending inheritance cannot be persisted yet. */
+  const inheritedFallbackProfile = (entry, selection) => {
+    if (!isObject(entry) || typeof entry.pendingInherit !== 'string' || entry.pendingInherit.length === 0) return null
+    return store.profileForSessionReadonly(entry.pendingInherit, selection)
+  }
+
+  /** Resolve one live session's profile with inheritance retry and read-only fallback. */
+  const resolveStepProfile = async (entry, sessionId, selection, session, retryInheritance = true) => {
+    syncPinnedFlag(entry, sessionId)
+    if (retryInheritance) await retryPendingInheritance(entry, sessionId)
+    if (isObject(entry) && typeof entry.pendingInherit === 'string' && !isPinned(sessionId)) {
+      const inherited = inheritedFallbackProfile(entry, selection)
+      if (isObject(inherited)) return inherited
+    }
+    try {
+      const profile = await store.profileForStep(sessionId, selection, session)
+      if (isObject(profile)) return profile
+    } catch (error) {
+      console.warn('[context-presets] profile resolution failed; using read-only fallback', error)
+    }
+    const fallback = inheritedFallbackProfile(entry, selection) || store.profileForSync(sessionId, selection, session)
+    return isObject(fallback) ? fallback : null
+  }
+
+  /** Synchronous spelling for session-event handlers; never auto-pins a pending child. */
+  const resolveSyncProfile = (entry, sessionId, selection, session) => {
+    if (isObject(entry) && typeof entry.pendingInherit === 'string' && !isPinned(sessionId)) {
+      const inherited = inheritedFallbackProfile(entry, selection)
+      if (isObject(inherited)) return inherited
+    }
+    return store.profileForSync(sessionId, selection, session)
+  }
+
+  const tryPinHumanSession = async (entry, sessionId, selection, session, entered) => {
+    if (!entered) return
+    syncPinnedFlag(entry, sessionId)
+    if (isObject(entry) && typeof entry.pendingInherit === 'string' && !isPinned(sessionId)) return
+    if (isObject(entry) && entry.pinned === true) return
+    try {
+      await store.pin(sessionId, selection, session)
+      if (isObject(entry)) entry.pinned = true
+    } catch (error) {
+      console.warn('[context-presets] session pin persistence failed; continuing read-only', error)
+    }
+  }
+
   const attachAgent = async (agent, source = 'resume') => {
+    let entry = null
     try {
       if (shuttingDown) return
       if (!agent || !agent.ctx || !agent.session) return
@@ -3539,7 +4806,14 @@ export function apply(ctx) {
       const header = agent.session.header
       const subagentParent = subagentParentOf(agent.session)
       if (isObject(header) && header.origin === 'subagent' && subagentParent === null) return
-      const entry = { agent, sessionId, disposers: [], signature: null, contextSignature: null, denied: new Set(), toolDefinitions: null, contextFiber: null, contextOriginals: null, chain: Promise.resolve(), pinned: false, off: null, sessionOff: null, presetOwner: null, disposed: false }
+      entry = {
+        agent, sessionId, disposers: [], signature: null, contextSignature: null, completeSignature: null,
+        toolSignature: null, skillSignature: null, toolHandles: [], skillHandles: [], completeHandles: [], contextHandles: [],
+        skillShadowNames: new Set(), skillNames: null, pendingSkillDiscovery: false,
+        denied: new Set(), toolDefinitions: null, contextFiber: null, completeFiber: null,
+        contextOriginals: null, sectionOriginals: null, chain: Promise.resolve(),
+        pinned: false, off: null, sessionOff: null, presetOwner: null, disposed: false, pendingInherit: null,
+      }
       live.set(sessionId, entry)
       const initialSelection = readSelection(agent)
       await store.ready()
@@ -3547,60 +4821,179 @@ export function apply(ctx) {
       // resume; only a brand-new fork or a seeded child with no recorded choice
       // still needs the parent's preset.
       const pinnedBefore = isPinned(sessionId)
+      let inheritedParentId = null
       if (source === 'startup' || !pinnedBefore) {
-        if (subagentParent !== null) {
-          await store.inheritSession(sessionId, subagentParent)
-        } else if (isObject(header) && header.isSeeded === true) {
-          const parentId = store.inferForkParent(agent.session)
-          if (parentId !== null) await store.inheritSession(sessionId, parentId)
-        }
+        if (subagentParent !== null) inheritedParentId = subagentParent
+        else if (isObject(header) && header.isSeeded === true) inheritedParentId = store.inferForkParent(agent.session)
       }
-      if (isPinned(sessionId)) entry.pinned = true
-      else if (hasHumanHistory(agent.session)) {
-        await store.pin(sessionId, initialSelection, agent.session)
+      if (inheritedParentId !== null) entry.pendingInherit = inheritedParentId
+      if (isPinned(sessionId)) {
         entry.pinned = true
+        entry.pendingInherit = null
+      } else if (entry.pendingInherit !== null) {
+        await retryPendingInheritance(entry, sessionId)
       }
-      const initialProfile = await store.profileForStep(sessionId, initialSelection, agent.session)
+      if (!entry.pinned && hasHumanHistory(agent.session) && entry.pendingInherit === null) {
+        await tryPinHumanSession(entry, sessionId, initialSelection, agent.session, true)
+      }
+      let initialProfile = await resolveStepProfile(entry, sessionId, initialSelection, agent.session, false)
+      if (!isObject(initialProfile)) initialProfile = resolveSyncProfile(entry, sessionId, initialSelection, agent.session)
       // Run as the outermost pre-step listener. Other plugins (agent-instructions,
       // time-context, plan-mode, tool-skill, ...) append their durable readings
       // after calling next(), so an inner listener never sees them. Prepending
       // lets next() return the complete decision this step is about to admit.
       const off = agent.ctx.on('agent/pre-step', async (step, next) => {
         captureStore.beginStep(sessionId)
-        const decision = await next()
-        if (entry.disposed === true) return decision
+        let decision
+        try {
+          decision = await next()
+        } catch (error) {
+          captureStore.discardStep(sessionId)
+          throw error
+        }
+        if (entry.disposed === true) {
+          captureStore.discardStep(sessionId)
+          return decision
+        }
         let returned = decision
         try {
           await store.ready()
+          syncPinnedFlag(entry, sessionId)
           const selection = isObject(step) && isObject(step.modelSelection) ? step.modelSelection : readSelection(agent)
           const human = hasHumanMessages(isObject(step) ? step.messages : null) || (entry.pinned !== true && hasHumanHistory(agent.session))
+          const rejected = isObject(decision) && decision.kind === 'reject'
           const entered = isObject(decision) && decision.kind !== 'reject' && Array.isArray(decision.messages) && decision.messages.length > 0
+          if (entry.pendingInherit !== null) await retryPendingInheritance(entry, sessionId)
           if (human && entered) {
-            await store.pin(sessionId, selection, agent.session)
-            entry.pinned = true
+            await tryPinHumanSession(entry, sessionId, selection, agent.session, true)
           }
-          const profile = await store.profileForStep(sessionId, selection, agent.session)
-          await applyScoped(agent, entry, profile)
-          const owner = await captureStore.presetOwnerOf(agent)
-          entry.presetOwner = owner
-          // Update even when the step injected nothing: otherwise the previous
-          // step's messages stay in the capture and are shown as current. Keep
-          // suppressed rows in the capture so the panel reports them as off.
-          captureStore.stageMessages(sessionId, messageRows(decision, step && step.step, owner, profile.messages))
-          returned = filterDecisionMessages(decision, profile.messages)
+          const profile = await resolveStepProfile(entry, sessionId, selection, agent.session, false)
+          if (rejected) {
+            captureStore.discardStep(sessionId)
+            return decision
+          }
+          if (isObject(profile)) {
+            await applyScoped(agent, entry, profile)
+            const owner = await captureStore.presetOwnerOf(agent)
+            entry.presetOwner = owner
+            // Update even when the step injected nothing: otherwise the previous
+            // step's messages stay in the capture and are shown as current. Keep
+            // suppressed rows in the capture so the panel reports them as off.
+            captureStore.prepareMessages(sessionId, messageRows(decision, step && step.step, owner, profile.messages))
+            returned = filterDecisionMessages(decision, profile.messages)
+          } else {
+            captureStore.discardStep(sessionId)
+          }
         } catch (error) {
+          captureStore.discardStep(sessionId)
           console.warn('[context-presets] pre-step apply failed', error)
         }
         return returned
       }, { prepend: true })
       entry.off = off
-      // A compaction checkpoint and tool-availability developer messages are
-      // appended to the session directly rather than returned by pre-step.
-      entry.sessionOff = typeof ctx.on === 'function'
-        ? ctx.on('session/event', (subject, event) => {
+      // Session events arrive through the agent-scoped carrier, so this
+      // listener only sees this agent's session. Direct appends (compaction
+      // checkpoint, tool-availability developer messages) and model switches
+      // are handled here instead of through an unscoped global listener.
+      entry.sessionOff = typeof agent.ctx.on === 'function'
+        ? agent.ctx.on('session/event', (subject, event) => {
           if (entry.disposed === true) return
           if (!isObject(subject) || String(subject.id || '') !== sessionId) return
           if (!isObject(event)) return
+          if (event.type === 'step/start') {
+            captureStore.commitStep(sessionId)
+            return
+          }
+          if (event.type === 'step/end') {
+            captureStore.finishStep(sessionId)
+            return
+          }
+          if (event.type === 'turn/end') {
+            // A turn can abort or end without admitting the assembled step
+            // (decision reject/empty, abort after assembly). Drop the candidate
+            // and any per-step message buffers so they neither linger nor get
+            // mixed into the next step.
+            captureStore.discardStep(sessionId)
+            return
+          }
+          if (event.type === 'model/selection') {
+            const liveSelection = readSelection(agent)
+            const selection = isObject(event.data) ? event.data : liveSelection
+            // Two rapid switches can deliver their events out of order; only
+            // the selection the agent currently reports may rewrite the pin.
+            if (isObject(liveSelection) && typeof liveSelection.model === 'string' && isObject(selection)
+              && typeof selection.model === 'string' && liveSelection.model !== selection.model) return
+            const existing = store.state ? store.state.sessions[sessionId] : null
+            if (isObject(existing) && existing.mode === 'manual' && typeof existing.profile === 'string') {
+              // A manual pin keeps its profile id, but complete/shadow text can
+              // still contain model-derived variables ({{model}}, ...). The
+              // host assembles the prompt before pre-step, so refresh those
+              // synchronously for the very next request.
+              const manualProfile = resolveSyncProfile(entry, sessionId, selection, agent.session)
+              if (isObject(manualProfile)) {
+                const direct = applyDirectCritical(agent, entry, manualProfile)
+                if (direct !== null) {
+                  void applyScoped(agent, entry, manualProfile).catch((error) => console.warn('[context-presets] model switch apply failed', error))
+                }
+              }
+              return
+            }
+            // Apply synchronously before the next request starts: the host
+            // captures ToolStep and assembles the prompt before agent/pre-step,
+            // so the async persistence/repin below cannot change this step.
+            const syncProfile = resolveSyncProfile(entry, sessionId, selection, agent.session)
+            if (isObject(syncProfile)) {
+              const direct = applyDirectCritical(agent, entry, syncProfile)
+              if (direct !== null) {
+                void applyScoped(agent, entry, syncProfile).catch((error) => console.warn('[context-presets] model switch apply failed', error))
+              }
+            }
+            void (async () => {
+              try {
+                await store.ready()
+                if (entry.disposed === true) return
+                const current = store.state.sessions[sessionId]
+                if (isObject(current) && current.mode === 'manual' && typeof current.profile === 'string') return
+                const live = readSelection(agent)
+                if (isObject(live) && typeof live.model === 'string' && isObject(selection)
+                  && typeof selection.model === 'string' && live.model !== selection.model) return
+                const profile = typeof entry.pendingInherit === 'string'
+                  ? await resolveStepProfile(entry, sessionId, selection, agent.session)
+                  : await store.repin(sessionId, selection)
+                if (entry.disposed === true) return
+                await applyScoped(agent, entry, profile)
+              } catch (error) {
+                console.warn('[context-presets] model switch apply failed', error)
+                if (entry.disposed !== true) {
+                  const fallback = resolveSyncProfile(entry, sessionId, selection, agent.session)
+                  if (isObject(fallback)) {
+                    applyDirectCritical(agent, entry, fallback)
+                    await applyScoped(agent, entry, fallback).catch((applyError) => console.warn('[context-presets] model switch fallback apply failed', applyError))
+                  }
+                }
+              }
+            })()
+            return
+          }
+          if (event.type === 'agent-preset/selected') {
+            const presetId = isObject(event.data) && typeof event.data.agentPreset === 'string' ? event.data.agentPreset : ''
+            const profile = resolveSyncProfile(entry, sessionId, readSelection(agent), agent.session)
+            // The host recomposed the scope parent before appending this event.
+            // Force every scoped artifact to rebuild against the new host preset
+            // so complete shadows, contexts, tool snapshots and skill shadows do
+            // not leak from the preset the session just left.
+            entry.completeSignature = null
+            entry.contextSignature = null
+            entry.toolSignature = null
+            entry.skillSignature = null
+            entry.signature = null
+            entry.pendingSkillDiscovery = true
+            if (isObject(profile)) {
+              applyDirectCritical(agent, entry, profile, presetId)
+              void applyScoped(agent, entry, profile, presetId).catch((error) => console.warn('[context-presets] host preset switch apply failed', error))
+            }
+            return
+          }
           const message = event.type === 'user/message'
             ? event.data
             : event.type === 'developer/message' && isObject(event.data)
@@ -3611,9 +5004,12 @@ export function apply(ctx) {
         })
         : () => {}
       agent.ctx.effect(() => () => { disposeEntry(entry) })
-      await applyScoped(agent, entry, initialProfile)
+      if (isObject(initialProfile)) {
+        try { await applyScoped(agent, entry, initialProfile) } catch (error) { console.warn('[context-presets] initial apply failed', error) }
+      }
     } catch (error) {
       console.warn('[context-presets] agent hook failed', error)
+      if (entry !== null && entry.disposed !== true) disposeEntry(entry)
     }
   }
 
@@ -3621,13 +5017,17 @@ export function apply(ctx) {
   // A plugin reload (HMR or the Plugins page) does not replay agent/created for
   // agents that were already live. Attach them explicitly so a profile edit
   // follows the preset name without waiting for a DSH restart.
-  void (async () => {
-    try {
-      for (const agent of ctx.get('agents')?.list?.() || []) await attachAgent(agent, 'resume')
-    } catch (error) {
-      console.warn('[context-presets] existing agent attach failed', error)
-    }
-  })()
+  ctx.inject(['agents'], (scope) => {
+    const registry = scope.agents
+    if (!isObject(registry) || typeof registry.list !== 'function') return
+    void (async () => {
+      try {
+        for (const agent of registry.list() || []) await attachAgent(agent, 'resume')
+      } catch (error) {
+        console.warn('[context-presets] existing agent attach failed', error)
+      }
+    })()
+  })
   // Release agent-scoped listeners and fibers on plugin unload. Agents outlive
   // a plugin reload, so waiting for agent.ctx disposal would leave the old
   // pre-step listener and tool restrictions active beside the new instance.
@@ -3636,149 +5036,32 @@ export function apply(ctx) {
     for (const entry of Array.from(live.values())) disposeEntry(entry)
   })
 
-  // Before the first send a model switch previews a binding. After that an
-  // explicit switch re-resolves auto sessions; manual sessions stay fixed.
-  ctx.on('session/event', (session, event) => {
-    try {
-      if (!isObject(event) || event.type !== 'model/selection') return
-      const sessionId = String(session && session.id ? session.id : '')
-      if (sessionId.length === 0) return
-      const entry = live.get(sessionId)
-      if (!entry) return
-      void (async () => {
-        await store.ready()
-        const existing = store.state.sessions[sessionId]
-        if (isObject(existing) && existing.mode === 'manual' && typeof existing.profile === 'string') return
-        const liveSelection = readSelection(entry.agent)
-        const selection = isObject(event.data) ? event.data : liveSelection
-        // Two rapid switches can deliver their events out of order; only the
-        // selection the agent currently reports may rewrite the pin.
-        if (isObject(liveSelection) && typeof liveSelection.model === 'string' && isObject(selection)
-          && typeof selection.model === 'string' && liveSelection.model !== selection.model) return
-        const profile = await store.repin(sessionId, selection)
-        await applyScoped(entry.agent, entry, profile)
-      })().catch((error) => console.warn('[context-presets] model switch apply failed', error))
-    } catch (error) { /* live preview is optional */ }
-  })
-
   // RPC: the panel and the composer chip both talk to this one handler.
   const handle = handleRpc(store, captureStore, ctx, refreshLive)
+  // connection.rpc.handle() mounts its route on webServer, so wait for both
+  // instead of racing connection before the WebServer service is provided.
   ctx.inject(['connection', 'webServer'], (scope) => {
     const connection = scope.connection
-    const webServer = scope.webServer
-    // Prefer the Host's public RPC channel registry: it authenticates the
-    // request, enforces the transport envelope and owns the WebServer route on
-    // both DSH 0.2 and 0.3. The manual route below remains a fallback for
-    // hosts/test harnesses that expose only webServer + admit.
     const rpc = connection && isObject(connection.rpc) ? connection.rpc : null
-    if (rpc && typeof rpc.handle === 'function') {
-      const rpcHandler = async (endpoint, payload) => {
-        try {
-          return { ok: true, value: await handle(endpoint, payload) }
-        } catch (error) {
-          return foldError(error)
-        }
-      }
-      try {
-        scope.effect(() => rpc.handle(RPC_PATH, rpcHandler), 'context-presets rpc')
-        return
-      } catch (error) {
-        console.warn('[context-presets] connection.rpc unavailable; falling back to webServer route', error)
-      }
-    }
-    if (!connection || typeof connection.admit !== 'function' || !webServer || typeof webServer.register !== 'function') {
-      console.warn('[context-presets] connection/webServer unavailable; panel disabled')
+    if (!rpc || typeof rpc.handle !== 'function') {
+      console.warn('[context-presets] connection.rpc unavailable; panel disabled')
       return
     }
-    const handler = async (req, res, admittedPeer) => {
-      // DSH 0.3's WebServer already admitted the request through its auth
-      // policy and passes the authenticated Peer to the route handler; calling
-      // connection.admit() again through the traced service proxy would require
-      // injecting connection.authentication from this plugin.
-      if (admittedPeer !== undefined) {
-        if (!admittedPeer || !admittedPeer.principal || admittedPeer.principal.kind !== 'owner') {
-          res.writeHead(403)
-          res.end('forbidden')
-          return
-        }
-      } else {
-        let rejection
-        try {
-          rejection = typeof connection.requestRejection === 'function' ? connection.requestRejection(req) : undefined
-        } catch (error) {
-          res.writeHead(500)
-          res.end('admission failed')
-          return
-        }
-        if (typeof rejection === 'number') {
-          res.writeHead(rejection)
-          res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
-          return
-        }
-        let admission
-        try {
-          admission = connection.admit(req)
-        } catch (error) {
-          res.writeHead(500)
-          res.end('admission failed')
-          return
-        }
-        if (admission && 'rejection' in admission) {
-          res.writeHead(admission.rejection)
-          res.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
-          return
-        }
-        if (!admission || !admission.peer || !admission.peer.principal || admission.peer.principal.kind !== 'owner') {
-          res.writeHead(403)
-          res.end('forbidden')
-          return
-        }
-      }
-      const pathname = new URL(req.url || '/', 'http://dsh.internal').pathname
-      const endpoint = pathname.startsWith(RPC_PATH + '/') ? pathname.slice(RPC_PATH.length + 1) : ''
-      if (req.method !== 'POST' || !/^[a-z][a-z0-9-]{0,63}$/i.test(endpoint)) {
-        res.writeHead(404)
-        res.end('not found')
-        return
-      }
-      if ((req.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
-        res.writeHead(415)
-        res.end('content type must be application/json')
-        return
-      }
-      let body
-      try {
-        body = JSON.parse(await readBody(req))
-      } catch (error) {
-        if (error && error.code === 'RPC_BODY_TOO_LARGE') {
-          res.writeHead(413, { connection: 'close' })
-          res.end()
-          req.destroy()
-          return
-        }
-        res.writeHead(400)
-        res.end('body is not JSON')
-        return
-      }
-      const rpcId = body && typeof body.rpcId === 'string' ? body.rpcId : 'invalid-request'
-      const respond = (result) => {
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
-        res.end(JSON.stringify({ type: 'server-response', rpcId, result }))
-      }
-      if (!body || body.type !== 'client-request' || typeof body.rpcId !== 'string' || typeof body.method !== 'string') {
-        respond({ ok: false, error: { code: 'gateway/bad-request', message: 'invalid client-request message', details: {} } })
-        return
-      }
-      if (body.method !== endpoint) {
-        respond({ ok: false, error: { code: 'gateway/bad-request', message: 'method does not match endpoint', details: {} } })
-        return
+    const rpcHandler = async (endpoint, payload, signal, peer) => {
+      const principal = peer && peer.principal
+      if (!isObject(principal) || principal.kind !== 'owner') {
+        return { ok: false, error: { code: 'context-presets/forbidden', message: 'context-presets RPC requires owner access', details: {} } }
       }
       try {
-        respond({ ok: true, value: await handle(endpoint, body.payload) })
+        return { ok: true, value: await handle(endpoint, payload) }
       } catch (error) {
-        respond(foldError(error))
+        return foldError(error)
       }
     }
-    scope.effect(() => webServer.register({ kind: 'prefix', path: RPC_PATH, handler }), 'context-presets rpc')
+    try {
+      scope.effect(() => rpc.handle(RPC_PATH, rpcHandler), 'context-presets rpc')
+    } catch (error) {
+      console.warn('[context-presets] RPC registration failed', error)
+    }
   })
 }
