@@ -17,7 +17,7 @@ import { dirname, join, resolve as resolvePath } from 'node:path'
 
 export const name = 'context-presets'
 export const inject = ['tools', 'systemPrompt', 'webServer']
-export const version = '0.6.0'
+export const version = '0.6.1'
 
 const RPC_PATH = '/context-presets-rpc'
 // state.json and catalog.json are the only documents that outlive the process,
@@ -55,6 +55,126 @@ const RISK_CONTEXTS = new Set(['working-directory:current', 'sandbox:policy', 'a
 const PROFILE_CHANNELS = ['sections', 'contexts', 'skills', 'tools', 'messages']
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+// ---------------------------------------------------------------- host compat
+// DSH 0.2.x and 0.3.x expose different tool/prompt registry shapes. These
+// helpers keep one plugin binary usable across both without depending on a
+// single host release. They deliberately prefer the modern public API when
+// present and fall back to the 0.2 API (or registered layers for scoped
+// listings the 0.3 root registry does not expose).
+function modelToolSchema(raw) {
+  if (!isObject(raw)) return null
+  const definition = isObject(raw.definition) ? raw.definition : raw
+  const name = typeof definition.name === 'string' ? definition.name : ''
+  if (name.length === 0) return null
+  const schema = {
+    name,
+    description: typeof definition.description === 'string' ? definition.description : '',
+    parameters: definition.parameters,
+  }
+  if (definition.deferLoading === true) schema.deferLoading = true
+  return schema
+}
+
+/**
+ * Model-facing tool schemas visible to a scope on either host version.
+ * 0.2 has schemas()/definitions(); 0.3 has getAll() returning full
+ * definitions (and a PTC root that exposes only run_code). Registered layers
+ * fill in the per-scope inventory so dormant/preset tools and PTC-bound tools
+ * remain visible to the catalog.
+ */
+function listToolSchemas(tools, scope) {
+  if (!isObject(tools)) return []
+  const result = new Map()
+  const add = (raw) => {
+    const schema = modelToolSchema(raw)
+    if (schema !== null && !result.has(schema.name)) result.set(schema.name, schema)
+  }
+  const callScoped = (method) => {
+    const list = scope === undefined ? method() : method(scope)
+    for (const raw of list || []) add(raw)
+  }
+  let modern = false
+  if (typeof tools.getAll === 'function') {
+    modern = true
+    try { callScoped(tools.getAll) } catch (error) { /* root registry may be unavailable */ }
+    // A native root lists every visible tool; a PTC root lists only run_code.
+    // Only supplement from registered layers when the root list is absent or
+    // restricted to the PTC program entry (or not yet filled).
+    if (result.size > 0 && [...result.keys()].some((name) => name !== 'run_code')) return [...result.values()]
+  } else if (typeof tools.schemas === 'function') {
+    try {
+      callScoped(tools.schemas)
+      return [...result.values()]
+    } catch (error) { /* fall through to definitions/layers */ }
+  }
+  if (!modern && typeof tools.definitions === 'function') {
+    try {
+      callScoped(tools.definitions)
+      if (result.size > 0) return [...result.values()]
+    } catch (error) { /* fall through to layers */ }
+  }
+  const layers = tools.layers
+  if (isObject(layers) && typeof layers.merge === 'function') {
+    try {
+      const merged = layers.merge(scope, (layer) => layer.tools)
+      if (merged && typeof merged.entries === 'function') {
+        for (const [name, value] of merged.entries()) {
+          const definition = isObject(value) && isObject(value.definition) ? value.definition : value
+          if (!isObject(definition)) continue
+          add({ ...definition, name: typeof definition.name === 'string' && definition.name.length > 0 ? definition.name : name })
+        }
+      }
+    } catch (error) { /* layer listing is optional */ }
+  }
+  return [...result.values()]
+}
+
+/** Prompt section definitions from a 0.2 NamedEntries or 0.3 grouped Map layer. */
+function layerSectionDefinitions(layer) {
+  const out = []
+  const sections = isObject(layer) ? layer.sections : null
+  if (!isObject(sections) || typeof sections.values !== 'function') return out
+  try {
+    for (const raw of sections.values()) {
+      const list = Array.isArray(raw) ? raw : [raw]
+      for (const item of list) {
+        const definition = isObject(item) && isObject(item.definition) ? item.definition : item
+        if (isObject(definition)) out.push(definition)
+      }
+    }
+  } catch (error) { /* layer is optional */ }
+  return out
+}
+
+/** Tool definition inside a 0.2 ToolRegistration wrapper or a 0.3 direct ToolDefinition. */
+function layerToolDefinition(value) {
+  if (!isObject(value)) return null
+  return isObject(value.definition) ? value.definition : value
+}
+
+/** Names admitted by the current step, from 0.2 toolSet or 0.3 toolStep. */
+function admittedToolNames(context) {
+  if (!isObject(context)) return null
+  try {
+    const toolSet = context.toolSet
+    if (toolSet && typeof toolSet.view === 'function') {
+      const view = toolSet.view(context.scope)
+      // A disposed selection also views as empty; an empty admission set
+      // carries no information, so leave it unknown rather than marking
+      // every visible tool as not included.
+      if (view && typeof view.keys === 'function' && (typeof view.size !== 'number' || view.size > 0)) return new Set(view.keys())
+    }
+    const toolStep = context.toolStep
+    if (isObject(toolStep) && Array.isArray(toolStep.declarations) && toolStep.declarations.length > 0) {
+      const names = toolStep.declarations
+        .map((definition) => String(isObject(definition) && definition.name ? definition.name : ''))
+        .filter((name) => name.length > 0)
+      if (names.length > 0) return new Set(names)
+    }
+  } catch (error) { /* step selection is optional */ }
+  return null
+}
 
 const clampText = (value) => {
   const text = typeof value === 'string' ? value : ''
@@ -1988,17 +2108,13 @@ function createCaptureStore(ctx) {
     if (stepDefinitions !== null) {
       visibleTools = new Set(stepDefinitions.map((tool) => String(tool && tool.name ? tool.name : '')))
     }
-    try {
-      for (const tool of ctx.tools.schemas() || []) toolMap.set(tool.name, tool)
-    } catch (error) { /* global view is optional */ }
-    try {
-      // The agent view decides whether a row is actually present. Inspect the
-      // registered definitions rather than the step's toolSet: a capture is
-      // materialized after the step, when that selection may already be closed.
-      const scoped = ctx.tools.schemas(entry.scope) || []
-      if (visibleTools === null) visibleTools = new Set(scoped.map((tool) => String(tool && tool.name ? tool.name : '')))
-      for (const tool of scoped) toolMap.set(tool.name, tool)
-    } catch (error) { /* agent view is optional */ }
+    for (const tool of listToolSchemas(ctx.tools, undefined)) toolMap.set(tool.name, tool)
+    // The agent view decides whether a row is actually present. Inspect the
+    // registered definitions rather than the step's selection: a capture is
+    // materialized after the step, when that selection may already be closed.
+    const scopedTools = listToolSchemas(ctx.tools, entry.scope)
+    if (visibleTools === null) visibleTools = new Set(scopedTools.map((tool) => String(tool && tool.name ? tool.name : '')))
+    for (const tool of scopedTools) toolMap.set(tool.name, tool)
     // Preset-scoped tools may no longer be registered when the capture is
     // materialized; the step-time definitions keep the row and its text.
     for (const tool of stepDefinitions || []) {
@@ -2245,7 +2361,7 @@ function createCaptureStore(ctx) {
           const collectPrompt = (layer, target, ownerId, skipExisting) => {
             if (!isObject(layer) || !isObject(target)) return
             try {
-              for (const section of layer.sections && typeof layer.sections.values === 'function' ? layer.sections.values() : []) {
+              for (const section of layerSectionDefinitions(layer)) {
                 addSource(target, 'sections', String(section && section.name ? section.name : ''), ownerId, skipExisting)
               }
             } catch (error) { /* layer is optional */ }
@@ -2365,7 +2481,7 @@ function createCaptureStore(ctx) {
       }
       const mergeTools = (scope, ownerId) => {
         try {
-          const list = scope === undefined ? ctx.tools.schemas() : ctx.tools.schemas(scope)
+          const list = listToolSchemas(ctx.tools, scope)
           for (const tool of list || []) if (isObject(tool) && typeof tool.name === 'string') put(toolMap, toolRow(tool, ownerId))
         } catch (error) { /* tool schemas are optional */ }
       }
@@ -2376,7 +2492,7 @@ function createCaptureStore(ctx) {
       const mergePromptLayer = (layer, scope, ownerId) => {
         if (!isObject(layer)) return
         try {
-          for (const section of layer.sections && typeof layer.sections.values === 'function' ? layer.sections.values() : []) {
+          for (const section of layerSectionDefinitions(layer)) {
             if (!isObject(section) || typeof section.name !== 'string' || sectionMap.has(section.name)) continue
             put(sectionMap, sectionRow(section, {}, scope, ownerId))
           }
@@ -2392,9 +2508,9 @@ function createCaptureStore(ctx) {
         if (!isObject(layer) || !isObject(layer.tools)) return
         try {
           for (const [name, registration] of layer.tools.entries()) {
-            const definition = registration && registration.definition
+            const definition = layerToolDefinition(registration)
             if (!isObject(definition)) continue
-            put(toolMap, toolRow({ name, description: definition.description, parameters: definition.parameters }, ownerId))
+            put(toolMap, toolRow({ name: definition.name || name, description: definition.description, parameters: definition.parameters }, ownerId))
           }
         } catch (error) { /* layer is optional */ }
       }
@@ -2574,17 +2690,7 @@ function createCaptureStore(ctx) {
     /** Stage one assembled step. Cheap: no measurement, no stringify, no I/O. */
     stage(context, sessionId, profile, pristine, applied, denied, contextOriginals, toolDefinitions) {
       const agent = context.agent
-      let admitted = null
-      try {
-        const toolSet = context.toolSet
-        if (toolSet && typeof toolSet.view === 'function') {
-          const view = toolSet.view(context.scope)
-          // A disposed selection also views as empty; an empty admission set
-          // carries no information, so leave it unknown rather than marking
-          // every visible tool as not included.
-          if (view && typeof view.keys === 'function' && (typeof view.size !== 'number' || view.size > 0)) admitted = new Set(view.keys())
-        }
-      } catch (error) { /* step selection is optional */ }
+      const admitted = admittedToolNames(context)
       staged.delete(sessionId)
       staged.set(sessionId, {
         sessionId,
@@ -3267,7 +3373,7 @@ export function apply(ctx) {
         try {
           const toolFiber = agent.ctx.inject(['tools'], (scoped) => {
             try {
-              const definitions = scoped.tools.definitions(agent)
+              const definitions = listToolSchemas(scoped.tools, agent)
               const names = definitions.map((definition) => definition.name)
               // Snapshot the model-facing subset while the scope is alive: a
               // capture materialized after the step may no longer see these
@@ -3312,6 +3418,7 @@ export function apply(ctx) {
                     name,
                     description: 'Hidden by context presets',
                     content: '',
+                    source: 'runtime',
                     provider: 'dsh-context-presets',
                     invocation: { modelInvocable: false, userInvocable: false },
                   })
@@ -3559,41 +3666,73 @@ export function apply(ctx) {
   ctx.inject(['connection', 'webServer'], (scope) => {
     const connection = scope.connection
     const webServer = scope.webServer
+    // Prefer the Host's public RPC channel registry: it authenticates the
+    // request, enforces the transport envelope and owns the WebServer route on
+    // both DSH 0.2 and 0.3. The manual route below remains a fallback for
+    // hosts/test harnesses that expose only webServer + admit.
+    const rpc = connection && isObject(connection.rpc) ? connection.rpc : null
+    if (rpc && typeof rpc.handle === 'function') {
+      const rpcHandler = async (endpoint, payload) => {
+        try {
+          return { ok: true, value: await handle(endpoint, payload) }
+        } catch (error) {
+          return foldError(error)
+        }
+      }
+      try {
+        scope.effect(() => rpc.handle(RPC_PATH, rpcHandler), 'context-presets rpc')
+        return
+      } catch (error) {
+        console.warn('[context-presets] connection.rpc unavailable; falling back to webServer route', error)
+      }
+    }
     if (!connection || typeof connection.admit !== 'function' || !webServer || typeof webServer.register !== 'function') {
       console.warn('[context-presets] connection/webServer unavailable; panel disabled')
       return
     }
-    const handler = async (req, res) => {
-      let rejection
-      try {
-        rejection = typeof connection.requestRejection === 'function' ? connection.requestRejection(req) : undefined
-      } catch (error) {
-        res.writeHead(500)
-        res.end('admission failed')
-        return
-      }
-      if (typeof rejection === 'number') {
-        res.writeHead(rejection)
-        res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
-        return
-      }
-      let admission
-      try {
-        admission = connection.admit(req)
-      } catch (error) {
-        res.writeHead(500)
-        res.end('admission failed')
-        return
-      }
-      if (admission && 'rejection' in admission) {
-        res.writeHead(admission.rejection)
-        res.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
-        return
-      }
-      if (!admission || !admission.peer || !admission.peer.principal || admission.peer.principal.kind !== 'owner') {
-        res.writeHead(403)
-        res.end('forbidden')
-        return
+    const handler = async (req, res, admittedPeer) => {
+      // DSH 0.3's WebServer already admitted the request through its auth
+      // policy and passes the authenticated Peer to the route handler; calling
+      // connection.admit() again through the traced service proxy would require
+      // injecting connection.authentication from this plugin.
+      if (admittedPeer !== undefined) {
+        if (!admittedPeer || !admittedPeer.principal || admittedPeer.principal.kind !== 'owner') {
+          res.writeHead(403)
+          res.end('forbidden')
+          return
+        }
+      } else {
+        let rejection
+        try {
+          rejection = typeof connection.requestRejection === 'function' ? connection.requestRejection(req) : undefined
+        } catch (error) {
+          res.writeHead(500)
+          res.end('admission failed')
+          return
+        }
+        if (typeof rejection === 'number') {
+          res.writeHead(rejection)
+          res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
+          return
+        }
+        let admission
+        try {
+          admission = connection.admit(req)
+        } catch (error) {
+          res.writeHead(500)
+          res.end('admission failed')
+          return
+        }
+        if (admission && 'rejection' in admission) {
+          res.writeHead(admission.rejection)
+          res.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
+          return
+        }
+        if (!admission || !admission.peer || !admission.peer.principal || admission.peer.principal.kind !== 'owner') {
+          res.writeHead(403)
+          res.end('forbidden')
+          return
+        }
       }
       const pathname = new URL(req.url || '/', 'http://dsh.internal').pathname
       const endpoint = pathname.startsWith(RPC_PATH + '/') ? pathname.slice(RPC_PATH.length + 1) : ''

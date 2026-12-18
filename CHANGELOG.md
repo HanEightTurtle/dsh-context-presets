@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.6.1 — 2026-12-18
+
+过渡版本：适配当前 DSH 0.3.0-rc.3 的宿主 API 变化，同时保留 DSH 0.2.x 可用；下一版本 0.7.0 起只支持 DSH 0.3.0-rc.3 及更新版本。
+
+- Host 兼容层：工具列表兼容 0.2 的 `ctx.tools.schemas()`/`definitions()` 与 0.3 的 `ctx.tools.getAll()`；工具层条目兼容 `ToolRegistration { definition }` 与直接 `ToolDefinition`；工具调用准入兼容 0.2 的 `context.toolSet.view()` 与 0.3 的 `context.toolStep.declarations`；PTC 或根注册表缺失时从已注册 layer 补全会话捕获与清单工具。
+- prompt layers：同时读取 0.2 的 `NamedEntries` sections 与 0.3 的 `Map<string, SectionRegistration[]>`，保留休眠 preset scope 的段落归属。
+- 技能影子注册补 `source: 'runtime'`，符合 0.3 的 `SkillRegistration` 形状。
+- `peerDependencies` 增加 `>=0.3.0-rc.3 <0.4.0-0`，支持范围扩大到当前 DSH 版本；`react` 扩展为 `^18.2.0 || ^19.3.1`，新增 optional peer `react-dom`；`check-manifest` 校验这三个 peer 声明。
+- 面板 RPC 改走宿主公开的 `connection.rpc.handle` 通道（DSH 0.2 与 0.3 都有），由宿主负责鉴权、envelope 和 WebServer 路由；修复 DSH 0.3 下手动路由调用 `connection.admit()` 因 Cordis 注入检查返回 500 admission failed、面板不可用的问题。无 `rpc.handle` 的宿主/测试替身保留手动路由回退，并优先使用 WebServer 传入的已认证 peer。
+- selftest 增加 DSH 0.3 宿主形状回归（`tools.getAll`/layer 定义、分组 prompt layers、`toolStep`、限制重试路径、技能影子 `source`、上下文影子）；文档同步更新。
+
 ## 0.6.0 — 2026-12-16
 
 把 Agent 预设纳入目录并补齐会话注入捕获，所有来源在同一份目录里可见。

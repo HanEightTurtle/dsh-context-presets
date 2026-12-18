@@ -24,5 +24,7 @@ Thumbs.db
 .vscode/
 coverage/
 
-# Private agent instructions
+# Private agent instructions and local maintenance
+/temp/
+/.local/
 AGENTS.md

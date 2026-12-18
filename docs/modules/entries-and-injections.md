@@ -1,0 +1,34 @@
+# 条目、通道与会话注入
+
+## 职责
+
+本模块维护目录条目模型、通道、启用/禁用与改写规则、全局清单、会话上下文页及会话注入的捕获/禁用语义；预设与绑定见 [预设与绑定](presets-and-bindings.md)，落盘格式见 [捕获与状态](capture-and-state.md)。
+
+## 条目与通道
+
+- 通道：全部 / 系统提示段落 / 运行时上下文 / 工具 schema / 技能目录 / 会话中注入；每行带通道徽标；开关即启用/禁用（无 `only` 模式）。
+- 来源：DSH 自带 / Agent 预设 / 插件 / MCP / 技能 / 会话注入；分组按来源与具体提供方（如 MCP 的 playwright、codegraph 各自成组）；组内“全选/取消全选”只作用于当前筛选结果；同来源同服务器保持目录顺序，开关不改变排序。
+- 偏离默认：改写条目标「已改写」；禁用不加文字徽标，只看行首开关；运行时上下文的「风险」徽标在被禁用/改写时出现（working-directory:current、sandbox:policy、approval:policy 及 required 上下文，进入 `RISK_CONTEXTS`/宿主 required 判断）。
+- 工具 schema 只能开关不能改写；技能按名禁用通过注册同名不可调用影子技能实现，技能目录在下一次 pre-step 生效；运行时上下文禁用/改写通过 agent scope 注册同名 provider 影子，保留 order/required/interpolate，宿主升级后 layers 不可用时退化为只对 optional 上下文生效。
+- persona 前后缀替换宿主的 `deployment:persona-prefix` / `deployment:persona-suffix`；写入前插值当前组装已知 `{{变量}}`（如 `{{model}}`），未知 `{{...}}` 保持字面量，避免 `renderPrompt` 报错；“原文/编辑”基于插值后文本，写入覆盖会固定当时动态值。
+- 过滤项：状态（全部/已启用/已禁用/已修改，带数量）与来源下拉；会话页状态过滤为全部/启用/禁用/此会话未带；过滤工具栏右侧显示当前筛选结果总字符与“显示 x / 共 y 条”。
+- 概览页只对当前选中预设做字符预估（段落/上下文/工具/技能/启用条目数和最重的分组），不读取会话、不显示宿主实测。
+
+## 会话注入
+
+- 经由 `agent/pre-step` 决策进入模型的消息都可按条目开关；包括 preset 注入（`time-context`、`agent-instructions`、`plan-mode`、`skill-catalog`、`skill-invocation`、`tool-jobs`、`repeat-tool-reminder`、`tmux-context`、`tool-goal`）与宿主/插件注入（`model-selection`、`working-directory`、`schedule`、`goal`、`user-approval`、`user-question-reply`、`subagent-settled`、`agent-message`、`session-reference`、`ptc-mode`、`action-cards`、`cordis-host-runner` 等），未知第三方 pre-step 注入在捕获里也可开关。
+- 直接写入会话的 `developer/message`（`tool-registry`）、`compaction checkpoint`、由装配重建的 `runtime-context`（由运行时上下文条目控制）与段落/上下文派生的 `system/message` 在界面只读；普通用户/助手消息不算注入。
+- 捕获方式：以 `prepend` 监听 `agent/pre-step`，等 `next()` 返回完整决策后记录消息级条目；直接写入的消息按步骤暂存，决策落定后合并；同时监听 `session/event` 补上不经 pre-step 的 `developer/message` 与 `user/message`（compaction checkpoint）。
+- profile 的 `messages` 排除通道在返回决策前过滤可抑制注入（`tool-registry`/`compact-checkpoint` 与装配重建的 `runtime-context` 除外），并在捕获里标为禁用；被过滤消息不进入会话。禁用/改写变化在下一次 pre-step 或显式重新选择预设时生效。
+
+## 全局清单与会话上下文页
+
+- 全局清单：全局 system-prompt 层 + 所有 live agent 组装 + live session/live agent/注册 workspace 技能 + 已落盘捕获技能并集 + 已注册 layer（含无 live agent 的 preset scope）；宿主暴露 `agentPresets` 时经 `compositionInventory` 与 `acquireScope` 把 preset 及绑定 agent scope 归到「Agent 预设」来源；每条带 origin 与 provider，来源无法判断时默认 DSH 自带（不按产品名硬编码表）。
+- 会话页数据来自该会话最近一步捕获 + 全局清单；条目的三条状态：启用/禁用/此会话未带（工具还区分“注册了但这一步未 admit”）；顶部显示会话 id、捕获时间、预设 id、数量、字符数；有宿主实测显示 system/tools；无捕获显示空状态，不用全局清单冒充会话数据。
+- 会话页只读：不提供开关、预设管理或绑定表；点「查看」看条目原文。
+- 会话捕获/预设继承：fork 与 subagent 创建时继承源会话预设（普通 fork 由 session controller 转发源 id；无 parentSession 的按 seed 前缀匹配 live 源会话兜底）；subagent_fork/subagent 按 header.parentSession 继承直接父会话；resume/插件重载只在子会话无自己选择时补一次继承。
+
+## 验证
+
+- `selftest.mjs` 覆盖通道筛选、开关草稿、徽标菜单、time-context 与宿主注入禁用及捕获、未知 pre-step 注入可开关、上下文影子刷新、persona 顺序与变量、MCP 分组、Agent 预设来源归属、fresh subagent 继承与无父级 subagent 跳过、全局清单与会话页状态。
+- 修改条目/注入/来源语义时同步本文、[README.md](../../README.md) 与 `selftest.mjs`。

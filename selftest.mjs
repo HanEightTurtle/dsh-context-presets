@@ -2034,3 +2034,255 @@ if (offlineSwitch.value.workspace !== '/saved') throw new Error('offline model s
 const offlineFile = JSON.parse(readFileSync(stateFile, 'utf8'))
 if (offlineFile.sessions.s1.workspace !== '/saved') throw new Error('offline model switch erased the saved workspace')
 console.log('OFFLINE WORKSPACE REPIN OK')
+
+// --- DSH 0.3 host shape: getAll() tools, grouped prompt layers, toolStep --------
+function makeModernHostCtx() {
+  let mountedHost = null
+  let modernRpc = null
+  const modernHandlers = new Map()
+  const modernAgents = new Map()
+  const modernPresetKey = { modernPreset: true }
+  const modernRestrictedTools = []
+  const modernRestrictAttempts = []
+  const modernShadowedContexts = []
+  const modernSkillRegistrations = []
+  const modernOn = (event, fn) => {
+    const list = modernHandlers.get(event) || []
+    list.push(fn)
+    modernHandlers.set(event, list)
+    return () => {}
+  }
+  const modernRunCode = { name: 'run_code', description: 'run', parameters: { type: 'object' } }
+  const modernTool = { name: 'modern_tool', description: 'modern tool', parameters: { type: 'object' } }
+  const modernConditional = { name: 'conditional_modern', description: 'conditional modern', parameters: { type: 'object' } }
+  const modernMcp = { name: 'mcp__modern__search', description: 'modern search', parameters: { type: 'object' } }
+  const modernGlobalLayer = {
+    sections: new Map([['harness:identity', [{ definition: { name: 'harness:identity', order: -1000, text: 'modern identity' } }]]]),
+    contexts: { values: () => [] },
+    tools: { entries: () => new Map([['run_code', modernRunCode], ['mcp__modern__search', modernMcp]]).entries() },
+  }
+  const modernScopedLayer = {
+    sections: new Map([
+      ['modern:preset-section', [{ definition: { name: 'modern:preset-section', order: 60, text: 'modern preset section' } }]],
+    ]),
+    contexts: { values: () => [] },
+    tools: { entries: () => new Map([['modern_tool', modernTool], ['conditional_modern', modernConditional]]).entries() },
+  }
+  const modernLayers = {
+    global: modernGlobalLayer,
+    scoped: new Map([[modernPresetKey, modernScopedLayer]]),
+    merge(scope, pick) {
+      const merged = new Map(pick(modernGlobalLayer).entries())
+      // The real ScopedLayers walks the scope chain; this fixture represents
+      // an agent whose chain includes the preset layer.
+      const layer = scope !== undefined ? modernScopedLayer : undefined
+      if (layer !== undefined) for (const [name, value] of pick(layer).entries()) merged.set(name, value)
+      return merged
+    },
+  }
+  const modernToolsService = {
+    layers: modernLayers,
+    getAll(scope) {
+      // A PTC-like root: only run_code is a root entry. The plugin must still
+      // discover scoped/registered tools from layers for inventory/capture.
+      if (scope === undefined) return [modernRunCode, modernMcp]
+      return [modernRunCode]
+    },
+    restrict({ deny }) {
+      modernRestrictAttempts.push([...(deny || [])])
+      if ((deny || []).includes('run_code')) {
+        throw new Error('tools.restrict() cannot name reserved PTC program entry "run_code"; restrict the tools programs call instead')
+      }
+      modernRestrictedTools.push(...(deny || []))
+      return () => {}
+    },
+  }
+  const modernAgentTools = {
+    getAll: (scope) => modernToolsService.getAll(scope),
+    layers: modernLayers,
+    restrict: (filter) => modernToolsService.restrict(filter),
+  }
+  const modernSkillsService = {
+    list: async () => [{ name: 'modern-skill', description: 'Modern skill', provider: 'dsh-skill' }],
+    register: (skill) => { modernSkillRegistrations.push(skill); return () => {} },
+  }
+  const modernSystemPrompt = {
+    layers: {
+      ...modernLayers,
+      merge(scope, pick) {
+        if (pick(modernGlobalLayer) === modernGlobalLayer.contexts) {
+          return new Map([
+            ['working-directory:current', { order: 10, required: true, text: 'cwd' }],
+            ['modern:ctx', { order: 20, required: false, text: 'old ctx' }],
+          ])
+        }
+        return modernLayers.merge(scope, pick)
+      },
+    },
+    assemble: async () => ({
+      sections: [
+        { name: 'harness:identity', order: -1000, text: 'modern identity' },
+        { name: 'modern:preset-section', order: 60, text: 'modern preset section' },
+      ],
+      contexts: [{ name: 'working-directory:current', text: 'cwd' }, { name: 'modern:ctx', text: 'modern ctx' }],
+      tools: [modernRunCode],
+      variables: {},
+    }),
+    context(entry) { modernShadowedContexts.push(entry); return () => {} },
+  }
+  const modernAgentPresets = {
+    compositionInventory: async () => [{ id: 'modern-preset', rows: [] }],
+    acquireScope: async () => ({ key: modernPresetKey, [Symbol.asyncDispose]: async () => {} }),
+    composedPreset: () => 'modern-preset',
+    presetForSession: () => 'modern-preset',
+  }
+  const modernSession = {
+    id: 'session-modern',
+    header: { cwd: '/modern' },
+    surface: { nodes: [] },
+    eventAt: () => undefined,
+    snapshotEvents: () => [],
+  }
+  const modernAgent = {
+    session: modernSession,
+    model: { current: () => ({ provider: 'cpa', model: 'modern-model' }) },
+    ctx: {
+      on: (event, fn) => modernOn('agent:' + event, fn),
+      effect(fn) { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
+      inject(deps, callback) {
+        callback({
+          tools: modernAgentTools,
+          skills: modernSkillsService,
+          systemPrompt: modernSystemPrompt,
+          effect(fn) { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
+        })
+        return { dispose: async () => {} }
+      },
+    },
+  }
+  modernAgents.set('session-modern', modernAgent)
+  const modernCtx = {
+    on: modernOn,
+    get(name) {
+      if (name === 'skills') return modernSkillsService
+      if (name === 'agentPresets') return modernAgentPresets
+      if (name === 'agents') return { get: (id) => modernAgents.get(id), list: () => [...modernAgents.values()] }
+      if (name === 'sessions') return { get: (id) => (id === 'session-modern' ? modernSession : undefined), list: () => [modernSession] }
+      if (name === 'workspaceRegistry') return { list: () => [] }
+      if (name === 'sessionProjections') return { snapshot: () => ({ values: { modelSelection: { pending: null, lastUsed: null } } }) }
+      return undefined
+    },
+    systemPrompt: modernSystemPrompt,
+    tools: modernToolsService,
+    effect(fn) { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
+    inject(deps, callback) {
+      callback({
+        tools: modernAgentTools,
+        skills: modernSkillsService,
+        connection: {
+          rpc: {
+            handle(channel, handler) {
+              modernRpc = { channel, handler }
+              return () => Promise.resolve()
+            },
+          },
+          admit() { throw new Error('connection.rpc.handle path must not call admit') },
+        },
+        webServer: { register(definition) { mountedHost = definition; return () => {} } },
+        effect(fn) { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
+      })
+    },
+  }
+  const callOn = async (method, payload) => {
+    if (modernRpc === null) throw new Error('modern Host did not register the RPC channel')
+    if (modernRpc.channel !== '/context-presets-rpc') throw new Error('modern RPC channel wrong: ' + modernRpc.channel)
+    if (mountedHost !== null) throw new Error('modern Host fell back to the manual webServer route')
+    return modernRpc.handler(method, payload, new AbortController().signal, { principal: { kind: 'owner' } })
+  }
+  return {
+    ctx: modernCtx,
+    call: callOn,
+    handlers: modernHandlers,
+    agent: modernAgent,
+    restrictedTools: modernRestrictedTools,
+    restrictAttempts: modernRestrictAttempts,
+    shadowedContexts: modernShadowedContexts,
+    skillRegistrations: modernSkillRegistrations,
+  }
+}
+const modernHost = makeModernHostCtx()
+apply(modernHost.ctx)
+for (const fn of modernHost.handlers.get('agent/created') || []) await fn({ agent: modernHost.agent, source: 'startup' })
+const modernScan = await modernHost.call('rescan', {})
+if (!modernScan.ok || !modernScan.value.capture) throw new Error('modern rescan failed')
+const modernSections = modernScan.value.capture.sections
+const modernPresetSection = modernSections.find((row) => row.name === 'modern:preset-section')
+if (!modernPresetSection || modernPresetSection.origin !== 'preset' || modernPresetSection.provider !== 'modern-preset') {
+  throw new Error('0.3 grouped prompt layer section missing: ' + JSON.stringify(modernPresetSection))
+}
+const modernToolRows = modernScan.value.capture.tools
+const modernToolRow = modernToolRows.find((row) => row.name === 'modern_tool')
+if (!modernToolRow || modernToolRow.origin !== 'preset' || modernToolRow.provider !== 'modern-preset' || !modernToolRow.preview.includes('modern tool')) {
+  throw new Error('0.3 direct ToolDefinition layer row missing: ' + JSON.stringify(modernToolRow))
+}
+if (!modernToolRows.some((row) => row.name === 'mcp__modern__search')) throw new Error('0.3 getAll() global tool missing from inventory')
+const modernProfile = {
+  id: 'modern-profile', label: 'Modern profile', description: '',
+  sections: { mode: 'all', names: [], replace: {} },
+  contexts: { mode: 'except', names: ['modern:ctx'], replace: {} },
+  skills: { mode: 'except', names: ['modern-skill'], replace: {} },
+  tools: { mode: 'except', names: ['run_code', 'modern_tool'], replace: {} },
+  prompt: { prefix: '', suffix: '' },
+}
+const modernSaved = await modernHost.call('save-profile', { profile: modernProfile })
+if (!modernSaved.ok) throw new Error('modern profile save failed: ' + JSON.stringify(modernSaved.error))
+const modernPinned = await modernHost.call('set-session', { session: 'session-modern', profile: 'modern-profile' })
+if (!modernPinned.ok) throw new Error('modern profile pin failed')
+if (!modernHost.restrictedTools.includes('modern_tool')) throw new Error('0.3 tool restriction was not applied: ' + JSON.stringify(modernHost.restrictedTools))
+if (modernHost.restrictedTools.includes('run_code')) throw new Error('0.3 restrict() kept reserved run_code after retry')
+if (!modernHost.restrictAttempts.some((list) => list.includes('run_code'))) throw new Error('0.3 run_code restriction path not exercised')
+if (!modernHost.skillRegistrations.some((skill) => skill.name === 'modern-skill' && skill.source === 'runtime')) {
+  throw new Error('0.3 skill shadow missing runtime source: ' + JSON.stringify(modernHost.skillRegistrations))
+}
+if (!modernHost.shadowedContexts.some((entry) => entry.name === 'modern:ctx' && entry.text === '')) {
+  throw new Error('0.3 context shadow missing: ' + JSON.stringify(modernHost.shadowedContexts))
+}
+const modernAssembly = {
+  sections: [
+    { name: 'harness:identity', order: -1000, text: 'modern identity' },
+    { name: 'modern:preset-section', order: 60, text: 'modern preset section' },
+  ],
+  contexts: [{ name: 'working-directory:current', text: 'cwd' }, { name: 'modern:ctx', text: 'modern ctx' }],
+  variables: { model: 'modern-model' },
+}
+const modernWaterfall = (modernHost.handlers.get('system-prompt/assemble') || [])[0]
+const modernStepContext = {
+  agent: modernHost.agent,
+  scope: modernHost.agent,
+  modelSelection: { provider: 'cpa', model: 'modern-model' },
+  toolStep: { declarations: [{ name: 'run_code', description: 'run', parameters: { type: 'object' } }] },
+}
+const modernOut = await modernWaterfall(modernAssembly, modernStepContext, async () => modernAssembly)
+if (!modernOut.sections.some((section) => section.name === 'harness:identity')) throw new Error('modern waterfall lost its sections')
+const modernState = await modernHost.call('state', { session: 'session-modern' })
+if (!modernState.ok) throw new Error('modern state failed: ' + JSON.stringify(modernState.error))
+const modernCaptureTools = modernState.value.capture.tools
+const modernCaptureTool = modernCaptureTools.find((row) => row.name === 'modern_tool')
+if (!modernCaptureTool || modernCaptureTool.blocked !== true || modernCaptureTool.on !== false || modernCaptureTool.present !== true) {
+  throw new Error('modern tool capture state wrong: ' + JSON.stringify(modernCaptureTool))
+}
+const modernConditionalRow = modernCaptureTools.find((row) => row.name === 'conditional_modern')
+if (!modernConditionalRow || modernConditionalRow.on !== false || modernConditionalRow.present !== true || modernConditionalRow.blocked !== false) {
+  throw new Error('0.3 toolStep admission was not applied: ' + JSON.stringify(modernConditionalRow))
+}
+const modernRunCodeRow = modernCaptureTools.find((row) => row.name === 'run_code')
+if (!modernRunCodeRow || modernRunCodeRow.on !== true) throw new Error('0.3 admitted root tool state wrong: ' + JSON.stringify(modernRunCodeRow))
+const modernError = await modernHost.call('save-profile', { profile: { id: 'bad id', label: 'x' } })
+if (modernError.ok !== false || modernError.error.code !== 'context-presets/error' || typeof modernError.error.message !== 'string') {
+  throw new Error('0.3 rpc.handle error result malformed: ' + JSON.stringify(modernError))
+}
+console.log('MODERN HOST COMPAT OK', JSON.stringify({
+  sections: modernSections.map((row) => row.name),
+  tools: modernToolRows.map((row) => [row.name, row.origin]),
+  restricted: modernHost.restrictedTools,
+}))

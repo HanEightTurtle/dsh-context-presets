@@ -52,6 +52,14 @@ if (!patch.includes('name: ' + pkg.name)) fail(dsh.bundle.patch + ' does not ins
 for (const name of Object.keys(pkg.dependencies || {})) {
   if (name.startsWith('@deepseek-ai/')) fail('@deepseek-ai packages must be peerDependencies, not dependencies: ' + name)
 }
+for (const name of ['@deepseek-ai/dsh', 'react', 'react-dom']) {
+  if (typeof (pkg.peerDependencies || {})[name] !== 'string' || pkg.peerDependencies[name].length === 0) {
+    fail('peerDependencies.' + name + ' must declare a version range')
+  }
+  if (!pkg.peerDependenciesMeta || pkg.peerDependenciesMeta[name]?.optional !== true) {
+    fail('peerDependenciesMeta.' + name + '.optional must be true')
+  }
+}
 
 for (const locale of ['en', 'zh']) {
   const file = 'locale/' + locale + '.json'
