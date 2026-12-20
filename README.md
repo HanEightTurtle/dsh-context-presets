@@ -15,7 +15,7 @@
 
 ## 交互
 
-- **分享**：条目页工具栏的「导出」把当前草稿序列化成 JSON 复制到剪贴板（浏览器拒绝剪贴板时弹窗手动复制）；「导入」优先读剪贴板，失败则弹窗粘贴。导入会作为新的根预设加入（id 自动去重为 `imported` / `imported2`，label 加「（导入）」），不会覆盖现有预设，也不会被分支继承规则截断。只分享预设本身，不含绑定和会话锁定。
+- **分享**：条目页工具栏的「导出」把当前草稿序列化成 JSON 复制到剪贴板（浏览器拒绝剪贴板时弹窗手动复制）；「导出全部」把当前预设及其全部分支（含未应用草稿）导出为预设树 JSON（格式 v2；选中的若是分支会先合并父级配置再作为新树根导出，后代保留相对父级的 `own` 增量）；「导入」优先读剪贴板，失败则弹窗粘贴，同时接受单预设 v1 与预设树 v2。导入会作为新的根预设（或一棵保持继承层级的分支树）加入：根 id 自动去重为 `imported` / `imported2`，后代按新父级分配 `<newParent>-N` 的 id 并重映射 `parentId`，根的 label 加「（导入）」，分支 label 保持不变。整棵树原子落盘，不覆盖现有预设，也不会被分支继承规则截断。只分享预设本身，不含绑定和会话锁定。
 - **会话跟随预设名**：新会话在发送第一条消息前按当前工作区 / 模型预览绑定（徽标显示「待发送」）；第一条用户消息进入步骤时，把会话记录为当时的预设 id（不再复制整份预设快照）。解析顺序是：会话手动选择 > 绑定表中第一条匹配行 > 默认预设。自动会话在每次步骤前重新解析；修改绑定表后会立即重解析已固定且能定位工作区的自动会话，手动固定的会话不受影响。这样 `state.json` 每个会话只存一个 id，预设频繁修改不会成倍占用磁盘；代价是预设修改可能使当前会话的 prompt cache 前缀失效。要切换预设仍可在输入框徽标里重新选择。
 - **草稿 + 应用**：开关、文本改写、persona、绑定表全部先进入草稿；顶部「有未应用的修改」（并标出预设草稿数与绑定）点「应用」才写盘，「放弃」全部还原。
 - **条目通道**：主入口是全部 / 系统提示段落 / 运行时上下文 / 工具 schema / 技能目录 / 会话中注入；会话上下文页提供同样的通道并展示该会话实际带/未带的条目。每行带通道徽标。会话注入里凡是经由 `agent/pre-step` 决策进入模型的消息都可以像其他条目一样开关，包括 preset 声明的注入（`time-context`、`agent-instructions`、`latest-reminder`、`plan-mode`、`skill-catalog`、`skill-invocation`、`tool-jobs`、`todo-reminder`、`repeat-tool-reminder`、`tmux-context`、`tool-goal`）和宿主/插件注入（`model-selection`、`working-directory`、`schedule`、`goal`、`user-approval`、`user-question-reply`、`subagent-settled`、`agent-message`、`team-message`、`session-reference`、`ptc-mode`、`action-cards`、`session-auto-resume`、`cua-activity`、`cua-inputs-released`、`cua-held-inputs`、`cordis-host-runner` 等）；未知的第三方 pre-step 注入在会话捕获里也会按可开关处理。直接写入会话的事件（`tool-registry`、`compaction checkpoint`）、由装配重新生成的 `runtime-context`（其内容由运行时上下文条目控制）和由段落/上下文字段派生的 `system/message` 保持只读。系统提示段落禁用/改写通过空文本撤回生效；宿主 preset 使用 `complete: true` 提示时通过 agent scope 的同名 section 影子控制，会话捕获只列出实际生效的 complete 段落，并保留改写前的原文与“已改写”标记。
@@ -62,8 +62,8 @@
 |---|---|---|
 | $DSH_HOME/storages/context-presets/state.json | 6 | STATE_VERSION |
 | $DSH_HOME/storages/context-presets/catalog.json | 1 | CATALOG_VERSION |
-| 预设导出 JSON（`kind: dsh-context-presets/profile`） | 1 | client.js |
-| 插件包版本 | 0.7.0 | package.json / `export const version` |
+| 预设导出 JSON（`kind: dsh-context-presets/profile`） | 1（单预设）/ 2（预设树 `profiles`） | client.js |
+| 插件包版本 | 0.8.0 | package.json / `export const version` |
 
 版本对不上的 catalog.json 不读，插件启动后按「没有缓存」的路径重新扫描一次；state.json v1 / v2 / v3 / v4 / v5 会在加载时迁移为 v6（v1 丢弃会话里的整份快照，v2/v3 把旧绑定数据合并成一张表并按“两项都填的行在前、只填一项的行在后”排序，v4 为分支推导 `own` 并按新的父级继承规则规范化，v5 补上 profile 的 `messages` 通道；v1-v3 没有分支概念，所有旧 profile 都保留为根，不会被 id 前缀重新挂到父级），state.json 的版本高于当前插件时拒绝加载、也拒绝写回（避免旧插件把新格式降级覆盖），只保持只读的默认状态。
 
@@ -82,7 +82,7 @@
 
 ## 安装 / 更新
 
-当前版本：0.7.0（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH 0.3.0-rc.3 起至 0.4.0 之前（在 peerDependencies 中声明，optional；范围写成显式预发布分支，0.3.0-rc.3 及之后的 0.3 预发布匹配）；客户端运行在 React 19（`react` / `react-dom` 为 optional peer，`^19.3.1`）。许可：MIT，见 [LICENSE](LICENSE)。
+当前版本：0.8.0（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH 0.3.0-rc.3 起至 0.4.0 之前（在 peerDependencies 中声明，optional；范围写成显式预发布分支，0.3.0-rc.3 及之后的 0.3 预发布匹配）；客户端运行在 React 19（`react` / `react-dom` 为 optional peer，`^19.3.1`）。许可：MIT，见 [LICENSE](LICENSE)。
 
 `package.json` 声明了 `dsh.bundle`（指向 `cordis.patch.yml`）与 `dsh.client`，所以这个仓库可以直接用 `dsh plugin add` 安装，前端面板由宿主挂载；`@deepseek-ai/*` 只作为 peer，不作为硬依赖。
 
@@ -92,7 +92,7 @@
 
 发布到 npm 后，也可以按版本号安装（明确写版本，避免 pnpm 跳过 24 小时内发布的新版本）：
 
-    dsh plugin --profile web add dsh-context-presets@0.7.0
+    dsh plugin --profile web add dsh-context-presets@0.8.0
 
 也可以在 Web 的 **Plugins → Add plugin** 里选择本地目录；插件包已包含 `locale/*.json`、`icon.svg`、`icon-180.png` 和 bundle 展示字段。或者覆盖 profile 的 node_modules/dsh-context-presets 下的 index.js / client.js / package.json / README.md / locale / icon.svg / icon-180.png 再重启。
 
@@ -134,7 +134,7 @@
     npm run check
     npm test
 
-catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调整（selftest 设成 30ms）。check 做语法检查 + `scripts/check-manifest.mjs`（版本一致性、exports/files 目标、bundle patch、`@deepseek-ai/*` 只走 peer、locale 元数据与键对齐、`icon.svg` 大小/格式、`icon-180.png` 方形位图与打包、以及可选的 `screenshots.json` 规则、客户端 `t()` 键覆盖），test 跑离线 selftest（使用仓库根目录的 .test-home，不碰真实 state）。selftest 覆盖：DSH 0.3 宿主形状（`connection.rpc.handle` 通道注册与错误 envelope、owner gate、`tools.getAll`/layer/included registry 的 `ToolDefinition`、分组 prompt layers、`complete: true` 段落捕获/影子与原文标记、`toolStep` 准入、技能影子 `source`）、严格服务访问（未 inject 属性抛错与 projection 回退）、前向工具 deny 与迟到工具捕获、上下文影子刷新与未知变量保护、persona 段顺序与变量、PTC 判定与步骤级 SDK 快照、`state` 纯读与 `sync-selection`、换模型后的下一步与手动预设切模型刷新、工作区/模型合并绑定与“绑定变更立即重解析已固定自动会话”、绑定基线冲突拒绝、绑定表拖动排序与箭头按钮移除、MCP 按服务器分组、Agent 预设来源归属与会话注入捕获、time-context 与宿主注入禁用及捕获状态、未知 pre-step 注入可开关、拒绝步骤不覆盖已准入捕获、fresh subagent 继承与无父级 subagent 跳过、catalog 坏数据归一化与格式化落盘、多实例共享 state、写盘失败回滚与锁失败拒绝、超限严格拒绝、v3/v4/v5→v6 迁移、旧根 id（如 `codex-2`）不被误判为分支、显式 `parentId` 与 v4 `own` 推导、旧存储目录迁移、未来版本拒绝写回、按需捕获与 catalog 预算、`knownRev` 的 `unchanged` 小包、`apply` 批量写入，以及一个带真实 effect / state 更新的客户端交互 smoke（页面加载、绑定表、分组全选、预设树同级/分支/整棵子树复制、删除父预设连删整棵子树、分支继承与可见字符总量、通道筛选、开关草稿、保存期间继续编辑、抽屉目标删除保护、绑定基线提交、徽标菜单）和客户端 fork hook 重叠卸载回归。`npm version patch|minor` 会先跑这两个（preversion），`npm publish` 前再跑一次（prepublishOnly）。
+catalog 落盘 debounce 默认 5s，可用 `DSH_CONTEXT_PRESETS_PERSIST_MS` 调整（selftest 设成 30ms）。check 做语法检查 + `scripts/check-manifest.mjs`（版本一致性、exports/files 目标、bundle patch、`@deepseek-ai/*` 只走 peer、locale 元数据与键对齐、`icon.svg` 大小/格式、`icon-180.png` 方形位图与打包、以及可选的 `screenshots.json` 规则、客户端 `t()` 键覆盖），test 跑离线 selftest（使用仓库根目录的 .test-home，不碰真实 state）。selftest 覆盖：DSH 0.3 宿主形状（`connection.rpc.handle` 通道注册与错误 envelope、owner gate、`tools.getAll`/layer/included registry 的 `ToolDefinition`、分组 prompt layers、`complete: true` 段落捕获/影子与原文标记、`toolStep` 准入、技能影子 `source`）、严格服务访问（未 inject 属性抛错与 projection 回退）、前向工具 deny 与迟到工具捕获、上下文影子刷新与未知变量保护、persona 段顺序与变量、PTC 判定与步骤级 SDK 快照、`state` 纯读与 `sync-selection`、换模型后的下一步与手动预设切模型刷新、工作区/模型合并绑定与“绑定变更立即重解析已固定自动会话”、绑定基线冲突拒绝、绑定表拖动排序与箭头按钮移除、MCP 按服务器分组、Agent 预设来源归属与会话注入捕获、time-context 与宿主注入禁用及捕获状态、未知 pre-step 注入可开关、拒绝步骤不覆盖已准入捕获、fresh subagent 继承与无父级 subagent 跳过、catalog 坏数据归一化与格式化落盘、多实例共享 state、写盘失败回滚与锁失败拒绝、超限严格拒绝、v3/v4/v5→v6 迁移、旧根 id（如 `codex-2`）不被误判为分支、显式 `parentId` 与 v4 `own` 推导、旧存储目录迁移、未来版本拒绝写回、按需捕获与 catalog 预算、`knownRev` 的 `unchanged` 小包、`apply` 批量写入，以及一个带真实 effect / state 更新的客户端交互 smoke（页面加载、绑定表、分组全选、预设树同级/分支/整棵子树复制、删除父预设连删整棵子树、分支继承与可见字符总量、通道筛选、开关草稿、保存期间继续编辑、抽屉目标删除保护、绑定基线提交、导出当前/导出全部（含分支与草稿）和导入预设树、徽标菜单）和客户端 fork hook 重叠卸载回归。`npm version patch|minor` 会先跑这两个（preversion），`npm publish` 前再跑一次（prepublishOnly）。
 
 ## 发布
 

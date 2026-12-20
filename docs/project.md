@@ -12,10 +12,10 @@
 
 ## 当前状态与宿主基线
 
-- 插件版本：`0.7.0`（`package.json` 与 `index.js` 的 `export const version` 必须一致）。
+- 插件版本：`0.8.0`（`package.json` 与 `index.js` 的 `export const version` 必须一致）。
 - 宿主基线：`@deepseek-ai/dsh` `>=0.3.0-rc.3 <0.4.0-0`（optional peer，以当前 DSH 0.3.0-rc.3 为起点，不再兼容 0.2.x）；`react` / `react-dom` `^19.3.1` 为 optional peer；`dsh.client.immediately = true`，注入 connection、locale、ui-conversation、ui-model-selection。Host 侧只使用 DSH 0.3 API：tools 的 `getAll`/layer 直接 `ToolDefinition`（含 `AgentToolRegistry` 等 included registry）、systemPrompt 的分组 `Map<string, SectionRegistration[]>` 与 complete section、步骤准入的 `toolStep.declarations`、`sessionProjections.getProjections`、按 agent scope 派发的 `session/event`；Host 导出 `inject` 只用 `tools`/`systemPrompt`，面板 RPC 通过 `ctx.inject(['connection', 'webServer'])` 走 `connection.rpc.handle` 并只接受 owner peer。
 - 包形态：标准 DSH bundle（`dsh.bundle.patch` 指向 `./cordis.patch.yml`），包含 `locale/*.json`、`icon.svg`、`icon-180.png`；`scripts/check-manifest.mjs` 校验版本/文件/元数据/图标/locale 对齐。
-- 持久化：state 格式 v6、catalog 格式 v1、预设导出 `kind: dsh-context-presets/profile` 格式 v1；state 版本高于当前插件时拒绝加载与写回；写入在独立候选状态上执行，持久化成功后替换内存并更新 revision；文件锁竞争/权限/IO 失败拒绝写入并校验释放归属，不按年龄自动抢占锁（崩溃遗留锁人工确认后移除）。
+- 持久化：state 格式 v6、catalog 格式 v1、预设导出 `kind: dsh-context-presets/profile` 格式 v1（单预设）/ v2（预设及其分支树）；state 版本高于当前插件时拒绝加载与写回；写入在独立候选状态上执行，持久化成功后替换内存并更新 revision；文件锁竞争/权限/IO 失败拒绝写入并校验释放归属，不按年龄自动抢占锁（崩溃遗留锁人工确认后移除）。
 
 ## 范围与约束
 

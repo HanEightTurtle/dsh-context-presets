@@ -20,7 +20,7 @@ export const name = 'context-presets'
 // The host half does not depend on the web transport: the panel RPC attaches
 // through ctx.inject(['connection', 'webServer']) when both services exist.
 export const inject = ['tools', 'systemPrompt']
-export const version = '0.7.0'
+export const version = '0.8.0'
 
 const RPC_PATH = '/context-presets-rpc'
 // state.json and catalog.json are the only documents that outlive the process,

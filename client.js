@@ -1,4 +1,4 @@
-// dsh-context-presets client half (v0.7.0).
+// dsh-context-presets client half (v0.8.0).
 //
 // The main panel is the global catalog. Every edit is staged; "应用" writes.
 // Tabs: entries / merged workspace-and-model bindings / overview. Profile
@@ -68,6 +68,8 @@ window.__ModuleLoader__.load({
       "entries.settings": "预设设置",
       "entries.settingsHide": "收起设置",
       "entries.export": "导出",
+      "entries.exportAll": "导出全部",
+      "entries.exportAllTitle": "导出当前预设及其全部分支（包含未应用的草稿）",
       "entries.import": "导入",
       "entries.enableAll": "全部启用",
       "entries.groupEnableAll": "全选",
@@ -186,9 +188,11 @@ window.__ModuleLoader__.load({
       "drawer.missing": "这次捕获里没有这条。先发一条消息，或点“重新扫描”。",
       "drawer.targetGone": "目标预设已被删除；这里的编辑内容保留供复制，但不会写入其他预设。",
       "share.export": "导出预设",
+      "share.exportAll": "导出预设及分支",
       "share.import": "导入预设",
       "share.exportHint": "复制下面的 JSON 分享给别人。导出的是当前草稿（未应用的修改也会包含）。",
-      "share.importHint": "粘贴别人的预设 JSON；导入后作为新预设，不会覆盖现有预设。",
+      "share.exportAllHint": "复制下面的 JSON 分享给别人。导出的是当前预设及其全部分支的草稿（未应用的修改也会包含）。",
+      "share.importHint": "粘贴别人的预设或预设树 JSON；导入后作为新预设（分支保持继承层级），不会覆盖现有预设。",
       "share.copy": "复制到剪贴板",
       "share.copied": "已复制",
       "share.copyFailed": "复制失败，请手动全选复制",
@@ -196,9 +200,12 @@ window.__ModuleLoader__.load({
       "share.readFailed": "读取剪贴板失败，请手动粘贴",
       "share.importAction": "导入",
       "share.invalid": "不是有效的预设 JSON",
+      "share.invalidTree": "预设树格式无效：包含重复 id 或循环父子关系",
       "share.missingFields": "预设缺少 sections/contexts/tools/skills 字段",
       "notice.copied": "已复制当前预设到剪贴板",
+      "notice.copiedAll": "已复制当前预设及全部分支到剪贴板",
       "notice.imported": "已导入：{label}",
+      "notice.importedMany": "已导入 {count} 个预设：{label}",
       "notice.created": "已新增：{label}（{id}）",
       "notice.alsoSaved": "同时保存了草稿：{labels}",
       "notice.deleted": "已删除：{label}",
@@ -276,6 +283,8 @@ window.__ModuleLoader__.load({
       "entries.settings": "Profile settings",
       "entries.settingsHide": "Hide settings",
       "entries.export": "Export",
+      "entries.exportAll": "Export all",
+      "entries.exportAllTitle": "Export this profile with all its branches (including unapplied drafts)",
       "entries.import": "Import",
       "entries.enableAll": "Enable all",
       "entries.groupEnableAll": "Select all",
@@ -394,9 +403,11 @@ window.__ModuleLoader__.load({
       "drawer.missing": "This capture has no such entry. Send a message, or press “Rescan”.",
       "drawer.targetGone": "The target profile was deleted; this edit stays here so you can copy it, but it will not be written to another profile.",
       "share.export": "Export profile",
+      "share.exportAll": "Export profile and branches",
       "share.import": "Import profile",
       "share.exportHint": "Copy the JSON below to share it. The current draft is exported, including unapplied edits.",
-      "share.importHint": "Paste a profile JSON; it is imported as a new profile and never overwrites an existing one.",
+      "share.exportAllHint": "Copy the JSON below to share it. The current profile and all its branches are exported, including unapplied edits.",
+      "share.importHint": "Paste a profile or profile-tree JSON; it is imported as new profile(s) with branch inheritance preserved and never overwrites existing profiles.",
       "share.copy": "Copy to clipboard",
       "share.copied": "Copied",
       "share.copyFailed": "Copy failed; select and copy manually",
@@ -404,9 +415,12 @@ window.__ModuleLoader__.load({
       "share.readFailed": "Could not read the clipboard; paste manually",
       "share.importAction": "Import",
       "share.invalid": "Not a valid profile JSON",
+      "share.invalidTree": "Invalid profile tree: duplicate ids or a cyclic parent link",
       "share.missingFields": "Profile is missing sections/contexts/tools/skills",
       "notice.copied": "Current profile copied to the clipboard",
+      "notice.copiedAll": "Current profile and all branches copied to the clipboard",
       "notice.imported": "Imported: {label}",
+      "notice.importedMany": "Imported {count} profiles: {label}",
       "notice.created": "Created: {label} ({id})",
       "notice.alsoSaved": "Also saved drafts: {labels}",
       "notice.deleted": "Deleted: {label}",
@@ -550,22 +564,132 @@ window.__ModuleLoader__.load({
       return JSON.stringify({ kind: "dsh-context-presets/profile", version: 1, exportedAt: new Date().toISOString(), profile }, null, 2);
     }
 
-    function parseShare(input) {
-      const raw = JSON.parse(input);
-      const profile = raw && raw.profile ? raw.profile : raw;
-      if (!profile || typeof profile !== "object" || Array.isArray(profile)) throw new Error(t("share.invalid"));
-      if (!profile.sections || !profile.contexts || !profile.tools || !profile.skills) throw new Error(t("share.missingFields"));
-      return profile;
+    function shareTreePayload(profiles) {
+      return JSON.stringify({ kind: "dsh-context-presets/profile", version: 2, exportedAt: new Date().toISOString(), profiles }, null, 2);
     }
 
-    // Imports become new roots. A single-token id has no parent under the
-    // profile-tree rule, so an imported branch keeps its full config.
-    function importedRootId(profiles, drafts) {
-      const ids = new Set([...profiles.map((profile) => profile.id), ...Object.keys(drafts || {})]);
+    function parseShare(input) {
+      const raw = JSON.parse(input);
+      let profiles;
+      if (raw && Array.isArray(raw.profiles)) profiles = raw.profiles;
+      else profiles = [raw && raw.profile ? raw.profile : raw];
+      if (profiles.length === 0) throw new Error(t("share.invalid"));
+      for (const profile of profiles) {
+        if (!profile || typeof profile !== "object" || Array.isArray(profile)) throw new Error(t("share.invalid"));
+        if (!profile.sections || !profile.contexts || !profile.tools || !profile.skills) throw new Error(t("share.missingFields"));
+      }
+      return profiles;
+    }
+
+    // Exported branches keep their own delta; the selected root is flattened
+    // into a full standalone root so importing it never needs its old parent.
+    function subtreeExportProfiles(profiles, drafts, rootId) {
+      const savedById = new Map((profiles || []).map((profile) => [profile.id, profile]));
+      const idList = [...savedById.keys(), ...Object.keys(drafts || {})];
+      return profileSubtree(profiles, rootId).map(({ profile }, index) => {
+        const resolved = effectiveDraftProfile(profile.id, drafts || {}, savedById, idList) || profile;
+        const copy = JSON.parse(JSON.stringify(resolved));
+        if (index === 0) {
+          copy.parentId = null;
+          delete copy.own;
+        } else {
+          copy.parentId = profileParent(profile, idList);
+          if (!copy.own || typeof copy.own !== "object" || Array.isArray(copy.own)) copy.own = emptyOwn();
+        }
+        return copy;
+      });
+    }
+
+    // Imports become new roots (or a new root tree). A single-token id has no
+    // parent under the profile-tree rule, so an imported branch keeps its full
+    // config.
+    function importedRootId(profiles, drafts, extraIds) {
+      const ids = new Set([
+        ...profiles.map((profile) => profile.id),
+        ...Object.keys(drafts || {}),
+        ...(extraIds || []),
+      ]);
       let n = 1;
       let id = "imported";
       while (ids.has(id)) { n += 1; id = "imported" + n; }
       return id;
+    }
+
+    function deriveOwnForImport(parent, branch) {
+      const own = emptyOwn();
+      for (const channel of PROFILE_CHANNELS) {
+        const parentChannel = parent && parent[channel];
+        const parentNames = parentChannel && parentChannel.mode === "except" ? (parentChannel.names || []) : [];
+        const branchChannel = branch && branch[channel];
+        const branchNames = branchChannel && branchChannel.mode === "except" ? (branchChannel.names || []) : [];
+        const branchReplace = branchChannel && branchChannel.replace && typeof branchChannel.replace === "object" ? branchChannel.replace : {};
+        for (const name of parentNames) {
+          const enabled = !branchChannel || branchChannel.mode !== "except" || branchNames.indexOf(name) < 0;
+          const replaced = typeof branchReplace[name] === "string";
+          if (enabled || replaced) own[channel].push(name);
+        }
+      }
+      return own;
+    }
+
+    // Rebuild an imported tree under fresh ids, preserving explicit parent
+    // edges and branch deltas. Every profile is created atomically so a bad
+    // tree cannot leave a dangling branch behind.
+    function buildImportedProfiles(incoming, existingIds) {
+      const byId = new Map();
+      const entries = [];
+      for (const profile of incoming) {
+        const rawId = typeof profile.id === "string" ? profile.id.trim() : "";
+        const id = rawId.length > 0 ? rawId : (incoming.length === 1 ? "__imported__" : "");
+        if (id.length === 0 || byId.has(id)) throw new Error(t("share.invalidTree"));
+        byId.set(id, profile);
+        entries.push({ id, profile });
+      }
+      const ids = new Set(byId.keys());
+      const parentOf = new Map();
+      const children = new Map();
+      const roots = [];
+      for (const { id, profile } of entries) {
+        const parent = profileParent(profile, ids);
+        parentOf.set(id, parent);
+        if (parent === null) {
+          roots.push(id);
+          continue;
+        }
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent).push(id);
+      }
+      const used = new Set(existingIds || []);
+      const copies = [];
+      const visited = new Set();
+      const build = (oldId, newId, newParentId, isRoot) => {
+        if (visited.has(oldId)) throw new Error(t("share.invalidTree"));
+        visited.add(oldId);
+        const source = byId.get(oldId);
+        const copy = JSON.parse(JSON.stringify(source));
+        copy.id = newId;
+        copy.parentId = newParentId;
+        if (isRoot) {
+          delete copy.own;
+          const label = typeof copy.label === "string" && copy.label.trim().length > 0 ? copy.label.trim() : newId;
+          copy.label = label + t("entries.importedSuffix");
+        } else if (!copy.own || typeof copy.own !== "object" || Array.isArray(copy.own)) {
+          copy.own = deriveOwnForImport(byId.get(parentOf.get(oldId)), copy);
+        }
+        copies.push(copy);
+        for (const childOldId of children.get(oldId) || []) {
+          const childNewId = firstFreeChildId(newId, [...used]);
+          used.add(childNewId);
+          build(childOldId, childNewId, newId, false);
+        }
+      };
+      for (const rootOldId of roots) {
+        const rootNewId = importedRootId([], null, used);
+        used.add(rootNewId);
+        build(rootOldId, rootNewId, null, true);
+      }
+      if (visited.size !== incoming.length) throw new Error(t("share.invalidTree"));
+      return copies;
     }
 
     const CHANNELS = [
@@ -1159,13 +1283,15 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function ShareDialog({ mode, initialText, error, onClose, onImport }) {
+    function ShareDialog({ mode, all, initialText, error, onClose, onImport }) {
       const [text, setText] = useState(initialText || "");
       const [busy, setBusy] = useState(false);
       const [localError, setLocalError] = useState(error || null);
       const [copied, setCopied] = useState(false);
       const cardRef = useRef(null);
       useDialogFocus(cardRef, onClose);
+      const title = mode === "export" ? t(all ? "share.exportAll" : "share.export") : t("share.import");
+      const hint = mode === "export" ? t(all ? "share.exportAllHint" : "share.exportHint") : t("share.importHint");
 
       const doImport = () => {
         setBusy(true);
@@ -1177,14 +1303,14 @@ window.__ModuleLoader__.load({
       };
 
       return h("div", { className: "cp-drawer", onClick: (event) => { if (event.target === event.currentTarget) onClose(); } },
-        h("div", { className: "cp-drawer-card", role: "dialog", "aria-modal": true, "aria-label": mode === "export" ? t("share.export") : t("share.import"), tabIndex: -1, ref: cardRef },
+        h("div", { className: "cp-drawer-card", role: "dialog", "aria-modal": true, "aria-label": title, tabIndex: -1, ref: cardRef },
           h("div", { className: "cp-drawer-title" },
-            h("strong", null, mode === "export" ? t("share.export") : t("share.import")),
+            h("strong", null, title),
             h("span", { className: "cp-badge" }, "JSON"),
             h("span", { className: "cp-grow" }),
             h("button", { className: "cp-btn", onClick: onClose }, t("common.close"))
           ),
-          h("div", { className: "cp-muted" }, mode === "export" ? t("share.exportHint") : t("share.importHint")),
+          h("div", { className: "cp-muted" }, hint),
           h("textarea", {
             className: "cp-textarea",
             style: { minHeight: 280 },
@@ -1750,25 +1876,30 @@ window.__ModuleLoader__.load({
         finish([copy], copy.label, id, draftAncestors(mode === "branch"));
       };
 
-      const exportProfile = () => {
-        const text = sharePayload(draft);
+      const exportProfile = (all) => {
+        const exportAll = all === true;
+        const text = exportAll
+          ? shareTreePayload(subtreeExportProfiles(profiles, drafts, selected.id))
+          : sharePayload(draft);
         copyText(text).then((ok) => {
-          if (ok) notify(t("notice.copied"));
-          else setShare({ mode: "export", text });
-        }).catch(() => setShare({ mode: "export", text }));
+          if (ok) notify(t(exportAll ? "notice.copiedAll" : "notice.copied"));
+          else setShare({ mode: "export", all: exportAll, text });
+        }).catch(() => setShare({ mode: "export", all: exportAll, text }));
       };
 
       const importProfile = async (input) => {
         const incoming = parseShare(input);
-        const copy = JSON.parse(JSON.stringify(incoming));
-        copy.id = importedRootId(profiles, drafts);
-        const label = typeof copy.label === "string" && copy.label.trim().length > 0 ? copy.label.trim() : copy.id;
-        copy.label = label + t("entries.importedSuffix");
-        const next = await rpc("save-profile", { profile: copy, createOnly: true });
+        const copies = buildImportedProfiles(incoming, [...profiles.map((profile) => profile.id), ...Object.keys(drafts)]);
+        const rootCopy = copies[0];
+        const next = copies.length === 1
+          ? await rpc("save-profile", { profile: rootCopy, createOnly: true })
+          : await rpc("apply", { profiles: copies, createIds: copies.map((profile) => profile.id) });
         applyState(next);
-        setSelectedId(copy.id);
+        setSelectedId(rootCopy.id);
         setShare(null);
-        notify(t("notice.imported", { label: copy.label }));
+        notify(copies.length > 1
+          ? t("notice.importedMany", { count: copies.length, label: rootCopy.label })
+          : t("notice.imported", { label: rootCopy.label }));
       };
 
       const startImport = () => {
@@ -1921,7 +2052,8 @@ window.__ModuleLoader__.load({
           h("button", { className: "cp-btn", disabled: busy || selected.id === state.defaultProfile, onClick: () => rpc("set-default", { id: selected.id }).then(applyState).catch((reason) => setError(String(reason && reason.message ? reason.message : reason))) }, t("entries.setDefault")),
           h("button", { className: "cp-btn danger", disabled: busy || deleteBlocked, title: deleteTitle, onClick: deleteProfile }, t("entries.delete")),
           h("button", { className: "cp-btn", onClick: () => setSettingsOpen((value) => !value) }, settingsOpen ? t("entries.settingsHide") : t("entries.settings")),
-          h("button", { className: "cp-btn", onClick: exportProfile }, t("entries.export")),
+          h("button", { className: "cp-btn", onClick: () => exportProfile(false) }, t("entries.export")),
+          h("button", { className: "cp-btn", title: t("entries.exportAllTitle"), onClick: () => exportProfile(true) }, t("entries.exportAll")),
           h("button", { className: "cp-btn", onClick: startImport }, t("entries.import"))
         ),
         settings,
@@ -2194,7 +2326,7 @@ window.__ModuleLoader__.load({
           onClose: () => { drawerRef.current = null; setDrawerGone(false); setDrawer(null); },
           onStage: drawer.locked || drawer.profileId === undefined ? undefined : (value) => stageDrawer(drawer, value),
         }) : null,
-        share ? h(ShareDialog, { mode: share.mode, initialText: share.text, error: share.error, onClose: () => setShare(null), onImport: importProfile }) : null
+        share ? h(ShareDialog, { mode: share.mode, all: share.all === true, initialText: share.text, error: share.error, onClose: () => setShare(null), onImport: importProfile }) : null
       );
     }
 

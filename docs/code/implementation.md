@@ -12,7 +12,7 @@
 
 ## 必须保持的不变量
 
-- state 只存格式版本 6（`STATE_VERSION`）、catalog 版本 1（`CATALOG_VERSION`）、导出 JSON 格式 1；只有落盘的 state/catalog 带版本号；版本高于当前插件时 state 只读。
+- state 只存格式版本 6（`STATE_VERSION`）、catalog 版本 1（`CATALOG_VERSION`）、导出 JSON 格式 1（单预设）/ 2（预设树 `profiles`）；只有落盘的 state/catalog 带版本号；版本高于当前插件时 state 只读。
 - 预设解析顺序固定：会话手动选择 > 绑定表第一条匹配行 > 默认预设；手动固定会话不被绑定变更或 sync 改写；绑定行匹配两项都填优先、命中首行即停、无效优先级行仍参与匹配。
 - 分支只保存 `own`；父级控制条目在分支只读并实时同步；persona 前后缀归分支自身；删除节点连删整棵子树且不提升分支为根；删除全部预设拒绝。
 - 会话只存 profile id 与选择元数据，不复制预设正文（v1 旧快照迁移丢弃）；捕获正文只在 Host 侧保存并按需落盘，全局清单只保留 kind 与大小。
@@ -27,5 +27,5 @@
 ## 测试触点
 
 - Host/引擎：`selftest.mjs` 覆盖 DSH 0.3 宿主形状（`connection.rpc.handle` 与错误 envelope、owner gate、工具 `getAll`/layer/included registry 定义、分组 prompt layers、complete section 捕获/影子与原文标记、`toolStep` 准入、技能影子来源）、严格服务访问（未 inject 属性抛错与 projection 回退）、前向工具 deny 与迟到工具捕获、上下文影子刷新与未知变量保护、persona、PTC 步骤快照、state 纯读/sync-selection、工作区/模型绑定与重解析、绑定基线冲突拒绝、绑定拖动/箭头、MCP 分组、Agent 预设来源、会话注入禁用与捕获、拒绝步骤捕获、未知 pre-step 注入、subagent 继承、catalog 归一化/预算、多实例共享、写盘失败回滚与锁失败拒绝、严格上限拒绝、v3/v4/v5→v6 迁移、旧根 id、显式 parentId、旧存储目录迁移、未来版本拒绝写回、`knownRev` unchanged、`apply` 批量写入，以及按宿主执行顺序的真实 scope 形状回归（模型/宿主预设切换第一步的工具与 complete 影子、手动预设切模型刷新、自层工具 guard 与未生效标记、空 declarations、PTC 根入口/SDK/拒绝 binding 三态、单会话影子不污染全局目录原文）。
-- Client：`selftest.mjs` 内真实 effect/state（含嵌套组件 hook/effect 作用域）的客户端 smoke（页面加载、绑定表、分组全选、预设树同级/分支/整棵子树复制、删除父预设连删子树、分支继承与字符总量、通道筛选、开关草稿、保存期间继续编辑、抽屉目标删除保护、绑定基线提交、徽标菜单）。
+- Client：`selftest.mjs` 内真实 effect/state（含嵌套组件 hook/effect 作用域）的客户端 smoke（页面加载、绑定表、分组全选、预设树同级/分支/整棵子树复制、删除父预设连删子树、分支继承与字符总量、通道筛选、开关草稿、保存期间继续编辑、抽屉目标删除保护、绑定基线提交、导出当前/导出全部与导入预设树、徽标菜单）。
 - 运行：`npm run check`、`npm test`；修改版本需同步 `package.json`、`index.js`、README、CHANGELOG 并过 `check-manifest`。

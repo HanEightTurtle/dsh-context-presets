@@ -2395,6 +2395,196 @@ page.unmount()
 rpcHandler = (channel, endpoint, payload) => call(endpoint, payload || {})
 console.log('CLIENT BINDING BASELINE OK')
 
+// --- client: export current/all profiles and import a profile tree -----------
+const shareRootProfile = {
+  ...profile,
+  id: 'share-root',
+  label: 'Share root',
+  sections: { mode: 'except', names: ['tool:read', 'harness:identity'], replace: {} },
+  prompt: { prefix: 'ROOT PREFIX', suffix: '' },
+}
+const shareChildProfile = {
+  ...shareRootProfile,
+  id: 'share-root-1',
+  label: 'Share child',
+  parentId: 'share-root',
+  sections: { mode: 'except', names: ['harness:identity'], replace: {} },
+  own: { sections: ['tool:read'], contexts: [], skills: [], tools: [], messages: [] },
+  prompt: { prefix: 'CHILD PREFIX', suffix: '' },
+}
+const shareGrandchildProfile = {
+  ...shareChildProfile,
+  id: 'share-root-1-1',
+  label: 'Share grandchild',
+  parentId: 'share-root-1',
+  sections: { mode: 'all', names: [], replace: {} },
+  own: { sections: ['harness:identity'], contexts: [], skills: [], tools: [], messages: [] },
+  prompt: { prefix: 'GRANDCHILD PREFIX', suffix: '' },
+}
+for (const item of [shareRootProfile, shareChildProfile, shareGrandchildProfile]) {
+  const savedShare = await call('save-profile', { profile: item })
+  if (!savedShare.ok) throw new Error('share fixture save failed: ' + JSON.stringify(savedShare.error))
+}
+const mountSharePage = async () => {
+  page = mount(pageComponent, {})
+  await settle()
+  await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'share page did not load')
+  await settle()
+}
+const draftShareRootPrefix = async () => {
+  const shareSettingsButton = findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'entries.settings')[0]
+  if (!shareSettingsButton) throw new Error('share settings button missing')
+  shareSettingsButton.props.onClick()
+  await settle()
+  const sharePrefixInput = findAll(page.tree(), (node) => node.type === 'textarea' && node.props.value === 'ROOT PREFIX')[0]
+  if (!sharePrefixInput) throw new Error('share prefix field missing')
+  sharePrefixInput.props.onChange({ target: { value: 'ROOT DRAFT PREFIX' } })
+  await settle()
+  if (!textOf(page.tree()).includes('page.apply.unsaved')) throw new Error('share prefix draft did not mark the page dirty')
+}
+const shareDialogNode = () => findAll(page.tree(), (node) => node.props && node.props.role === 'dialog')[0] || null
+const exportTextarea = () => {
+  const dialog = shareDialogNode()
+  if (!dialog) return null
+  return findAll(dialog, (node) => node.type === 'textarea' && node.props.readOnly === true)[0] || null
+}
+const clickExport = async (buttonText, message) => {
+  const button = findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === buttonText)[0]
+  if (!button) throw new Error(buttonText + ' button missing')
+  button.props.onClick()
+  await waitForUi(() => exportTextarea() !== null, message)
+  return exportTextarea().props.value
+}
+await mountSharePage()
+await selectProfile('share-root')
+await draftShareRootPrefix()
+const singleShareText = await clickExport('entries.export', 'single export dialog did not open')
+const singleShareDoc = JSON.parse(singleShareText)
+if (singleShareDoc.version !== 1 || !singleShareDoc.profile || singleShareDoc.profiles !== undefined) {
+  throw new Error('single export format changed: ' + JSON.stringify({ version: singleShareDoc.version, keys: Object.keys(singleShareDoc) }))
+}
+if (singleShareDoc.profile.id !== 'share-root' || singleShareDoc.profile.prompt.prefix !== 'ROOT DRAFT PREFIX') {
+  throw new Error('single export did not include the current draft: ' + JSON.stringify(singleShareDoc.profile))
+}
+page.unmount()
+await mountSharePage()
+await selectProfile('share-root-1')
+const branchTreeText = await clickExport('entries.exportAll', 'branch export-all dialog did not open')
+const branchTreeDoc = JSON.parse(branchTreeText)
+if (branchTreeDoc.version !== 2 || !Array.isArray(branchTreeDoc.profiles) || branchTreeDoc.profiles.length !== 2) {
+  throw new Error('branch export-all did not produce a two-profile tree: ' + JSON.stringify(branchTreeDoc))
+}
+const branchRoot = branchTreeDoc.profiles[0]
+const branchChild = branchTreeDoc.profiles[1]
+if (branchRoot.id !== 'share-root-1' || branchRoot.parentId !== null || branchRoot.own !== undefined
+  || branchRoot.prompt.prefix !== 'CHILD PREFIX'
+  || JSON.stringify(branchRoot.sections.names) !== JSON.stringify(['harness:identity'])) {
+  throw new Error('selected branch was not flattened into a standalone export root: ' + JSON.stringify(branchRoot))
+}
+if (branchChild.id !== 'share-root-1-1' || branchChild.parentId !== 'share-root-1'
+  || !branchChild.own || JSON.stringify(branchChild.own.sections) !== JSON.stringify(['harness:identity'])
+  || branchChild.prompt.prefix !== 'GRANDCHILD PREFIX') {
+  throw new Error('branch export-all did not preserve the child delta: ' + JSON.stringify(branchChild))
+}
+page.unmount()
+await mountSharePage()
+await selectProfile('share-root')
+await draftShareRootPrefix()
+const treeExportText = await clickExport('entries.exportAll', 'tree export-all dialog did not open')
+const treeExportDoc = JSON.parse(treeExportText)
+if (treeExportDoc.version !== 2 || treeExportDoc.profiles.length !== 3) {
+  throw new Error('export-all did not include the whole subtree: ' + JSON.stringify(treeExportDoc))
+}
+const [treeRoot, treeChild, treeGrandchild] = treeExportDoc.profiles
+if (treeRoot.id !== 'share-root' || treeRoot.parentId !== null || treeRoot.own !== undefined
+  || treeRoot.prompt.prefix !== 'ROOT DRAFT PREFIX'
+  || JSON.stringify(treeRoot.sections.names) !== JSON.stringify(['tool:read', 'harness:identity'])) {
+  throw new Error('export-all root draft or flattening wrong: ' + JSON.stringify(treeRoot))
+}
+if (treeChild.id !== 'share-root-1' || treeChild.parentId !== 'share-root'
+  || !treeChild.own || JSON.stringify(treeChild.own.sections) !== JSON.stringify(['tool:read'])
+  || treeGrandchild.id !== 'share-root-1-1' || treeGrandchild.parentId !== 'share-root-1'
+  || !treeGrandchild.own || JSON.stringify(treeGrandchild.own.sections) !== JSON.stringify(['harness:identity'])) {
+  throw new Error('export-all lost branch edges or own deltas: ' + JSON.stringify([treeChild, treeGrandchild]))
+}
+if (treeExportDoc.profiles.some((item) => item.id === 'default' || item.id === 'profile-1')) {
+  throw new Error('export-all leaked an unrelated profile')
+}
+page.unmount()
+const beforeShareImport = (await call('state', {})).value
+const existingShareIds = new Set(beforeShareImport.profiles.map((item) => item.id))
+let expectedImportedRoot = 'imported'
+for (let n = 2; existingShareIds.has(expectedImportedRoot); n += 1) expectedImportedRoot = 'imported' + n
+const importTextarea = () => findAll(page.tree(), (node) => node.type === 'textarea' && node.props.readOnly !== true)[0] || null
+const importSharePayload = async (text) => {
+  const importButton = findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'entries.import')[0]
+  if (!importButton) throw new Error('import button missing')
+  importButton.props.onClick()
+  await waitForUi((currentTree) => textOf(currentTree).includes('share.importHint'), 'import dialog did not open')
+  if (!importTextarea()) throw new Error('import textarea missing')
+  importTextarea().props.onChange({ target: { value: text } })
+  await settle()
+  const importAction = findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'share.importAction')[0]
+  if (!importAction) throw new Error('import action missing')
+  importAction.props.onClick()
+}
+await mountSharePage()
+await importSharePayload(treeExportText)
+const importedShareState = await waitForValue(
+  async () => (await call('state', {})).value,
+  (value) => value.profiles.some((item) => item.id === expectedImportedRoot),
+  'imported profile tree was not persisted',
+)
+await settle()
+const importedRoot = importedShareState.profiles.find((item) => item.id === expectedImportedRoot)
+const importedChild = importedShareState.profiles.find((item) => item.parentId === expectedImportedRoot)
+const importedGrandchild = importedChild
+  ? importedShareState.profiles.find((item) => item.parentId === importedChild.id)
+  : null
+if (!importedRoot || !importedChild || !importedGrandchild) {
+  throw new Error('imported tree lost a profile: ' + JSON.stringify(importedShareState.profiles.filter((item) => item.id.startsWith(expectedImportedRoot))))
+}
+if (importedRoot.label !== 'Share root' + 'entries.importedSuffix'
+  || importedChild.label !== 'Share child'
+  || importedGrandchild.label !== 'Share grandchild') {
+  throw new Error('imported labels wrong: ' + JSON.stringify([importedRoot.label, importedChild.label, importedGrandchild.label]))
+}
+if (importedRoot.prompt.prefix !== 'ROOT DRAFT PREFIX'
+  || importedChild.prompt.prefix !== 'CHILD PREFIX'
+  || importedGrandchild.prompt.prefix !== 'GRANDCHILD PREFIX') {
+  throw new Error('imported tree lost profile drafts')
+}
+if (importedRoot.own !== undefined
+  || JSON.stringify(importedRoot.sections.names) !== JSON.stringify(['tool:read', 'harness:identity'])
+  || !importedChild.own || JSON.stringify(importedChild.own.sections) !== JSON.stringify(['tool:read'])
+  || JSON.stringify(importedChild.sections.names) !== JSON.stringify(['harness:identity'])
+  || !importedGrandchild.own || JSON.stringify(importedGrandchild.own.sections) !== JSON.stringify(['harness:identity'])
+  || importedGrandchild.sections.mode !== 'all') {
+  throw new Error('imported tree did not preserve branch inheritance: ' + JSON.stringify([importedRoot, importedChild, importedGrandchild]))
+}
+console.log('CLIENT EXPORT/IMPORT TREE OK', JSON.stringify({ root: importedRoot.id, child: importedChild.id, grandchild: importedGrandchild.id }))
+page.unmount()
+const existingSingleIds = new Set((await call('state', {})).value.profiles.map((item) => item.id))
+let expectedSingleRoot = 'imported'
+for (let n = 2; existingSingleIds.has(expectedSingleRoot); n += 1) expectedSingleRoot = 'imported' + n
+await mountSharePage()
+await importSharePayload(singleShareText)
+const singleImportedState = await waitForValue(
+  async () => (await call('state', {})).value,
+  (value) => value.profiles.some((item) => item.id === expectedSingleRoot),
+  'imported v1 profile was not persisted',
+)
+const importedSingle = singleImportedState.profiles.find((item) => item.id === expectedSingleRoot)
+if (!importedSingle || importedSingle.label !== 'Share root' + 'entries.importedSuffix'
+  || importedSingle.prompt.prefix !== 'ROOT DRAFT PREFIX' || importedSingle.parentId !== null || importedSingle.own !== undefined
+  || singleImportedState.profiles.some((item) => item.parentId === expectedSingleRoot)) {
+  throw new Error('v1 single-profile import regressed: ' + JSON.stringify(importedSingle))
+}
+page.unmount()
+if (!(await call('delete-profile', { id: expectedImportedRoot })).ok) throw new Error('imported tree cleanup failed')
+if (!(await call('delete-profile', { id: expectedSingleRoot })).ok) throw new Error('imported single cleanup failed')
+if (!(await call('delete-profile', { id: 'share-root' })).ok) throw new Error('share fixture cleanup failed')
+
 const chip = mount(chipComponent, { sessionId: 'session-test' })
 await settle()
 await waitForTree(() => chip.tree(), (currentTree) => findAll(currentTree, (node) => node.type === 'button' && node.props['aria-haspopup'] === 'menu').length > 0, 'chip did not load')
