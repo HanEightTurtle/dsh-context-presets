@@ -1,13 +1,13 @@
 // Offline smoke test: fake cordis context + fake web request/reply.
 // Isolated data home so a real user's profiles are never touched.
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 const testHome = fileURLToPath(new URL('./.test-home', import.meta.url))
 process.env.DSH_HOME = testHome
 // Keep the catalog debounce short so the persistence assertions stay fast.
 process.env.DSH_CONTEXT_PRESETS_PERSIST_MS = '30'
 rmSync(process.env.DSH_HOME, { recursive: true, force: true })
-mkdirSync(testHome + '/storages/context-presets', { recursive: true })
+mkdirSync(testHome + '/storages/context-presets', { recursive: true, mode: 0o700 })
 // A catalog left by a previous run, in the shipped format (version 1).
 writeFileSync(testHome + '/storages/context-presets/catalog.json', JSON.stringify({
   version: 1, at: Date.now() - 1000, global: null,
@@ -178,6 +178,11 @@ function mount(component, props) {
   renderOnce()
   return {
     tree: () => (renderInstance === null ? null : renderInstance.tree),
+    update(nextProps) {
+      if (renderInstance === null) return
+      renderInstance.props = { ...renderInstance.props, ...(nextProps || {}) }
+      renderOnce()
+    },
     unmount() {
       for (const scope of hookScopes.values()) {
         for (const cleanup of scope.cleanups.values()) if (typeof cleanup === 'function') cleanup()
@@ -230,8 +235,12 @@ if (client.inject.length !== 3 || client.inject.includes('sessions') || client.i
 
 const registrations = []
 let rpcHandler = async () => ({ ok: true, value: {} })
+let chipDirectory = null
 const slotCtx = {
-  inject(deps, callback) { callback({ slots: this.slots, connection: this.connection, sessions: this.sessions }) },
+  inject(deps, callback) {
+    callback({ slots: this.slots, connection: this.connection, sessions: this.sessions,
+      modelDirectories: { directoryFor: () => chipDirectory } })
+  },
   effect(fn) { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
   locale: {
     register() { return () => {} },
@@ -350,6 +359,102 @@ if (hostModule.inject.length !== 2 || hostModule.inject.includes('connection')) 
 }
 const packageJson = JSON.parse(readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf8'))
 if (packageJson.version !== version) throw new Error('package.json version ' + packageJson.version + ' != plugin version ' + version)
+
+// Run with distinct homes before the main Host starts its background scan.
+// Only exercise the RPC-triggered debounce; no delayed startup scan may escape
+// its fixture and write into the next test's DSH_HOME.
+for (const scenario of ['migrate', 'changed', 'coexist', 'metadata']) {
+  const home = testHome + '/catalog-' + scenario
+  const primary = home + '/storages/context-presets/catalog.json'
+  const legacy = home + '/context-presets/catalog.json'
+  mkdirSync(home + '/storages/context-presets', { recursive: true })
+  mkdirSync(home + '/context-presets', { recursive: true })
+  const seed = (id) => JSON.stringify({ version: 1, sessions: {}, global: { id, at: Date.now(), sections: [] } }, null, 2) + '\n'
+  const old = seed('old')
+  const saved = seed('primary')
+  if (scenario !== 'metadata') writeFileSync(legacy, old)
+  if (scenario === 'coexist' || scenario === 'metadata') writeFileSync(primary, saved)
+  if (scenario === 'coexist') utimesSync(legacy, new Date(), new Date(Date.now() + 60000))
+  const host = makeHostCtx()
+  let hostCleanups = []
+  host.ctx.effect = (fn) => {
+    // Keep the startup scan timer from outliving this scenario, while still
+    // capturing the plugin disposer so the changed-source case can flush the
+    // catalog write deterministically after rewriting the legacy file.
+    const originalSetTimeout = globalThis.setTimeout
+    globalThis.setTimeout = (cb, ms, ...args) => (ms === 1500 ? originalSetTimeout(cb, 2147483647) : originalSetTimeout(cb, ms, ...args))
+    try {
+      const dispose = fn()
+      if (typeof dispose === 'function') hostCleanups.push(dispose)
+    } finally {
+      globalThis.setTimeout = originalSetTimeout
+    }
+    return () => {}
+  }
+  const flushHostCleanups = async () => {
+    const pending = hostCleanups
+    hostCleanups = []
+    for (const dispose of pending) {
+      try { await dispose() } catch (error) { /* scenario cleanup */ }
+    }
+  }
+  if (scenario === 'metadata') {
+    host.ctx.systemPrompt.assemble = async () => ({
+      sections: Array.from({ length: 4000 }, (_, n) => ({ name: 'row:' + n, text: 'x', order: n })),
+    })
+  }
+  const warnings = []
+  const warn = console.warn
+  const stringify = JSON.stringify
+  let serializations = 0
+  try {
+    process.env.DSH_HOME = home
+    if (scenario === 'changed') process.env.DSH_CONTEXT_PRESETS_PERSIST_MS = '60000'
+    console.warn = (line) => warnings.push(line)
+    JSON.stringify = (value, ...args) => {
+      if (value?.version === 1 && value.sessions && value.global) serializations++
+      return stringify(value, ...args)
+    }
+    apply(host.ctx)
+    const migrate = scenario === 'migrate' || scenario === 'changed'
+    const response = await host.call(migrate ? 'state' : 'rescan', {})
+    if (!response.ok) throw new Error('catalog fixture failed: ' + scenario)
+    if (scenario === 'changed') {
+      writeFileSync(legacy, old.replace('"old"', '"new"'))
+      process.env.DSH_CONTEXT_PRESETS_PERSIST_MS = '30'
+      await flushHostCleanups()
+    }
+    if (scenario === 'metadata') {
+      await waitForValue(() => existsSync(primary) && readFileSync(primary, 'utf8'), (text) => text && text !== saved, 'oversized catalog was not written')
+      const disk = JSON.parse(readFileSync(primary, 'utf8'))
+      if (response.value.capture.sections.length !== 4000 || disk.global.sections.length !== 4000) {
+        throw new Error('oversized catalog lost rows')
+      }
+      if (warnings.some((line) => line.includes('catalog metadata exceeds budget'))) {
+        throw new Error('catalog still treated metadata size as an error')
+      }
+    } else {
+      await waitForValue(() => existsSync(primary) && readFileSync(primary, 'utf8'), (text) => text && text !== saved, 'catalog was not written: ' + scenario)
+      if (serializations !== 1) throw new Error('normal catalog serialized ' + serializations + ' times')
+      if (migrate && JSON.parse(readFileSync(primary, 'utf8')).global.id !== 'old') throw new Error('catalog migration did not copy the loaded source')
+      if (scenario === 'migrate') {
+        await waitForValue(() => existsSync(legacy + '.migrated'), Boolean, 'successful migration did not retire the legacy catalog')
+        if (existsSync(legacy) || readFileSync(legacy + '.migrated', 'utf8') !== old) throw new Error('legacy catalog was not preserved')
+      } else {
+        if (scenario === 'changed') await waitForValue(() => warnings, (lines) => lines.some((line) => line.includes('legacy file changed')), 'changed migration source not detected')
+        if (existsSync(legacy + '.migrated') || JSON.parse(readFileSync(legacy, 'utf8')).global.id !== (migrate ? 'new' : 'old')) throw new Error('unrelated legacy catalog was retired: ' + scenario)
+      }
+    }
+  } finally {
+    JSON.stringify = stringify
+    console.warn = warn
+    await flushHostCleanups()
+    process.env.DSH_CONTEXT_PRESETS_PERSIST_MS = '30'
+    process.env.DSH_HOME = testHome
+  }
+}
+console.log('CATALOG MIGRATION + SINGLE SERIALIZATION + METADATA BUDGET OK')
+
 const handlers = new Map()
 const on = (event, fn) => { const list = handlers.get(event) || []; list.push(fn); handlers.set(event, list); return () => {} }
 const emitStepStart = (target) => {
@@ -639,10 +744,10 @@ for (const kind of ['model-selection', 'action-cards', 'cordis-host-runner', 're
 }
 for (const kind of ['runtime-context', 'tool-registry', 'compact-checkpoint']) {
   const row = inventory.value.capture.messages.find((item) => item.name === kind)
-  if (!row || row.suppressible !== false) throw new Error('immutable injection became switchable: ' + kind + ' ' + JSON.stringify(row))
+  if (!row || row.suppressible !== true) throw new Error('injection is not switchable: ' + kind + ' ' + JSON.stringify(row))
 }
 const inventoryRuntime = inventory.value.capture.messages.find((row) => row.name === 'runtime-context')
-if (!inventoryRuntime || inventoryRuntime.origin !== 'message' || inventoryRuntime.suppressible !== false) throw new Error('global inventory lost the runtime-context kind')
+if (!inventoryRuntime || inventoryRuntime.origin !== 'message' || inventoryRuntime.suppressible !== true) throw new Error('global inventory lost the runtime-context kind')
 console.log('INVENTORY OK', JSON.stringify({ sections: inventorySections, skills: inventorySkills, messages: inventory.value.capture.messages.map((row) => row.name + ':' + row.origin) }))
 if (!rpcRegistration || rpcRegistration.channel !== '/context-presets-rpc') throw new Error('rpc channel not registered')
 
@@ -673,8 +778,8 @@ if (!fromDisk.value || !fromDisk.value.capture) throw new Error('catalog v1 lost
 if (fromDisk.value.capture.id !== 'persisted-capture') throw new Error('catalog v1 capture not loaded: ' + fromDisk.value.capture.id)
 if (fromDisk.value.capture.stale !== true) throw new Error('capture read from disk should be marked stale')
 const persistedMessage = (name) => fromDisk.value.capture.messages.find((row) => row.name === name)
-if (persistedMessage('tool-registry').suppressible !== false || persistedMessage('runtime-context').suppressible !== false) {
-  throw new Error('legacy immutable message became switchable: ' + JSON.stringify(fromDisk.value.capture.messages))
+if (persistedMessage('tool-registry').suppressible !== true || persistedMessage('runtime-context').suppressible !== true) {
+  throw new Error('legacy message lost its toggle: ' + JSON.stringify(fromDisk.value.capture.messages))
 }
 if (persistedMessage('time-context').suppressible !== true) throw new Error('legacy toggleable message lost its toggle: ' + JSON.stringify(fromDisk.value.capture.messages))
 console.log('CATALOG V1 OK', JSON.stringify({ id: fromDisk.value.capture.id, stale: fromDisk.value.capture.stale }))
@@ -696,8 +801,8 @@ console.log(JSON.stringify({
 console.log('OK')
 // --- error envelopes must satisfy the Connection client contract ----------------
 const hasDetails = (error) => error !== null && typeof error.details === 'object' && error.details !== null && !Array.isArray(error.details)
-const failure = await call('save-profile', { profile: { id: 'bad id', label: 'x' } })
-if (failure.ok !== false) throw new Error('invalid profile id was accepted')
+const failure = await call('save-profile', { profile: { label: 'x' } })
+if (failure.ok !== false) throw new Error('missing profile id was accepted')
 if (typeof failure.error.code !== 'string' || typeof failure.error.message !== 'string') throw new Error('error envelope lacks code/message')
 if (!hasDetails(failure.error)) throw new Error('handler error envelope lacks a details object')
 if (!failure.error.message.includes('profile id')) throw new Error('unexpected error message: ' + failure.error.message)
@@ -825,8 +930,14 @@ if (solState.value.sessionProfile !== 'codex') throw new Error('live model lost 
 
 // --- 'state' is a pure read; 'sync-selection' is the explicit write path --------
 const stateFileEarly = testHome + '/storages/context-presets/state.json'
-await new Promise((resolve) => setTimeout(resolve, 60))
-const sessionsBefore = JSON.parse(readFileSync(stateFileEarly, 'utf8')).sessions
+const earlyStateDoc = await waitForValue(
+  () => { try { return JSON.parse(readFileSync(stateFileEarly, 'utf8')) } catch { return null } },
+  (doc) => doc && doc.sessions && doc.sessions['session-new'] && doc.sessions['session-new'].profile === 'codex',
+  'state did not persist session-new',
+)
+if ((statSync(stateFileEarly).mode & 0o777) !== 0o600) throw new Error('state.json permissions are not 0600')
+if ((statSync(testHome + '/storages/context-presets').mode & 0o777) !== 0o700) throw new Error('state directory permissions are not 0700')
+const sessionsBefore = earlyStateDoc.sessions
 const pureState = await call('state', { session: 'session-new', selection: { provider: 'cpa', model: 'other-model' } })
 if (pureState.value.sessionProfile !== 'codex') throw new Error('state applied a selection side effect: ' + pureState.value.sessionProfile)
 const sessionsAfter = JSON.parse(readFileSync(stateFileEarly, 'utf8')).sessions
@@ -873,6 +984,7 @@ if (!Array.isArray(wsFile.bindings) || wsFile.bindings[0].workspace !== 'C:/work
 }
 if (wsFile.workspaceBindings !== undefined) throw new Error('legacy workspaceBindings leaked into state.json')
 const wsPreview = await call('state', { session: 'session-workspace', selection: { provider: 'cpa', model: 'deepseek-flash' } })
+if (!wsPreview.value.bindings.length || wsPreview.value.bindings.some((row) => 'invalid' in row)) throw new Error('session snapshots should not compute editor-only shadow hints')
 if (wsPreview.value.workspace !== 'C:/workspace-alpha') throw new Error('session workspace not resolved: ' + wsPreview.value.workspace)
 if (wsPreview.value.workspaceBinding !== 'default') throw new Error('workspace binding not resolved: ' + wsPreview.value.workspaceBinding)
 if (wsPreview.value.resolved !== 'default') throw new Error('workspace binding lost to model binding: ' + wsPreview.value.resolved)
@@ -946,32 +1058,23 @@ if (lateAfter.value.sessionProfile !== 'codex') throw new Error('new binding did
 const lateDoc = JSON.parse(readFileSync(stateFileEarly, 'utf8'))
 if (!lateDoc.sessions['session-workspace-late'] || lateDoc.sessions['session-workspace-late'].profile !== 'codex') throw new Error('late binding was not persisted for the session')
 console.log('LATE WORKSPACE BINDING OK', JSON.stringify(lateAfter.value.resolved))
-// Two panels editing the same table: a whole-table submission based on an old
-// revision must be rejected instead of silently deleting the other panel's row.
-const conflictBase = await bindingsRevFrom(call)
+// Two panels editing the same table: submissions are accepted in order
+// instead of rejecting a draft based on an older snapshot.
 const conflictRows = (await call('state', {})).value.bindings.map((binding) => ({ id: binding.id, workspace: binding.workspace, model: binding.model, profile: binding.profile }))
 const conflictA = await call('apply', {
   format: 'unified',
-  bindingsBaseRev: conflictBase,
   bindings: [...conflictRows, { id: 'conflict-a', workspace: '', model: 'panel-a', profile: 'codex' }],
 })
 if (!conflictA.ok) throw new Error('first panel binding save failed: ' + JSON.stringify(conflictA.error))
-if (conflictA.value.bindingsAcceptedRev !== conflictA.value.bindingsRev) {
-  throw new Error('binding apply did not report the accepted table revision: ' + JSON.stringify({ accepted: conflictA.value.bindingsAcceptedRev, snapshot: conflictA.value.bindingsRev }))
-}
-const conflictB = await call('apply', { format: 'unified', bindingsBaseRev: conflictBase, bindings: conflictRows })
-if (conflictB.ok !== false || !/bindings changed/.test(conflictB.error.message)) {
-  throw new Error('stale binding submission was not rejected: ' + JSON.stringify(conflictB))
-}
+const conflictB = await call('apply', { format: 'unified', bindings: conflictRows })
+if (!conflictB.ok) throw new Error('second panel binding save failed: ' + JSON.stringify(conflictB.error))
 const missingBase = await call('apply', { format: 'unified', bindings: conflictRows })
-if (missingBase.ok !== false || !/baseline is required/.test(missingBase.error.message)) {
-  throw new Error('binding submission without baseline was not rejected: ' + JSON.stringify(missingBase))
-}
+if (!missingBase.ok) throw new Error('binding submission without baseline failed: ' + JSON.stringify(missingBase.error))
 const conflictAfter = await call('state', {})
-if (!conflictAfter.value.bindings.some((binding) => binding.id === 'conflict-a')) {
-  throw new Error('stale binding submission deleted the other panel row')
+if (conflictAfter.value.bindings.some((binding) => binding.id === 'conflict-a')) {
+  throw new Error('last binding submission did not replace the table')
 }
-console.log('BINDING CONFLICT OK')
+console.log('BINDING LAST-WRITE OK')
 
 // --- the session store is a fallback when the agent registry misses a live id ---
 // A plugin reload can leave the agent registry scoped differently; the session
@@ -1142,8 +1245,18 @@ await pre({ step: 2, modelSelection: { provider: 'cpa', model: 'deepseek-flash' 
   ],
 }))
 emitStepStart(session)
-await new Promise((resolve) => setTimeout(resolve, 60))
-const after = await call('state', { session: 'session-test' })
+const after = await waitForValue(
+  async () => await call('state', { session: 'session-test' }),
+  (response) => {
+    const messages = response.value && response.value.capture ? response.value.capture.messages : null
+    return Array.isArray(messages)
+      && messages.some((row) => row.name === 'time-context')
+      && messages.some((row) => row.name === 'agent-instructions')
+      && messages.some((row) => row.name === 'skill-catalog')
+      && messages.some((row) => row.name === 'runtime-context')
+  },
+  'messages not captured',
+)
 const cat = after.value.capture
 if (!cat.messages || cat.messages.length < 4) throw new Error('messages not captured: ' + (cat.messages || []).length)
 const messageOrigin = (name) => cat.messages.find((row) => row.name === name)
@@ -1188,7 +1301,7 @@ for (const fn of handlers.get('agent:session/event') || []) {
 }
 const observed = await call('state', { session: 'session-test' })
 const observedRow = observed.value.capture.messages.find((row) => row.name === 'tool-registry')
-if (!observedRow || observedRow.origin !== 'message' || observedRow.suppressible !== false) throw new Error('direct developer message not captured: ' + JSON.stringify(observed.value.capture.messages))
+if (!observedRow || observedRow.origin !== 'message' || observedRow.suppressible !== true) throw new Error('direct developer message not captured: ' + JSON.stringify(observed.value.capture.messages))
 console.log('MESSAGE CAPTURE GUARD OK')
 
 // --- a preset can disable preset-declared and host-plane session injections ---
@@ -1245,7 +1358,7 @@ if (!unknownInjected || unknownInjected.suppressible !== true || unknownInjected
 const keptInstructions = suppressed.value.capture.messages.find((row) => row.name === 'agent-instructions')
 if (!keptInstructions || keptInstructions.on !== true || keptInstructions.suppressible !== true) throw new Error('agent-instructions lost its toggle state')
 const keptRuntime = suppressed.value.capture.messages.find((row) => row.name === 'runtime-context')
-if (!keptRuntime || keptRuntime.on !== true || keptRuntime.suppressible !== false) throw new Error('runtime-context should stay read-only')
+if (!keptRuntime || keptRuntime.on !== true || keptRuntime.suppressible !== true) throw new Error('runtime-context should stay toggleable')
 console.log('TIME CONTEXT TOGGLE OK')
 
 // --- a busy state lock must not leave a new session without listeners or preset ---
@@ -1260,6 +1373,9 @@ if (!(await call('save-profile', { profile: lockParentProfile })).ok) throw new 
 await call('set-session', { session: 'lock-parent', profile: 'lock-parent-profile' })
 const attachLockPath = testHome + '/storages/context-presets/state.json.lock'
 writeFileSync(attachLockPath, 'held-by-other-writer')
+const attachWarnings = []
+const originalAttachWarn = console.warn
+console.warn = (...args) => { attachWarnings.push(args.map((part) => String(part)).join(' ')) }
 try {
   const attachLockSession = {
     id: 'session-attach-locked',
@@ -1284,7 +1400,8 @@ try {
     throw new Error('busy-lock assembly did not use the inherited read-only parent profile: ' + JSON.stringify(lockedIdentity))
   }
   const lockedPre = (handlers.get('agent:agent/pre-step') || []).slice(-1)[0]
-  const lockedDecision = await lockedPre({ step: 1, messages: [{ id: 'locked-u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }], modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => ({
+  const lockedSecretBody = 'locked-user-body-secret-9f3c'
+  const lockedDecision = await lockedPre({ step: 1, messages: [{ id: 'locked-u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: lockedSecretBody }] }], modelSelection: { provider: 'cpa', model: 'deepseek-flash' } }, async () => ({
     kind: 'enter',
     messages: [
       { source: { kind: 'time-context' }, content: 'now' },
@@ -1297,6 +1414,15 @@ try {
   }
   if (!lockedDecision.messages.some((message) => message.source.kind === 'agent-instructions')) {
     throw new Error('busy-lock attach lost unrelated messages')
+  }
+  if (!attachWarnings.some((line) => line.includes('[context-presets]') && line.includes('session inheritance persistence failed')
+    && line.includes('session=session-attach-locked') && line.includes('parent=lock-parent')
+    && line.includes('model=deepseek-flash') && line.includes('provider=cpa')
+    && line.includes('context-presets/lock-busy'))) {
+    throw new Error('session failure log lacks reproduction context: ' + JSON.stringify(attachWarnings))
+  }
+  if (attachWarnings.some((line) => line.includes(lockedSecretBody))) {
+    throw new Error('failure log leaked conversation content: ' + JSON.stringify(attachWarnings))
   }
   if (readFileSync(attachLockPath, 'utf8') !== 'held-by-other-writer') throw new Error('busy-lock attach removed another writer lock')
   const unpinnedSession = {
@@ -1336,6 +1462,7 @@ try {
     throw new Error('pending inheritance retry overwrote another instance manual pin: ' + JSON.stringify(unpinnedEntry))
   }
 } finally {
+  console.warn = originalAttachWarn
   rmSync(attachLockPath, { force: true })
 }
 console.log('LOCK BUSY ATTACH OK')
@@ -1431,7 +1558,7 @@ await pre({ step: 5, modelSelection: { provider: 'cpa', model: 'deepseek-flash' 
 emitStepStart(session)
 const compactCapture = await call('state', { session: 'session-test' })
 const compactRow = compactCapture.value.capture.messages.find((row) => row.name === 'compact-checkpoint')
-if (!compactRow || compactRow.chars !== compactCheckpoint.content[0].text.length || compactRow.suppressible !== false) {
+if (!compactRow || compactRow.chars !== compactCheckpoint.content[0].text.length || compactRow.suppressible !== true) {
   throw new Error('direct session injection was lost while staging pre-step: ' + JSON.stringify(compactCapture.value.capture.messages))
 }
 console.log('DIRECT INJECTION DURING PRE-STEP OK')
@@ -1525,8 +1652,16 @@ const midAssembly = Object.assign({}, assembly, {
 })
 await waterfall(midAssembly, context, async () => midAssembly)
 await call('state', { session: 'session-test' })
-await new Promise((resolve) => setTimeout(resolve, 150))
-const midCatalog = JSON.parse(readFileSync(testHome + '/storages/context-presets/catalog.json', 'utf8'))
+const midCatalog = await waitForValue(
+  () => { try { return JSON.parse(readFileSync(testHome + '/storages/context-presets/catalog.json', 'utf8')) } catch { return null } },
+  (doc) => {
+    if (!doc || !doc.sessions) return false
+    const sessions = Object.values(doc.sessions).filter((item) => item && item.scope === 'session' && Array.isArray(item.sections)).sort((a, b) => Number(b.at) - Number(a.at))
+    const row = sessions[0] && sessions[0].sections.find((entry) => entry.name === 'mid:text')
+    return Boolean(row) && row.text.length >= 20000 && sessions[0].truncated !== true
+  },
+  'full-text capture was not persisted',
+)
 const midSessions = Object.values(midCatalog.sessions).filter((item) => item && item.scope === 'session' && Array.isArray(item.sections)).sort((a, b) => Number(b.at) - Number(a.at))
 const midCapture = midSessions[0]
 if (!midCapture) throw new Error('mid capture missing')
@@ -1535,26 +1670,42 @@ if (!midRow || midRow.text.length < 20000) throw new Error('normal capture was t
 if (midCapture.truncated === true) throw new Error('normal capture marked truncated')
 console.log('FULL TEXT OK', JSON.stringify({ text: midRow.text.length, truncated: midCapture.truncated === true }))
 
-// --- the persisted catalog is bounded -------------------------------------------
+// --- the persisted catalog keeps full captures without trimming ----------------
 const bigText = '预设'.repeat(95000)
 const hugeAssembly = Object.assign({}, assembly, {
   sections: assembly.sections.concat([1, 2, 3, 4, 5].map((index) => ({ name: 'huge:' + index, text: bigText + index, order: 20000 + index }))),
 })
 await waterfall(hugeAssembly, context, async () => hugeAssembly)
 await call('state', { session: 'session-test' })
-await new Promise((resolve) => setTimeout(resolve, 150))
-const rawCatalog = readFileSync(testHome + '/storages/context-presets/catalog.json', 'utf8')
+const rawCatalog = await waitForValue(
+  () => { try { return readFileSync(testHome + '/storages/context-presets/catalog.json', 'utf8') } catch { return '' } },
+  (text) => {
+    if (!text) return false
+    if (!text.startsWith('{\n  "version": 1,\n') || !text.endsWith('\n')) return false
+    try {
+      const document = JSON.parse(text)
+      if (document.truncated === true) return false
+      const sessions = Object.values(document.sessions || {}).filter((item) => item && item.scope === 'session' && Array.isArray(item.sections))
+        .sort((a, b) => Number(b.at) - Number(a.at))
+      const top = sessions[0]
+      return Boolean(top) && top.sections.length >= 6 && top.sections.some((row) => typeof row.name === 'string' && row.name.startsWith('huge:') && row.text.length >= bigText.length)
+    } catch (error) {
+      return false
+    }
+  },
+  'full catalog was not persisted',
+)
 const rawCatalogBytes = Buffer.byteLength(rawCatalog, 'utf8')
-if (rawCatalogBytes > 900000) throw new Error('catalog not bounded: ' + rawCatalogBytes + ' bytes')
+if ((statSync(testHome + '/storages/context-presets/catalog.json').mode & 0o777) !== 0o600) throw new Error('catalog.json permissions are not 0600')
 if (!rawCatalog.startsWith('{\n  "version": 1,\n') || !rawCatalog.endsWith('\n')) throw new Error('catalog.json is not pretty-printed with a trailing newline')
 const parsedCatalog = JSON.parse(rawCatalog)
 if (parsedCatalog.version !== 1 || !parsedCatalog.sessions) throw new Error('catalog shape: ' + parsedCatalog.version)
 const persistedList = Object.values(parsedCatalog.sessions).filter((item) => item && item.scope === 'session' && Array.isArray(item.sections)).sort((a, b) => Number(b.at) - Number(a.at))
 if (persistedList.length === 0) throw new Error('catalog has no session capture')
 const persisted = persistedList[0]
-if (parsedCatalog.truncated !== true) throw new Error('catalog truncation not recorded')
+if (parsedCatalog.truncated === true) throw new Error('catalog marked truncated unexpectedly')
 if (persisted.sections.length < 6) throw new Error('catalog lost rows: ' + persisted.sections.length)
-if (persisted.sections.every((row) => row.text.length === 0)) throw new Error('catalog truncated every row to nothing')
+if (!persisted.sections.some((row) => typeof row.name === 'string' && row.name.startsWith('huge:') && row.text.length >= bigText.length)) throw new Error('catalog truncated huge rows')
 console.log('CATALOG OK', JSON.stringify({ bytes: rawCatalogBytes, chars: rawCatalog.length, sessions: persistedList.length, sections: persisted.sections.length, truncated: parsedCatalog.truncated }))
 
 // --- a context-only edit rebuilds the shadow on an explicit re-pin ---------------
@@ -1775,9 +1926,9 @@ if (batchedIds.indexOf('batched-a') < 0 || batchedIds.indexOf('batched-b') < 0) 
 const batchedFile = JSON.parse(readFileSync(testHome + '/storages/context-presets/state.json', 'utf8'))
 if (!batchedFile.profiles['batched-a'] || !batchedFile.profiles['batched-b']) throw new Error('apply did not persist')
 const badApply = await call('apply', { profiles: [{ id: 'bad id', label: 'x' }] })
-if (badApply.ok !== false) throw new Error('apply accepted an invalid profile id')
+if (!badApply.ok) throw new Error('apply rejected a valid free-form profile id: ' + JSON.stringify(badApply.error))
 // A rejected batch must not leak its already-validated entries into memory.
-const atomicApply = await call('apply', { profiles: [{ ...profile, id: 'atomic-ok', label: 'Atomic' }, { id: 'bad id', label: 'x' }] })
+const atomicApply = await call('apply', { profiles: [{ ...profile, id: 'atomic-ok', label: 'Atomic' }, { label: 'x' }] })
 if (atomicApply.ok !== false) throw new Error('partial apply was accepted')
 const afterAtomic = await call('state', {})
 if (afterAtomic.value.profiles.some((entry) => entry.id === 'atomic-ok')) throw new Error('partial apply leaked into memory')
@@ -1798,21 +1949,22 @@ const legacyProfile = legacy.value.profiles.find((entry) => entry.id === 'legacy
 if (legacyProfile.sections.mode !== 'all' || legacyProfile.sections.names.length !== 0) throw new Error('only mode did not degrade to all')
 if (legacyProfile.contexts.names.length !== 1) throw new Error('exact channel exclusion lost')
 const cappedNames = await call('save-profile', { profile: { id: 'capped', sections: { mode: 'except', names: Array.from({ length: 300 }, (_, index) => 'n' + index) } } })
-if (cappedNames.ok !== false || !/too many/.test(cappedNames.error.message)) throw new Error('over-cap exclusion list was not rejected: ' + JSON.stringify(cappedNames))
+if (!cappedNames.ok) throw new Error('over-cap exclusion list was rejected: ' + JSON.stringify(cappedNames))
 const cappedState = await call('state', {})
-if (cappedState.value.profiles.some((entry) => entry.id === 'capped')) throw new Error('rejected over-cap profile appeared in state')
+const cappedProfile = cappedState.value.profiles.find((entry) => entry.id === 'capped')
+if (!cappedProfile || cappedProfile.sections.names.length !== 300) throw new Error('over-cap exclusion list was truncated')
 const overTools = await call('save-profile', { profile: { id: 'over-tools', tools: { mode: 'except', names: Array.from({ length: 201 }, (_, index) => 'tool-' + index) } } })
-if (overTools.ok !== false || !/too many/.test(overTools.error.message)) throw new Error('201 disabled tools were not rejected: ' + JSON.stringify(overTools))
+if (!overTools.ok) throw new Error('201 disabled tools were rejected: ' + JSON.stringify(overTools))
 const overSuffix = await call('save-profile', { profile: { id: 'over-suffix', prompt: { prefix: '', suffix: 's'.repeat(200001) } } })
-if (overSuffix.ok !== false || !/max text length/.test(overSuffix.error.message)) throw new Error('over-long persona suffix was not rejected: ' + JSON.stringify(overSuffix))
+if (!overSuffix.ok) throw new Error('over-long persona suffix was rejected: ' + JSON.stringify(overSuffix))
 const overDescription = await call('save-profile', { profile: { id: 'over-desc', description: 'd'.repeat(4001) } })
-if (overDescription.ok !== false || !/max length/.test(overDescription.error.message)) throw new Error('over-long description was not rejected: ' + JSON.stringify(overDescription))
+if (!overDescription.ok) throw new Error('over-long description was rejected: ' + JSON.stringify(overDescription))
 const overReplace = await call('save-profile', { profile: { id: 'over-replace', sections: { mode: 'all', names: [], replace: Object.fromEntries(Array.from({ length: 201 }, (_, index) => ['k' + index, 'v'])) } } })
-if (overReplace.ok !== false || !/too many/.test(overReplace.error.message)) throw new Error('too many replacements were not rejected: ' + JSON.stringify(overReplace))
+if (!overReplace.ok) throw new Error('too many replacements were rejected: ' + JSON.stringify(overReplace))
 const longReplace = await call('save-profile', { profile: { id: 'long-replace', contexts: { mode: 'all', names: [], replace: { 'app:web-surface': 'x'.repeat(200001) } } } })
-if (longReplace.ok !== false || !/max text length/.test(longReplace.error.message)) throw new Error('over-long rewritten context was not rejected: ' + JSON.stringify(longReplace))
+if (!longReplace.ok) throw new Error('over-long rewritten context was rejected: ' + JSON.stringify(longReplace))
 const exactCap = await call('save-profile', { profile: { id: 'capped', tools: { mode: 'except', names: Array.from({ length: 200 }, (_, index) => 'tool-' + index) } } })
-if (!exactCap.ok) throw new Error('exactly 200 disabled tools were rejected: ' + JSON.stringify(exactCap.error))
+if (!exactCap.ok) throw new Error('300 + 200 disabled tools were rejected: ' + JSON.stringify(exactCap.error))
 console.log('LEGACY CHANNELS OK')
 
 // --- parent merge that overflows a descendant replacement map is rejected -------
@@ -1837,13 +1989,13 @@ const overflowBranch = {
 const overflowBranchSaved = await call('save-profile', { profile: overflowBranch })
 if (!overflowBranchSaved.ok) throw new Error('overflow branch fixture failed: ' + JSON.stringify(overflowBranchSaved.error))
 const overflowParentEdit = await call('save-profile', { profile: { ...overflowParent, sections: { mode: 'except', names: ['X'], replace: overflowReplacements(200) } } })
-if (overflowParentEdit.ok !== false || !/exceeds max 200 replacements/.test(overflowParentEdit.error.message)) {
-  throw new Error('descendant overflow was not rejected: ' + JSON.stringify(overflowParentEdit))
-}
+if (!overflowParentEdit.ok) throw new Error('parent edit was rejected: ' + JSON.stringify(overflowParentEdit))
 const overflowState = await call('state', {})
 const overflowParentAfter = overflowState.value.profiles.find((entry) => entry.id === 'overflow-parent')
-if (Object.keys(overflowParentAfter.sections.replace).length !== 199) {
-  throw new Error('rejected descendant overflow still changed the parent: ' + JSON.stringify(overflowParentAfter.sections))
+const overflowBranchAfter = overflowState.value.profiles.find((entry) => entry.id === 'overflow-parent-1')
+if (Object.keys(overflowParentAfter.sections.replace).length !== 200) throw new Error('parent edit did not persist')
+if (!overflowBranchAfter || overflowBranchAfter.sections.mode !== 'all' || overflowBranchAfter.sections.replace.X !== 'branch') {
+  throw new Error('branch was not independent of parent edit: ' + JSON.stringify(overflowBranchAfter && overflowBranchAfter.sections))
 }
 const overflowBatchParent = {
   ...overflowParent,
@@ -1859,14 +2011,12 @@ const overflowBatchBranch = {
   own: { sections: ['X'], contexts: [], skills: [], tools: [], messages: [] },
 }
 const overflowBatch = await call('apply', { profiles: [overflowBatchParent, overflowBatchBranch] })
-if (overflowBatch.ok !== false || !/exceeds max 200 replacements/.test(overflowBatch.error.message)) {
-  throw new Error('batch merged descendant overflow was not rejected: ' + JSON.stringify(overflowBatch))
-}
+if (!overflowBatch.ok) throw new Error('batch profiles were rejected: ' + JSON.stringify(overflowBatch.error))
 const overflowBatchState = await call('state', {})
-if (overflowBatchState.value.profiles.some((entry) => entry.id === 'overflow-batch' || entry.id === 'overflow-batch-1')) {
-  throw new Error('rejected batch overflow leaked profiles into state')
+if (!overflowBatchState.value.profiles.some((entry) => entry.id === 'overflow-batch' || entry.id === 'overflow-batch-1')) {
+  throw new Error('batch profiles were not saved')
 }
-console.log('MERGED LIMIT GUARD OK')
+console.log('BRANCH INDEPENDENCE OK')
 
 // --- client render + interaction smoke ------------------------------------------
 // The client is mounted against the real RPC handler, so its effects and state
@@ -1979,8 +2129,8 @@ await settle()
 console.log('PROFILE TREE OK', JSON.stringify(afterSubtreeClone.value.profiles.map((entry) => entry.id).filter((id) => id.startsWith('profile-1') || id === 'profile-2')))
 tree = page.tree()
 
-// #9: a parent draft that enables a saved-disabled entry must lock it in the
-// branch immediately, not only after the parent draft is applied.
+// Branches are independent copies: a parent draft change does not lock or
+// rewrite the branch editor.
 const entryRow = (name) => findAll(page.tree(), (node) => node.props && node.props.className === 'cp-row')
   .find((row) => findAll(row, (node) => node.props && node.props.className === 'cp-name' && textOf(node) === name).length > 0)
 const entrySwitch = (row) => findAll(row, (node) => node.type === 'button' && node.props.role === 'switch')[0]
@@ -2003,14 +2153,19 @@ await selectProfile('profile-1-1')
 const branchToolRead = entryRow('tool:read')
 if (!branchToolRead) throw new Error('tool:read row missing on the branch')
 const branchToolSwitch = entrySwitch(branchToolRead)
-if (!branchToolSwitch || branchToolSwitch.props.disabled !== true) throw new Error('branch did not lock the entry the parent draft enabled')
-if (!textOf(branchToolRead).includes('entries.badge.inherited')) throw new Error('branch did not mark the parent-draft entry as inherited')
+if (!branchToolSwitch || branchToolSwitch.props.disabled === true) throw new Error('branch entry was locked')
+if (textOf(branchToolRead).includes('entries.badge.inherited')) throw new Error('branch still showed an inherited badge')
+branchToolSwitch.props.onClick()
+await settle()
+const branchToggled = entrySwitch(entryRow('tool:read'))
+if (!branchToggled || branchToggled.props['aria-checked'] !== true) throw new Error('branch could not toggle independently')
 await selectProfile('profile-1')
 const reverted = entrySwitch(entryRow('tool:read'))
 if (!reverted) throw new Error('tool:read switch missing after returning to the parent')
+if (reverted.props['aria-checked'] !== true) throw new Error('parent draft lost its toggle')
 reverted.props.onClick()
 await settle()
-console.log('CLIENT DRAFT INHERITANCE OK')
+console.log('CLIENT DRAFT INDEPENDENCE OK')
 
 const bindingsTab = findAll(tree, (node) => node.type === 'button' && textOf(node) === 'page.tab.bindings')[0]
 if (!bindingsTab) throw new Error('bindings tab missing')
@@ -2151,14 +2306,14 @@ if (!textOf(page.tree()).includes('page.apply.unsaved')) throw new Error('draft 
 await clickProfileAction('draft-src', '↳')
 await settle()
 clientDraftTree = page.tree()
-if (textOf(clientDraftTree).includes('page.apply.unsaved')) throw new Error('source draft was not cleared after branch creation')
+if (!textOf(clientDraftTree).includes('page.apply.unsaved')) throw new Error('source draft disappeared after branch creation')
 const clientDraftResult = await call('state', {})
 const clientDraftSourceState = clientDraftResult.value.profiles.find((entry) => entry.id === 'draft-src')
 const clientDraftBranchState = clientDraftResult.value.profiles.find((entry) => entry.id === 'draft-src-1')
 if (!clientDraftSourceState || !clientDraftBranchState) throw new Error('draft branch was not created: ' + clientDraftResult.value.profiles.map((entry) => entry.id).join(','))
-if (clientDraftSourceState.sections.names.includes(clientDraftEntry) !== clientDraftWasOn) throw new Error('source draft was not applied: ' + JSON.stringify(clientDraftSourceState.sections))
+if (clientDraftSourceState.sections.mode !== 'all' || clientDraftSourceState.sections.names.length !== 0) throw new Error('source draft was applied unexpectedly: ' + JSON.stringify(clientDraftSourceState.sections))
 if (clientDraftBranchState.parentId !== 'draft-src') throw new Error('draft branch parentId is wrong: ' + clientDraftBranchState.parentId)
-if (clientDraftBranchState.sections.names.includes(clientDraftEntry) !== clientDraftSourceState.sections.names.includes(clientDraftEntry)) throw new Error('draft branch did not inherit the applied toggle')
+if (clientDraftBranchState.sections.names.includes(clientDraftEntry) !== clientDraftWasOn) throw new Error('draft branch did not copy the pending toggle: ' + JSON.stringify(clientDraftBranchState.sections))
 page.unmount()
 if (!(await call('delete-profile', { id: 'draft-src' })).ok) throw new Error('draft branch cleanup failed')
 console.log('CLIENT BRANCH DRAFT OK', clientDraftEntry)
@@ -2304,35 +2459,35 @@ await waitForValue(async () => refreshCompleted, Boolean, 'refresh did not compl
 refreshCompleted = false
 await settle()
 const drawerAfterDelete = page.tree()
-if (!textOf(drawerAfterDelete).includes('drawer.targetGone')) throw new Error('drawer did not mark its deleted target')
 drawerTextarea = findAll(drawerAfterDelete, (node) => node.type === 'textarea' && String(node.props && node.props.className || '').includes('cp-textarea'))[0]
-if (!drawerTextarea || drawerTextarea.props.value !== 'content for other' || drawerTextarea.props.readOnly !== true) {
+if (!drawerTextarea || drawerTextarea.props.value !== 'content for other' || drawerTextarea.props.readOnly === true) {
   throw new Error('drawer lost its edited text after the target disappeared: ' + JSON.stringify(drawerTextarea && drawerTextarea.props))
 }
 const stageButton = findAll(drawerAfterDelete, (node) => node.type === 'button' && textOf(node) === 'drawer.stage')[0]
-if (!stageButton || stageButton.props.disabled !== true) throw new Error('drawer stage button stayed enabled for a deleted target')
+if (!stageButton || stageButton.props.disabled === true) throw new Error('drawer stage button was disabled for a deleted target')
 if (stageButton.props.onClick) stageButton.props.onClick()
 await settle()
-if (textOf(page.tree()).includes('page.apply.unsaved')) throw new Error('deleted drawer target wrote into the fallback preset')
+if (!textOf(page.tree()).includes('page.apply.unsaved')) throw new Error('deleted drawer target edit was not staged')
 const defaultAfterDrawer = (await call('state', {})).value.profiles.find((entry) => entry.id === 'default')
 if (JSON.stringify(defaultAfterDrawer.sections) !== JSON.stringify(defaultBeforeDrawer.sections)) {
   throw new Error('deleted drawer target polluted the default profile')
 }
-// Recreating a profile with the same id must not resurrect the old drawer target.
-if (!(await call('save-profile', { profile: drawerOther })).ok) throw new Error('drawer id reuse save failed')
-refreshButton.props.onClick()
-await waitForValue(async () => refreshCompleted, Boolean, 'reuse refresh did not complete')
+const applyRecreated = findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'page.apply.apply')[0]
+if (!applyRecreated) throw new Error('apply button missing for recreated target')
+applyRecreated.props.onClick()
+const recreated = await waitForValue(
+  async () => (await call('state', {})).value.profiles.find((entry) => entry.id === 'client-other'),
+  (entry) => entry && entry.sections && entry.sections.replace && entry.sections.replace['harness:identity'] === 'content for other',
+  'deleted drawer target was not recreated on apply',
+)
+if (!recreated) throw new Error('recreated profile missing')
 rpcHandler = previousRefreshHandler
 await settle()
-const drawerAfterReuse = page.tree()
-if (!textOf(drawerAfterReuse).includes('drawer.targetGone')) throw new Error('reused profile id resurrected a deleted drawer target')
-const reusedStage = findAll(drawerAfterReuse, (node) => node.type === 'button' && textOf(node) === 'drawer.stage')[0]
-if (!reusedStage || reusedStage.props.disabled !== true) throw new Error('reused profile id enabled the deleted drawer target')
 await call('delete-profile', { id: 'client-other' })
 page.unmount()
-console.log('CLIENT DRAWER TARGET OK')
+console.log('CLIENT DRAWER RECREATE OK')
 
-// --- client: binding edits carry the baseline revision -----------------------
+// --- client: binding edits submit a plain full table without conflict tokens --
 const baselineSnapshot = (await call('state', {})).value
 const bindingPayloads = []
 let releaseBindingApply = null
@@ -2346,8 +2501,6 @@ rpcHandler = (channel, endpoint, payload) => {
           value: {
             ...baselineSnapshot,
             bindings: [...baselineSnapshot.bindings, { id: 'other-panel', workspace: '', model: 'other-model', profile: 'default' }],
-            bindingsRev: 'snapshot-from-another-writer',
-            bindingsAcceptedRev: 'accepted-submitted-table',
           },
         })
       })
@@ -2371,8 +2524,8 @@ const bindingApplyButton = findAll(page.tree(), (node) => node.type === 'button'
 if (!bindingApplyButton) throw new Error('binding apply button missing')
 bindingApplyButton.props.onClick()
 await settle()
-if (!bindingPayloads[0] || bindingPayloads[0].bindingsBaseRev !== baselineSnapshot.bindingsRev) {
-  throw new Error('client binding apply did not send the baseline revision: ' + JSON.stringify(bindingPayloads[0]))
+if (!bindingPayloads[0] || bindingPayloads[0].format !== 'unified' || !Array.isArray(bindingPayloads[0].bindings) || 'bindingsBaseRev' in bindingPayloads[0]) {
+  throw new Error('client binding apply did not send a plain unified table: ' + JSON.stringify(bindingPayloads[0]))
 }
 if (typeof releaseBindingApply !== 'function') throw new Error('client binding apply was not intercepted')
 // Edit the binding draft while the first apply is in flight, and have the
@@ -2388,12 +2541,12 @@ const secondBindingApply = findAll(page.tree(), (node) => node.type === 'button'
 if (!secondBindingApply) throw new Error('binding apply button missing after in-flight save')
 secondBindingApply.props.onClick()
 await settle(20)
-if (bindingPayloads.length < 2 || bindingPayloads[1].bindingsBaseRev !== 'accepted-submitted-table') {
-  throw new Error('in-flight binding edit adopted the later snapshot revision instead of the accepted one: ' + JSON.stringify(bindingPayloads))
+if (bindingPayloads.length < 2 || 'bindingsBaseRev' in bindingPayloads[1] || bindingPayloads[1].bindings.length <= bindingPayloads[0].bindings.length) {
+  throw new Error('in-flight binding edit was not submitted with the local table: ' + JSON.stringify(bindingPayloads))
 }
 page.unmount()
 rpcHandler = (channel, endpoint, payload) => call(endpoint, payload || {})
-console.log('CLIENT BINDING BASELINE OK')
+console.log('CLIENT BINDING TABLE OK')
 
 // --- client: export current/all profiles and import a profile tree -----------
 const shareRootProfile = {
@@ -2482,9 +2635,10 @@ if (branchRoot.id !== 'share-root-1' || branchRoot.parentId !== null || branchRo
   throw new Error('selected branch was not flattened into a standalone export root: ' + JSON.stringify(branchRoot))
 }
 if (branchChild.id !== 'share-root-1-1' || branchChild.parentId !== 'share-root-1'
-  || !branchChild.own || JSON.stringify(branchChild.own.sections) !== JSON.stringify(['harness:identity'])
+  || branchChild.own !== undefined
+  || JSON.stringify(branchChild.sections.names) !== JSON.stringify([])
   || branchChild.prompt.prefix !== 'GRANDCHILD PREFIX') {
-  throw new Error('branch export-all did not preserve the child delta: ' + JSON.stringify(branchChild))
+  throw new Error('branch export-all did not preserve the independent child config: ' + JSON.stringify(branchChild))
 }
 page.unmount()
 await mountSharePage()
@@ -2502,10 +2656,10 @@ if (treeRoot.id !== 'share-root' || treeRoot.parentId !== null || treeRoot.own !
   throw new Error('export-all root draft or flattening wrong: ' + JSON.stringify(treeRoot))
 }
 if (treeChild.id !== 'share-root-1' || treeChild.parentId !== 'share-root'
-  || !treeChild.own || JSON.stringify(treeChild.own.sections) !== JSON.stringify(['tool:read'])
+  || treeChild.own !== undefined || JSON.stringify(treeChild.sections.names) !== JSON.stringify(['harness:identity'])
   || treeGrandchild.id !== 'share-root-1-1' || treeGrandchild.parentId !== 'share-root-1'
-  || !treeGrandchild.own || JSON.stringify(treeGrandchild.own.sections) !== JSON.stringify(['harness:identity'])) {
-  throw new Error('export-all lost branch edges or own deltas: ' + JSON.stringify([treeChild, treeGrandchild]))
+  || treeGrandchild.own !== undefined || treeGrandchild.sections.mode !== 'all') {
+  throw new Error('export-all lost branch edges or independent configs: ' + JSON.stringify([treeChild, treeGrandchild]))
 }
 if (treeExportDoc.profiles.some((item) => item.id === 'default' || item.id === 'profile-1')) {
   throw new Error('export-all leaked an unrelated profile')
@@ -2556,11 +2710,11 @@ if (importedRoot.prompt.prefix !== 'ROOT DRAFT PREFIX'
 }
 if (importedRoot.own !== undefined
   || JSON.stringify(importedRoot.sections.names) !== JSON.stringify(['tool:read', 'harness:identity'])
-  || !importedChild.own || JSON.stringify(importedChild.own.sections) !== JSON.stringify(['tool:read'])
+  || importedChild.own !== undefined
   || JSON.stringify(importedChild.sections.names) !== JSON.stringify(['harness:identity'])
-  || !importedGrandchild.own || JSON.stringify(importedGrandchild.own.sections) !== JSON.stringify(['harness:identity'])
+  || importedGrandchild.own !== undefined
   || importedGrandchild.sections.mode !== 'all') {
-  throw new Error('imported tree did not preserve branch inheritance: ' + JSON.stringify([importedRoot, importedChild, importedGrandchild]))
+  throw new Error('imported tree did not preserve independent configs: ' + JSON.stringify([importedRoot, importedChild, importedGrandchild]))
 }
 console.log('CLIENT EXPORT/IMPORT TREE OK', JSON.stringify({ root: importedRoot.id, child: importedChild.id, grandchild: importedGrandchild.id }))
 page.unmount()
@@ -2599,7 +2753,531 @@ const menu = findAll(tree, (node) => node.props && node.props.role === 'menu')[0
 if (!menu) throw new Error('chip menu did not open')
 if (!textOf(menu).includes('chip.session')) throw new Error('chip menu lost its session line')
 if (!textOf(menu).includes('Batched A')) throw new Error('chip menu lost the profile list: ' + textOf(menu))
+const normalChipRpc = rpcHandler
+const choiceA = () => findAll(chip.tree(), (node) => node.props?.role === 'menuitemradio' && textOf(node).includes('Batched A'))[0]
+let chipWriteAttempts = 0
+rpcHandler = async () => {
+  chipWriteAttempts += 1
+  return { ok: false, error: { code: 'context-presets/lock-io', message: 'PRIVATE_STORAGE_ERROR' } }
+}
+choiceA().props.onClick()
+choiceA().props.onClick()
+await settle()
+if (chipWriteAttempts !== 1 || !choiceA() || choiceA().props['aria-disabled'] || choiceA().props['aria-checked']
+  || !findAll(chip.tree(), (node) => node.props?.role === 'alert' && textOf(node) === 'chip.switchFailed').length
+  || textOf(chip.tree()).includes('PRIVATE_STORAGE_ERROR')) throw new Error('chip failed write was not visibly retryable')
+rpcHandler = normalChipRpc
+choiceA().props.onClick()
+await waitForTree(() => chip.tree(), (root) => !findAll(root, (node) => node.props?.role === 'menu').length, 'chip stayed open after successful retry')
+if ((await call('state', { session: 'session-test', view: 'chip' })).value.sessionProfile !== 'batched-a') throw new Error('chip retry was not persisted')
 chip.unmount()
+
+// Independent store notifications drive retry, never the rejected promise.
+// Keep writes serialized even if the next model changes while a sync is slow.
+{
+  let model = 'first'
+  let notify
+  chipDirectory = { store: {
+    getSnapshot: () => ({ current: { provider: 'test', model } }),
+    subscribe(fn) { notify = fn; return () => { notify = null } },
+  } }
+  const requests = []
+  rpcHandler = (channel, endpoint, payload) => new Promise((resolve) => {
+    requests.push({ endpoint, model: payload.selection?.model, resolve })
+  })
+  const syncChip = mount(chipComponent, { sessionId: 'session-sync' })
+  const fail = { ok: false, error: { code: 'context-presets/write-io', message: 'PRIVATE_SYNC_ERROR' } }
+  const ok = (label) => ({ ok: true, value: { profiles: [{ id: 'p', label }], resolved: 'p' } })
+  notify()
+  if (requests.length !== 1 || requests[0].endpoint !== 'sync-selection') throw new Error('duplicate initial chip sync')
+  requests[0].resolve(fail)
+  await settle()
+  if (requests.length !== 2 || requests[1].endpoint !== 'state' || requests[1].model !== undefined
+    || !textOf(syncChip.tree()).includes('!') || textOf(syncChip.tree()).includes('chip.pendingSend')) {
+    throw new Error('first sync failure should show a warning and only read saved choices')
+  }
+  requests.pop().resolve(ok('saved'))
+  await settle()
+  findAll(syncChip.tree(), (node) => node.props?.['aria-haspopup'] === 'menu')[0].props.onClick()
+  await settle()
+  if (!textOf(syncChip.tree()).includes('saved') || !textOf(syncChip.tree()).includes('chip.syncFailed')) throw new Error('fallback read hid the sync warning or retry choices')
+  notify()
+  if (requests[1]?.endpoint !== 'sync-selection') throw new Error('failed model sync was marked successful')
+  requests[1].resolve(ok('first'))
+  await settle()
+  notify()
+  if (requests[2]?.endpoint !== 'state' || textOf(syncChip.tree()).includes('!')) throw new Error('confirmed model did not return to pure reads')
+  requests[2].resolve(ok('first'))
+  await settle()
+  model = 'slow'; notify()
+  model = 'skipped'; notify()
+  model = 'first'; notify()
+  if (requests.length !== 4 || requests[3].model !== 'slow') throw new Error('chip sent competing model writes')
+  requests[3].resolve(ok('STALE'))
+  await settle()
+  if (requests[4]?.endpoint !== 'sync-selection' || requests[4].model !== 'first') throw new Error('chip lost the newer model selection')
+  if (textOf(syncChip.tree()).includes('STALE')) throw new Error('chip displayed a stale sync response')
+  requests[4].resolve(fail)
+  await settle()
+  notify()
+  requests[5].resolve(fail)
+  await settle()
+  notify()
+  if (requests[5].endpoint !== 'sync-selection' || requests[6]?.endpoint !== 'state'
+    || !textOf(syncChip.tree()).includes('chip.syncFailed')) throw new Error('chip failed to bound retries or lost the failure indicator')
+  requests[6].resolve(ok('first'))
+  await settle()
+  syncChip.unmount()
+  if (notify !== null) throw new Error('chip model subscription leaked')
+  chipDirectory = null
+  rpcHandler = normalChipRpc
+}
+console.log('CHIP WRITE FEEDBACK + SYNC RETRY OK')
+
+// --- client: stale drafts cannot overwrite deleted or reused profile ids ----
+const makeClientProfile = (id, label, extra = {}) => ({
+  id, label, description: '',
+  sections: { mode: 'all', names: [], replace: {} },
+  contexts: { mode: 'all', names: [], replace: {} },
+  skills: { mode: 'all', names: [], replace: {} },
+  tools: { mode: 'all', names: [], replace: {} },
+  messages: { mode: 'all', names: [], replace: {} },
+  prompt: { prefix: '', suffix: '' },
+  ...extra,
+})
+const conflictProfile = {
+  ...makeClientProfile('client-conflict-reuse', 'Conflict reuse'),
+  prompt: { prefix: 'ORIGINAL PREFIX', suffix: '' },
+}
+if (!(await call('save-profile', { profile: conflictProfile })).ok) throw new Error('conflict fixture save failed')
+rpcHandler = (channel, endpoint, payload) => call(endpoint, payload || {})
+page = mount(pageComponent, {})
+await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'conflict page did not load')
+await selectProfile('client-conflict-reuse')
+await settle()
+const conflictSettings = findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'entries.settings')[0]
+if (!conflictSettings) throw new Error('conflict settings button missing')
+conflictSettings.props.onClick()
+await settle()
+let conflictTextarea = findAll(page.tree(), (node) => node.type === 'textarea' && String(node.props && node.props.className || '').includes('cp-textarea'))[0]
+if (!conflictTextarea) throw new Error('conflict prefix textarea missing')
+conflictTextarea.props.onChange({ target: { value: 'LOCAL DRAFT KEEP' } })
+await settle()
+if (!(await call('delete-profile', { id: 'client-conflict-reuse' })).ok) throw new Error('conflict delete failed')
+const recreatedConflict = {
+  ...makeClientProfile('client-conflict-reuse', 'Conflict recreated'),
+  prompt: { prefix: 'SERVER REBUILT', suffix: '' },
+}
+if (!(await call('save-profile', { profile: recreatedConflict })).ok) throw new Error('conflict recreate failed')
+findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'page.apply.apply')[0].props.onClick()
+await waitForUi((currentTree) => !textOf(currentTree).includes('page.apply.unsaved'), 'reused profile draft was not applied')
+let conflictTree = page.tree()
+const conflictAfterReuse = (await call('state', {})).value.profiles.find((entry) => entry.id === 'client-conflict-reuse')
+if (!conflictAfterReuse || conflictAfterReuse.label !== 'Conflict reuse' || conflictAfterReuse.prompt.prefix !== 'LOCAL DRAFT KEEP') {
+  throw new Error('local draft did not overwrite the recreated profile: ' + JSON.stringify(conflictAfterReuse))
+}
+page.unmount()
+if (!(await call('delete-profile', { id: 'client-conflict-reuse' })).ok) throw new Error('conflict cleanup failed')
+
+const removedProfile = {
+  ...makeClientProfile('client-conflict-removed', 'Conflict removed'),
+  prompt: { prefix: 'ORIGINAL REMOVED', suffix: '' },
+}
+if (!(await call('save-profile', { profile: removedProfile })).ok) throw new Error('removed fixture save failed')
+rpcHandler = (channel, endpoint, payload) => call(endpoint, payload || {})
+page = mount(pageComponent, {})
+await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'removed page did not load')
+await selectProfile('client-conflict-removed')
+await settle()
+findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'entries.settings')[0].props.onClick()
+await settle()
+let removedTextarea = findAll(page.tree(), (node) => node.type === 'textarea' && String(node.props && node.props.className || '').includes('cp-textarea'))[0]
+removedTextarea.props.onChange({ target: { value: 'REMOVED LOCAL DRAFT' } })
+await settle()
+if (!(await call('delete-profile', { id: 'client-conflict-removed' })).ok) throw new Error('removed fixture delete failed')
+findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'page.apply.apply')[0].props.onClick()
+await waitForUi((currentTree) => !textOf(currentTree).includes('page.apply.unsaved'), 'deleted profile draft was not applied')
+conflictTree = page.tree()
+const recreatedRemoved = (await call('state', {})).value.profiles.find((entry) => entry.id === 'client-conflict-removed')
+if (!recreatedRemoved || recreatedRemoved.prompt.prefix !== 'REMOVED LOCAL DRAFT') {
+  throw new Error('local draft did not recreate the deleted profile: ' + JSON.stringify(recreatedRemoved))
+}
+page.unmount()
+rpcHandler = (channel, endpoint, payload) => call(endpoint, payload || {})
+console.log('CLIENT PROFILE DRAFT UPSERT OK')
+
+// --- client: resetting a conflicted binding draft keeps profile drafts ------
+page = mount(pageComponent, {})
+await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'binding discard page did not load')
+const draftToggle = findAll(page.tree(), (node) => node.type === 'button' && node.props.role === 'switch' && !node.props.disabled)[0]
+if (!draftToggle) throw new Error('binding discard fixture toggle missing')
+draftToggle.props.onClick()
+await settle()
+findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'page.tab.bindings')[0].props.onClick()
+await settle()
+const bindingRowsBeforeDiscard = findAll(page.tree(), (node) => node.type === 'tr' && String(node.props && node.props.className || '').includes('cp-binding-row')).length
+findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'common.add')[0].props.onClick()
+await settle()
+const bindingRowsAfterAdd = findAll(page.tree(), (node) => node.type === 'tr' && String(node.props && node.props.className || '').includes('cp-binding-row')).length
+if (bindingRowsAfterAdd !== bindingRowsBeforeDiscard + 1) throw new Error('binding discard fixture did not add a binding row')
+rpcHandler = (channel, endpoint, payload) => {
+  if (endpoint === 'apply') {
+    return Promise.resolve({ ok: false, error: { message: 'bindings changed on the server since they were loaded; discard the binding draft, then reapply your edits' } })
+  }
+  return call(endpoint, payload || {})
+}
+findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'page.apply.apply')[0].props.onClick()
+await waitForUi((currentTree) => textOf(currentTree).includes('bindings changed on the server'), 'binding conflict error missing')
+let discardTree = page.tree()
+if (!textOf(discardTree).includes('page.apply.unsaved')) {
+  throw new Error('binding discard fixture did not stage both kinds of edits')
+}
+const discardBindingsButton = findAll(discardTree, (node) => node.type === 'button' && textOf(node) === 'bindings.discard')[0]
+if (!discardBindingsButton) throw new Error('discard bindings button missing')
+discardBindingsButton.props.onClick()
+await settle()
+discardTree = page.tree()
+if (textOf(discardTree).includes('bindings changed on the server')) throw new Error('binding conflict error survived discard')
+if (!textOf(discardTree).includes('page.apply.unsaved')) {
+  throw new Error('discarding binding draft also discarded profile drafts')
+}
+if (findAll(discardTree, (node) => node.type === 'tr' && String(node.props && node.props.className || '').includes('cp-binding-row')).length !== bindingRowsBeforeDiscard) {
+  throw new Error('binding draft was not reset')
+}
+page.unmount()
+rpcHandler = (channel, endpoint, payload) => call(endpoint, payload || {})
+console.log('CLIENT BINDING DISCARD OK')
+
+// --- client: session view dedupes message rows, risk badge, absent drawer, reset
+const makeCaptureRow = (name, channel, extra = {}) => ({
+  name, channel, group: name, origin: 'builtin', provider: 'host', chars: 5,
+  on: true, present: true, blocked: false, overridden: false, suppressible: true,
+  step: 30, text: name + ' text', source: name + ' source',
+  ...extra,
+})
+const viewSessionA = {
+  scope: 'session', sessionId: 'view-session-a', at: Date.now(), stale: false, truncated: false,
+  host: { system: null, tools: null },
+  sections: [],
+  contexts: [makeCaptureRow('risk-override', 'contexts', { risk: true, overridden: true, on: true, present: true, provider: 'host' })],
+  tools: [makeCaptureRow('cond-tool', 'tools', { on: false, present: false, blocked: false, step: 30 })],
+  skills: [],
+  messages: [makeCaptureRow('time-context', 'messages', { on: true, step: 30, origin: 'preset', provider: 'standard' })],
+}
+const viewSessionB = { ...viewSessionA, sessionId: 'view-session-b' }
+const viewGlobal = {
+  scope: 'global', at: Date.now(), stale: false, truncated: false,
+  host: { system: null, tools: null },
+  sections: [], contexts: [], tools: [], skills: [],
+  messages: [makeCaptureRow('time-context', 'messages', { on: true, step: null, origin: 'preset', provider: 'standard', chars: 9 })],
+}
+const sessionViewEntryCalls = []
+const sessionViewApplyPayloads = []
+const viewProfile = {
+  id: 'view-profile', label: 'View profile', description: '',
+  sections: { mode: 'all', names: [], replace: {} },
+  contexts: { mode: 'all', names: [], replace: {} },
+  skills: { mode: 'all', names: [], replace: {} },
+  tools: { mode: 'all', names: [], replace: {} },
+  messages: { mode: 'all', names: [], replace: {} },
+  prompt: { prefix: '', suffix: '' },
+}
+const sessionViewState = (capture) => ({
+  ok: true,
+  value: {
+    rev: '1:1',
+    capture,
+    profiles: [viewProfile],
+    sessionPinned: true,
+    sessionProfile: 'view-profile',
+    resolved: 'view-profile',
+    defaultProfile: 'view-profile',
+  },
+})
+rpcHandler = (channel, endpoint, payload) => {
+  if (endpoint === 'state') {
+    const capture = payload && payload.session === 'view-session-a'
+      ? viewSessionA
+      : payload && payload.session === 'view-session-b'
+        ? viewSessionB
+        : viewGlobal
+    return Promise.resolve(sessionViewState(capture))
+  }
+  if (endpoint === 'apply') {
+    sessionViewApplyPayloads.push(payload)
+    return Promise.resolve(sessionViewState(viewSessionA))
+  }
+  if (endpoint === 'entry-text') {
+    sessionViewEntryCalls.push(payload)
+    return Promise.resolve({ ok: true, value: { name: payload.name, channel: payload.channel, text: 'captured text', source: 'captured source', chars: 10 } })
+  }
+  return Promise.resolve({ ok: true, value: {} })
+}
+const sessionViewTest = mount(sessionViewComponent, { sessionId: 'view-session-a' })
+await settle()
+await waitForTree(() => sessionViewTest.tree(), (currentTree) => textOf(currentTree).includes('risk-override'), 'synthetic session view did not load')
+const sessionRowsByName = (name) => findAll(sessionViewTest.tree(), (node) => node.props && typeof node.props.className === 'string' && node.props.className.split(' ').includes('cp-row'))
+  .filter((row) => findAll(row, (node) => node.props && node.props.className === 'cp-name' && textOf(node) === name).length > 0)
+if (sessionRowsByName('time-context').length !== 1) throw new Error('message row duplicated across steps: ' + sessionRowsByName('time-context').length)
+const riskRow = sessionRowsByName('risk-override')[0]
+if (!riskRow || !textOf(riskRow).includes('entries.badge.risk')) throw new Error('overridden-but-enabled risk context lost its risk badge')
+const absentSessionRow = sessionRowsByName('cond-tool')[0]
+if (!absentSessionRow || !textOf(absentSessionRow).includes('sessionView.status.absent')) throw new Error('session absent tool row missing')
+const sessionTimeRow = sessionRowsByName('time-context')[0]
+const sessionTimeToggle = findAll(sessionTimeRow, (node) => node.type === 'button' && node.props.role === 'switch')[0]
+if (!sessionTimeToggle || sessionTimeToggle.props.disabled === true || sessionTimeToggle.props['aria-checked'] !== true) {
+  throw new Error('session view toggle missing or disabled')
+}
+sessionTimeToggle.props.onClick()
+await settle()
+if (!textOf(sessionViewTest.tree()).includes('page.apply.unsaved')) throw new Error('session view toggle did not stage a draft')
+const sessionApplyButton = findAll(sessionViewTest.tree(), (node) => node.type === 'button' && textOf(node) === 'page.apply.apply')[0]
+if (!sessionApplyButton) throw new Error('session view apply button missing')
+sessionApplyButton.props.onClick()
+await settle(20)
+if (!sessionViewApplyPayloads.length || !sessionViewApplyPayloads[0].profiles[0].messages.names.includes('time-context')) {
+  throw new Error('session view apply did not persist the toggle: ' + JSON.stringify(sessionViewApplyPayloads))
+}
+if (textOf(sessionViewTest.tree()).includes('page.apply.unsaved')) throw new Error('session view draft was not cleared after apply')
+findAll(absentSessionRow, (node) => node.type === 'button' && textOf(node) === 'entries.action.view')[0].props.onClick()
+await settle()
+const absentEntryCall = sessionViewEntryCalls.filter((payload) => payload.name === 'cond-tool').slice(-1)[0]
+if (!absentEntryCall || absentEntryCall.session !== 'view-session-a') {
+  throw new Error('session-scoped absent row dropped its session id: ' + JSON.stringify(absentEntryCall))
+}
+const sessionSearch = findAll(sessionViewTest.tree(), (node) => node.type === 'input' && node.props.className === 'cp-input cp-search')[0]
+sessionSearch.props.onChange({ target: { value: 'time' } })
+await settle()
+if (findAll(sessionViewTest.tree(), (node) => node.type === 'input' && node.props.className === 'cp-input cp-search')[0].props.value !== 'time') {
+  throw new Error('session view search fixture did not update')
+}
+sessionViewTest.update({ sessionId: 'view-session-b' })
+await settle()
+await waitForTree(() => sessionViewTest.tree(), (currentTree) => textOf(currentTree).includes('risk-override'), 'session view did not load the new session')
+if (findAll(sessionViewTest.tree(), (node) => node.type === 'input' && node.props.className === 'cp-input cp-search')[0].props.value !== '') {
+  throw new Error('session switch did not reset the search filter')
+}
+if (findAll(sessionViewTest.tree(), (node) => String(node.props && node.props.className || '').includes('cp-drawer')).length > 0) {
+  throw new Error('session switch kept the previous drawer open')
+}
+sessionViewTest.unmount()
+console.log('SESSION VIEW ROWS + RESET OK')
+
+// --- client: heaviest group sort, provider grouping, a11y, cyclic tree ------
+const synthSections = []
+for (let index = 1; index <= 11; index += 1) {
+  synthSections.push(makeCaptureRow('builtin-' + index, 'sections', { group: 'g' + index, origin: 'builtin', provider: 'host', chars: 10, step: null }))
+}
+synthSections.push(makeCaptureRow('heavy-plugin', 'sections', { group: 'heavy', origin: 'plugin', provider: 'plug', chars: 1000, step: null }))
+synthSections.push(makeCaptureRow('preset-a', 'sections', { group: 'shared', origin: 'preset', provider: 'preset-a', chars: 20, step: null }))
+synthSections.push(makeCaptureRow('preset-b', 'sections', { group: 'shared', origin: 'preset', provider: 'preset-b', chars: 30, step: null }))
+const synthCapture = {
+  scope: 'global', at: Date.now(), stale: false, truncated: false,
+  host: { system: null, tools: null },
+  sections: synthSections, contexts: [], tools: [], skills: [], messages: [],
+}
+const synthProfiles = [makeClientProfile('synth-p1', 'Synth P1'), makeClientProfile('synth-p2', 'Synth P2')]
+const synthSnapshot = (rev, profiles = synthProfiles, capture = synthCapture) => ({
+  rev, defaultProfile: profiles[0].id, profiles, bindings: [], bindingsRev: 'synth-bindings',
+  workspaces: [], stale: false, scanning: false, capture,
+})
+rpcHandler = (channel, endpoint, payload) => {
+  if (endpoint === 'state') return Promise.resolve({ ok: true, value: synthSnapshot('700:700') })
+  return call(endpoint, payload || {})
+}
+page = mount(pageComponent, {})
+await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'synthetic page did not load')
+const builtinRow = findAll(page.tree(), (node) => node.props && node.props.className === 'cp-row' && textOf(node).includes('builtin-1'))[0]
+const builtinSwitch = builtinRow ? findAll(builtinRow, (node) => node.type === 'button' && node.props.role === 'switch')[0] : null
+if (!builtinSwitch || !String(builtinSwitch.props['aria-label'] || '').includes('builtin-1')) {
+  throw new Error('toggle has no entry-specific accessible name: ' + JSON.stringify(builtinSwitch && builtinSwitch.props))
+}
+let groupHead = findAll(page.tree(), (node) => node.props && node.props.className === 'cp-group-head')[0]
+if (!groupHead || groupHead.props.role !== 'button' || groupHead.props.tabIndex !== 0 || groupHead.props['aria-expanded'] !== true) {
+  throw new Error('group header is not keyboard focusable: ' + JSON.stringify(groupHead && groupHead.props))
+}
+groupHead.props.onKeyDown({ key: 'Enter', preventDefault() {} })
+await settle()
+groupHead = findAll(page.tree(), (node) => node.props && node.props.className === 'cp-group-head')[0]
+if (!groupHead || groupHead.props['aria-expanded'] !== false) throw new Error('group header keyboard collapse failed')
+groupHead.props.onKeyDown({ key: ' ', preventDefault() {} })
+await settle()
+const profileTrigger = findAll(page.tree(), (node) => node.type === 'button' && node.props.className === 'cp-btn cp-profile-trigger')[0]
+profileTrigger.props.onClick()
+await settle()
+const treePop = findAll(page.tree(), (node) => node.props && node.props.role === 'tree')[0]
+if (!treePop || typeof treePop.props.onKeyDown !== 'function') throw new Error('profile tree lacks keyboard navigation handler')
+if (findAll(page.tree(), (node) => node.props && node.props.role === 'treeitem').length !== 2) throw new Error('profile tree rows missing')
+findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'page.tab.overview')[0].props.onClick()
+await settle()
+const heaviestCard = findAll(page.tree(), (node) => node.props && node.props.className === 'cp-card' && textOf(node).includes('overview.heaviest'))[0]
+if (!heaviestCard) throw new Error('overview heaviest card missing')
+const heaviestLabels = findAll(heaviestCard, (node) => node.props && node.props.className === 'cp-name').map(textOf)
+if (heaviestLabels.length === 0 || !heaviestLabels[0].includes('heavy')) {
+  throw new Error('overview did not sort heaviest groups first: ' + JSON.stringify(heaviestLabels))
+}
+if (heaviestLabels.filter((label) => label.includes('shared')).length !== 2) {
+  throw new Error('same-group rows from different providers were merged: ' + JSON.stringify(heaviestLabels))
+}
+page.unmount()
+
+const cyclicSnapshot = synthSnapshot('701:701', [
+  makeClientProfile('cyc-a', 'Cycle A', { parentId: 'cyc-b' }),
+  makeClientProfile('cyc-b', 'Cycle B', { parentId: 'cyc-a' }),
+], synthCapture)
+rpcHandler = (channel, endpoint, payload) => {
+  if (endpoint === 'state') return Promise.resolve({ ok: true, value: cyclicSnapshot })
+  return call(endpoint, payload || {})
+}
+page = mount(pageComponent, {})
+await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'cyclic page did not load')
+findAll(page.tree(), (node) => node.type === 'button' && node.props.className === 'cp-btn cp-profile-trigger')[0].props.onClick()
+await settle()
+if (!profileRow('cyc-a') || !profileRow('cyc-b')) throw new Error('cyclic profiles disappeared from the tree')
+if (findAll(page.tree(), (node) => node.props && node.props.className === 'cp-profile-row').length !== 2) {
+  throw new Error('cyclic profile tree produced duplicate rows')
+}
+page.unmount()
+console.log('CLIENT OVERVIEW + A11Y + CYCLE OK')
+
+// --- client: load failure retry, in-flight dedupe, stale response ignore ----
+let loadAttempts = 0
+const oldSnapshot = synthSnapshot('800:800', [makeClientProfile('stale-p1', 'Old Label'), makeClientProfile('stale-p2', 'Other')])
+const freshSnapshot = synthSnapshot('801:801', [makeClientProfile('stale-p1', 'Fresh Label'), makeClientProfile('stale-p2', 'Other')])
+rpcHandler = (channel, endpoint, payload) => {
+  if (endpoint === 'state') {
+    loadAttempts += 1
+    if (loadAttempts === 1) return Promise.resolve({ ok: false, error: { message: 'INITIAL_LOAD_FAILED' } })
+    return Promise.resolve({ ok: true, value: oldSnapshot })
+  }
+  return call(endpoint, payload || {})
+}
+page = mount(pageComponent, {})
+await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('INITIAL_LOAD_FAILED'), 'initial load failure was not shown')
+const retryButton = findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === 'page.refresh')[0]
+if (!retryButton) throw new Error('initial load failure has no retry button')
+retryButton.props.onClick()
+await waitForUi((currentTree) => textOf(currentTree).includes('page.tab.entries'), 'retry after load failure did not load')
+if (textOf(page.tree()).includes('INITIAL_LOAD_FAILED')) throw new Error('load error survived a successful retry')
+let releaseOldState = null
+let stateRequests = 0
+rpcHandler = (channel, endpoint, payload) => {
+  if (endpoint === 'state') {
+    stateRequests += 1
+    return new Promise((resolve) => { releaseOldState = () => resolve({ ok: true, value: oldSnapshot }) })
+  }
+  if (endpoint === 'rescan') return Promise.resolve({ ok: true, value: freshSnapshot })
+  if (endpoint === 'delete-profile') return Promise.resolve({ ok: true, value: freshSnapshot })
+  return call(endpoint, payload || {})
+}
+const clickPageButton = (label) => {
+  const button = findAll(page.tree(), (node) => node.type === 'button' && textOf(node) === label)[0]
+  if (!button) throw new Error('page button missing: ' + label)
+  button.props.onClick()
+}
+clickPageButton('page.refresh')
+await settle()
+clickPageButton('page.refresh')
+await settle()
+if (stateRequests !== 1) throw new Error('concurrent load was not deduplicated: ' + stateRequests)
+clickPageButton('page.rescan')
+await settle()
+await waitForUi((currentTree) => textOf(currentTree).includes('Fresh Label'), 'fresh rescan snapshot was not applied')
+if (typeof releaseOldState !== 'function') throw new Error('stale state request was not started')
+releaseOldState()
+await settle(20)
+if (!textOf(page.tree()).includes('Fresh Label') || textOf(page.tree()).includes('Old Label')) {
+  throw new Error('stale state response rolled the UI back')
+}
+console.log('CLIENT STALE STATE + LOAD DEDUPE OK')
+
+// --- client: notice timers are replaced in order and cleaned on unmount -----
+const realSetTimeout = globalThis.setTimeout
+const realClearTimeout = globalThis.clearTimeout
+const noticeTimers = new Map()
+let noticeTimerId = 0
+globalThis.setTimeout = (fn, delay, ...args) => {
+  if (delay === 4000) {
+    const id = 'notice-timer-' + (noticeTimerId += 1)
+    noticeTimers.set(id, fn)
+    return id
+  }
+  return realSetTimeout(fn, delay, ...args)
+}
+globalThis.clearTimeout = (id) => {
+  if (typeof id === 'string' && id.startsWith('notice-timer-')) {
+    noticeTimers.delete(id)
+    return
+  }
+  return realClearTimeout(id)
+}
+try {
+  clickPageButton('entries.delete')
+  await settle(20)
+  const firstNoticeTimers = [...noticeTimers.keys()]
+  if (firstNoticeTimers.length !== 1) throw new Error('notice timer was not tracked')
+  clickPageButton('entries.delete')
+  await settle(20)
+  if (noticeTimers.size !== 1 || noticeTimers.has(firstNoticeTimers[0])) {
+    throw new Error('a later notice did not replace the earlier timer')
+  }
+  page.unmount()
+  if (noticeTimers.size !== 0) throw new Error('notice timer survived unmount')
+} finally {
+  globalThis.setTimeout = realSetTimeout
+  globalThis.clearTimeout = realClearTimeout
+  rpcHandler = (channel, endpoint, payload) => call(endpoint, payload || {})
+}
+console.log('CLIENT NOTICE TIMER OK')
+
+// --- client: chip menu keyboard handler and disabled state while switching --
+const chipA11yRequests = []
+let releaseChipChoice = null
+const chipA11ySnapshot = {
+  rev: '1:1',
+  profiles: [{ id: 'p1', label: 'Chip P1' }, { id: 'p2', label: 'Chip P2' }],
+  resolved: 'p1', sessionPinned: true, sessionMode: 'manual', sessionProfile: 'p1', defaultProfile: 'p1',
+}
+rpcHandler = (channel, endpoint, payload) => {
+  if (endpoint === 'state') return Promise.resolve({ ok: true, value: chipA11ySnapshot })
+  if (endpoint === 'set-session') {
+    chipA11yRequests.push(payload)
+    return new Promise((resolve) => {
+      releaseChipChoice = () => resolve({ ok: true, value: { ...chipA11ySnapshot, resolved: payload.profile, sessionProfile: payload.profile } })
+    })
+  }
+  return Promise.resolve({ ok: true, value: {} })
+}
+const a11yChip = mount(chipComponent, { sessionId: 'chip-a11y' })
+await settle()
+await waitForTree(() => a11yChip.tree(), (currentTree) => findAll(currentTree, (node) => node.type === 'button' && node.props['aria-haspopup'] === 'menu').length > 0, 'a11y chip did not load')
+findAll(a11yChip.tree(), (node) => node.type === 'button' && node.props['aria-haspopup'] === 'menu')[0].props.onClick()
+await settle()
+const a11yMenu = findAll(a11yChip.tree(), (node) => node.props && node.props.role === 'menu')[0]
+if (!a11yMenu || typeof a11yMenu.props.onKeyDown !== 'function') throw new Error('chip menu lacks keyboard navigation handler')
+const chipChoiceP2 = () => findAll(a11yChip.tree(), (node) => node.props && node.props.role === 'menuitemradio' && textOf(node).includes('Chip P2'))[0]
+if (!chipChoiceP2() || chipChoiceP2().props.disabled !== false) throw new Error('chip choice unexpectedly disabled before write')
+chipChoiceP2().props.onClick()
+await settle()
+if (chipA11yRequests.length !== 1) throw new Error('chip write was not started')
+const busyChoices = findAll(a11yChip.tree(), (node) => node.props && node.props.role === 'menuitemradio')
+if (busyChoices.length === 0 || !busyChoices.every((node) => node.props.disabled === true && node.props['aria-disabled'] === true)) {
+  throw new Error('busy chip choices stayed enabled/focusable')
+}
+chipChoiceP2().props.onClick()
+await settle()
+if (chipA11yRequests.length !== 1) throw new Error('disabled chip choice still issued a write')
+releaseChipChoice()
+await waitForTree(() => a11yChip.tree(), (currentTree) => !findAll(currentTree, (node) => node.props && node.props.role === 'menu').length, 'chip menu did not close after success')
+a11yChip.unmount()
+rpcHandler = (channel, endpoint, payload) => call(endpoint, payload || {})
+console.log('CLIENT CHIP MENU KEYBOARD + DISABLED OK')
 console.log('RENDER INTERACTION OK', JSON.stringify({ slots: registrations.map((entry) => entry.name) }))
 
 // --- a cached pin must not outlive a deleted profile/session entry ------------
@@ -2682,18 +3360,17 @@ const materializeUnchanged = await call('state', { session: materializeSession.i
 if (materializeUnchanged.value.unchanged !== true) throw new Error('materialization race left a mismatched revision')
 console.log('MATERIALIZE RACE OK')
 
-// --- branch inheritance: parent enabled/modified entries sync, branch owns only parent-disabled ---
+// --- branch independence: parent edits never overwrite the branch profile ---
 const inheritanceState = await call('state', {})
 const rootBefore = inheritanceState.value.profiles.find((entry) => entry.id === 'profile-1')
 const branchBefore = inheritanceState.value.profiles.find((entry) => entry.id === 'profile-1-1')
-if (!rootBefore || !branchBefore) throw new Error('inheritance fixtures missing')
+if (!rootBefore || !branchBefore) throw new Error('branch fixtures missing')
 if (!rootBefore.sections.names.includes('tool:read')) throw new Error('parent fixture no longer disables tool:read')
 const branchEdit = {
   ...branchBefore,
   label: 'branch own',
   sections: { mode: 'all', names: [], replace: { 'harness:identity': 'branch override', 'tool:read': 'branch read' } },
   skills: { mode: 'all', names: [], replace: {} },
-  own: { sections: ['tool:read'], contexts: [], skills: ['office'], tools: [] },
 }
 const branchSaved = await call('save-profile', { profile: branchEdit })
 if (!branchSaved.ok) throw new Error('branch own save failed: ' + JSON.stringify(branchSaved.error))
@@ -2702,7 +3379,7 @@ const branchOwned = afterBranchEdit.value.profiles.find((entry) => entry.id === 
 if (!branchOwned) throw new Error('branch profile lost')
 if (branchOwned.sections.names.includes('tool:read')) throw new Error('branch could not enable a parent-disabled section')
 if (branchOwned.sections.replace['tool:read'] !== 'branch read') throw new Error('branch replacement on a parent-disabled section was lost')
-if (branchOwned.sections.replace['harness:identity'] !== 'You are Codex.') throw new Error('branch overrode a parent-modified section: ' + branchOwned.sections.replace['harness:identity'])
+if (branchOwned.sections.replace['harness:identity'] !== 'branch override') throw new Error('branch could not override a parent-modified section: ' + branchOwned.sections.replace['harness:identity'])
 if (branchOwned.skills.names.includes('office')) throw new Error('branch could not enable a parent-disabled skill')
 const rootEdit = {
   ...rootBefore,
@@ -2712,9 +3389,9 @@ await call('save-profile', { profile: rootEdit })
 const afterParentEdit = await call('state', {})
 const branchSynced = afterParentEdit.value.profiles.find((entry) => entry.id === 'profile-1-1')
 if (!branchSynced) throw new Error('branch profile lost after parent edit')
-if (!branchSynced.sections.names.includes('harness:source')) throw new Error('newly disabled parent section did not sync to the branch')
+if (branchSynced.sections.names.includes('harness:source')) throw new Error('branch was overwritten by the parent edit')
 if (branchSynced.sections.names.includes('tool:read')) throw new Error('branch-owned section was not preserved')
-if (branchSynced.sections.replace['harness:identity'] !== 'Parent v2') throw new Error('parent replacement did not sync to the branch')
+if (branchSynced.sections.replace['harness:identity'] !== 'branch override') throw new Error('parent replacement overwrote the branch')
 if (branchSynced.sections.replace['tool:read'] !== 'branch read') throw new Error('branch-owned replacement was not preserved')
 const rootEnabled = {
   ...rootBefore,
@@ -2725,14 +3402,12 @@ const afterParentEnable = await call('state', {})
 const branchDropped = afterParentEnable.value.profiles.find((entry) => entry.id === 'profile-1-1')
 if (!branchDropped) throw new Error('branch profile lost after parent enable')
 if (branchDropped.sections.names.includes('tool:read')) throw new Error('branch left a now-parent-enabled section disabled')
-if (branchDropped.sections.replace['tool:read'] !== undefined) throw new Error('branch replacement survived a parent-controlled section')
-if (branchDropped.own.sections.includes('tool:read')) throw new Error('branch ownership survived a parent-controlled section')
-if (branchDropped.sections.replace['harness:identity'] !== 'Parent v3') throw new Error('latest parent replacement did not sync')
-console.log('BRANCH INHERITANCE OK', JSON.stringify({ sections: branchDropped.sections, skills: branchDropped.skills, own: branchDropped.own }))
+if (branchDropped.sections.replace['tool:read'] !== 'branch read') throw new Error('branch replacement was lost after parent edit')
+if (branchDropped.own !== undefined) throw new Error('branch kept stale ownership metadata')
+if (branchDropped.sections.replace['harness:identity'] !== 'branch override') throw new Error('latest parent replacement overwrote the branch')
+console.log('BRANCH INDEPENDENCE OK', JSON.stringify({ sections: branchDropped.sections, skills: branchDropped.skills }))
 
-// Disabling the same entry again must not resurrect the ownership the branch
-// already lost when the parent re-enabled it. The stored delta is cleaned on
-// the parent write, not just filtered when the snapshot is rendered.
+// Parent changes never touch the branch; both sides stay stored independently.
 const rootDisabledAgain = {
   ...rootBefore,
   sections: { mode: 'except', names: ['tool:read'], replace: { 'harness:identity': 'Parent v4' } },
@@ -2741,20 +3416,20 @@ await call('save-profile', { profile: rootDisabledAgain })
 const afterSecondDisable = await call('state', {})
 const branchSecond = afterSecondDisable.value.profiles.find((entry) => entry.id === 'profile-1-1')
 if (!branchSecond) throw new Error('branch lost after second parent disable')
-if (branchSecond.sections.replace['tool:read'] !== undefined) throw new Error('stale branch replacement resurrected')
-if (branchSecond.own.sections.includes('tool:read')) throw new Error('stale branch ownership resurrected')
+if (branchSecond.sections.replace['tool:read'] !== 'branch read') throw new Error('branch replacement was lost')
+if (branchSecond.own !== undefined) throw new Error('branch ownership metadata emerged')
 const persistedBranch = JSON.parse(readFileSync(testHome + '/storages/context-presets/state.json', 'utf8')).profiles['profile-1-1']
-if (persistedBranch.sections.replace['tool:read'] !== undefined || persistedBranch.own.sections.includes('tool:read')) {
-  throw new Error('stale branch state was not cleaned on disk')
+if (persistedBranch.sections.replace['tool:read'] !== 'branch read' || persistedBranch.own !== undefined) {
+  throw new Error('branch state was not stored independently on disk')
 }
 const branchReload = makeHostCtx()
 apply(branchReload.ctx)
 const reloadedBranchState = await branchReload.call('state', {})
 const reloadedBranch = reloadedBranchState.value.profiles.find((entry) => entry.id === 'profile-1-1')
-if (!reloadedBranch || reloadedBranch.sections.replace['tool:read'] !== undefined || reloadedBranch.own.sections.includes('tool:read')) {
-  throw new Error('branch ownership changed across a reload')
+if (!reloadedBranch || reloadedBranch.sections.replace['tool:read'] !== 'branch read' || reloadedBranch.own !== undefined) {
+  throw new Error('branch state changed across a reload')
 }
-console.log('BRANCH OWNERSHIP PERSIST OK')
+console.log('BRANCH PERSIST OK')
 
 // --- a branch created together with its parent draft inherits that draft --------
 const draftParent = {
@@ -2774,9 +3449,8 @@ if (!draftBatch.ok) throw new Error('parent draft + branch batch failed: ' + JSO
 const draftBranchState = draftBatch.value.profiles.find((entry) => entry.id === 'profile-1-9')
 const draftParentState = draftBatch.value.profiles.find((entry) => entry.id === 'profile-1')
 if (!draftParentState.sections.names.includes('harness:source')) throw new Error('parent draft was not applied with the branch')
-if (!draftBranchState.sections.names.includes('harness:source')) throw new Error('new branch did not inherit the parent draft: ' + JSON.stringify(draftBranchState.sections))
-if (draftBranchState.sections.replace['harness:identity'] !== 'Parent draft') throw new Error('new branch did not inherit the draft replacement')
-if (draftBranchState.own.sections.length !== 0) throw new Error('new branch owned a parent-controlled entry')
+if (draftBranchState.sections.names.includes('harness:source')) throw new Error('new branch followed the parent draft unexpectedly: ' + JSON.stringify(draftBranchState.sections))
+if (draftBranchState.own !== undefined) throw new Error('new branch kept ownership metadata')
 await call('delete-profile', { id: 'profile-1-9' })
 console.log('BRANCH WITH DRAFT OK')
 
@@ -2816,11 +3490,18 @@ console.log('PROFILE DELETE SUBTREE OK', JSON.stringify({ profiles: deletedIds, 
 // --- two instances sharing one state.json do not clobber each other ---------------
 function makeHostCtx() {
   let hostRpc = null
+  const disposers = []
+  const trackEffect = (fn) => {
+    const dispose = fn()
+    const wrapped = typeof dispose === 'function' ? dispose : () => {}
+    disposers.push(wrapped)
+    return wrapped
+  }
   const hostCtx = {
     on() { return () => {} },
     get(name) { if (name === 'skills') return { list: async () => [] }; return undefined },
     systemPrompt: { layers: { merge: () => new Map() }, assemble: async () => ({ sections: [], contexts: [], variables: {} }) },
-    effect(fn) { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
+    effect(fn) { return trackEffect(fn) },
     inject(deps, callback) {
       callback({
         tools: { getAll: () => [], restrict: () => () => {} },
@@ -2834,7 +3515,7 @@ function makeHostCtx() {
             },
           },
         },
-        effect(fn) { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
+        effect(fn) { return trackEffect(fn) },
       })
     },
     tools: { getAll: () => [], restrict: () => () => {} },
@@ -2843,7 +3524,15 @@ function makeHostCtx() {
     if (hostRpc === null) throw new Error('host RPC channel not registered')
     return hostRpc.handler(method, payload, new AbortController().signal, { principal: { kind: 'owner' } })
   }
-  return { ctx: hostCtx, call: callOn }
+  return {
+    ctx: hostCtx,
+    call: callOn,
+    async dispose() {
+      for (const dispose of disposers.splice(0).reverse()) {
+        try { await dispose() } catch (error) { /* test cleanup */ }
+      }
+    },
+  }
 }
 const stateFile = testHome + '/storages/context-presets/state.json'
 const mergedBefore = JSON.parse(readFileSync(stateFile, 'utf8'))
@@ -2878,19 +3567,36 @@ try {
   const robustFile = robustDir + '/state.json'
   const seedSave = await robustHost.call('save-profile', { profile: { ...profile, id: 'seed', label: 'Seed' } })
   if (!seedSave.ok) throw new Error('robust seed save failed: ' + JSON.stringify(seedSave.error))
+  const chipPayload = { session: 'session-write-failure', view: 'chip', selection: { model: 'before' } }
+  for (const profile of ['seed', 'auto']) {
+    if (!(await robustHost.call('set-session', { ...chipPayload, profile })).ok) throw new Error('chip lock fixture failed')
+  }
   const ghost = { ...profile, id: 'ghost', label: 'Ghost' }
   const realNow = Date.now
   const fixedNow = 1700000000000
   const tempBlocker = robustFile + '.tmp-' + process.pid + '-' + fixedNow
   mkdirSync(tempBlocker)
   Date.now = () => fixedNow
+  const persistWarnings = []
+  const originalPersistWarn = console.warn
+  console.warn = (...args) => { persistWarnings.push(args.map((part) => String(part)).join(' ')) }
   let failedWrite
   try {
     failedWrite = await robustHost.call('save-profile', { profile: ghost })
+    const failedChip = await robustHost.call('set-session', { ...chipPayload, profile: 'seed' })
+    if (failedChip.ok || failedChip.error.code !== 'context-presets/write-io') throw new Error('chip persist error code lost')
   } finally {
     Date.now = realNow
+    console.warn = originalPersistWarn
   }
   if (failedWrite.ok !== false) throw new Error('failed persist was reported as success: ' + JSON.stringify(failedWrite))
+  if (persistWarnings.filter((line) => line.includes('state persist failed')).length !== 2
+    || !persistWarnings.some((line) => line.includes('endpoint=set-session') && line.includes('session=session-write-failure')
+      && line.includes('code=context-presets/write-io'))) throw new Error('missing or duplicate chip write warning: ' + JSON.stringify(persistWarnings))
+  if (!persistWarnings.some((line) => line.includes('[context-presets]') && line.includes('state persist failed')
+    && line.includes('path=' + robustFile) && line.includes('code=') && line.includes('message='))) {
+    throw new Error('state persist failure log lacks path or error context: ' + JSON.stringify(persistWarnings))
+  }
   const afterFailedWrite = await robustHost.call('state', {})
   if (afterFailedWrite.value.profiles.some((entry) => entry.id === 'ghost')) throw new Error('failed persist leaked into memory')
   if (JSON.parse(readFileSync(robustFile, 'utf8')).profiles.ghost) throw new Error('failed persist leaked to disk')
@@ -2901,7 +3607,7 @@ try {
   const lockFile = robustFile + '.lock'
   writeFileSync(lockFile, 'valid-other-owner')
   const lockedSave = await robustHost.call('save-profile', { profile: { ...profile, id: 'locked-out', label: 'Locked out' } })
-  if (lockedSave.ok !== false || !/state lock is busy/.test(lockedSave.error.message)) {
+  if (lockedSave.ok !== false || lockedSave.error.code !== 'context-presets/lock-busy' || !/state lock is busy/.test(lockedSave.error.message)) {
     throw new Error('valid lock did not refuse the write: ' + JSON.stringify(lockedSave))
   }
   if (readFileSync(lockFile, 'utf8') !== 'valid-other-owner') throw new Error('busy lock release deleted another writer lock')
@@ -2916,17 +3622,32 @@ try {
     throw new Error('old lock was stolen automatically: ' + JSON.stringify(staleLockedSave))
   }
   if (readFileSync(lockFile, 'utf8') !== 'valid-other-owner') throw new Error('old lock was removed automatically')
+  writeFileSync(lockFile, '999999999:0:dead-owner')
+  const reclaimed = await robustHost.call('save-profile', { profile: { ...profile, id: 'dead-lock-reclaimed', label: 'Reclaimed' } })
+  if (!reclaimed.ok) throw new Error('dead owner lock was not reclaimed: ' + JSON.stringify(reclaimed))
+  if (existsSync(lockFile)) throw new Error('reclaimed lock file was left behind')
   rmSync(lockFile, { force: true })
 
+  const lockWarnings = []
   chmodSync(robustDir, 0o500)
+  console.warn = (line) => lockWarnings.push(line)
   try {
     const deniedSave = await robustHost.call('save-profile', { profile: { ...profile, id: 'denied-write', label: 'Denied' } })
     if (deniedSave.ok !== false || !/state lock/.test(deniedSave.error.message)) {
       throw new Error('lock permission failure did not refuse the write: ' + JSON.stringify(deniedSave))
     }
+    const deniedSync = await robustHost.call('sync-selection', { ...chipPayload, selection: { model: 'PRIVATE_SYNC_SELECTION' } })
+    if (deniedSync.ok || deniedSync.error.code !== 'context-presets/lock-permission') throw new Error('sync lock error code lost')
   } finally {
+    console.warn = originalPersistWarn
     chmodSync(robustDir, 0o700)
   }
+  if (lockWarnings.filter((line) => line.includes('endpoint=sync-selection') && line.includes('session=session-write-failure')
+    && line.includes('code=context-presets/lock-permission')).length !== 1 || lockWarnings.some((line) => line.includes('PRIVATE_SYNC_SELECTION'))) {
+    throw new Error('sync lock diagnostics missing or unsafe: ' + JSON.stringify(lockWarnings))
+  }
+  const savedSession = JSON.parse(readFileSync(robustFile, 'utf8')).sessions[chipPayload.session]
+  if (savedSession.mode !== 'auto' || savedSession.model !== 'before') throw new Error('failed chip writes changed the stored session')
   const afterDenied = await robustHost.call('state', {})
   if (afterDenied.value.profiles.some((entry) => entry.id === 'denied-write')) throw new Error('permission-denied write leaked into memory')
   console.log('WRITE ROLLBACK + LOCK OK')
@@ -2952,8 +3673,12 @@ const migratedHost = makeHostCtx()
 apply(migratedHost.ctx)
 const migratedState = await migratedHost.call('state', {})
 if (!migratedState.ok) throw new Error('v3 migration state failed')
-await new Promise((resolve) => setTimeout(resolve, 80))
-const migratedDoc = JSON.parse(readFileSync(stateFile, 'utf8'))
+const migratedDoc = await waitForValue(
+  () => { try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return null } },
+  (doc) => doc && doc.version === 6 && doc.profiles && doc.profiles.default && doc.profiles.default.messages
+    && Array.isArray(doc.bindings) && doc.bindings.length === 2 && doc.workspaceBindings === undefined,
+  'v3 state was not migrated to disk',
+)
 if (migratedDoc.version !== 6) throw new Error('v3 state was not migrated: ' + migratedDoc.version)
 if (!migratedDoc.profiles.default.messages) throw new Error('v5->v6 migration did not add the messages channel')
 if (migratedDoc.sessions['session-old'] && migratedDoc.sessions['session-old'].snapshot) throw new Error('v1 snapshot survived migration')
@@ -2987,14 +3712,20 @@ const legacyCopy = legacyRootState.value.profiles.find((entry) => entry.id === '
 if (!legacyCopy) throw new Error('legacy root profile was lost')
 if (legacyCopy.parentId !== null) throw new Error('legacy root was re-parented by its id: ' + legacyCopy.parentId)
 if (legacyCopy.sections.replace['harness:identity'] !== 'copy text') throw new Error('legacy root config was truncated: ' + JSON.stringify(legacyCopy.sections))
-await new Promise((resolve) => setTimeout(resolve, 80))
-const legacyRootDoc = JSON.parse(readFileSync(stateFile, 'utf8'))
+const legacyRootDoc = await waitForValue(
+  () => { try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return null } },
+  (doc) => doc && doc.version === 6 && doc.profiles && doc.profiles['codex-2']
+    && doc.profiles['codex-2'].parentId === null
+    && doc.profiles['codex-2'].sections && doc.profiles['codex-2'].sections.replace
+    && doc.profiles['codex-2'].sections.replace['harness:identity'] === 'copy text',
+  'legacy root state was not migrated to disk',
+)
 if (legacyRootDoc.version !== 6) throw new Error('legacy root state was not migrated')
 if (legacyRootDoc.profiles['codex-2'].parentId !== null) throw new Error('migrated legacy root lost its explicit root edge')
 if (legacyRootDoc.profiles['codex-2'].sections.replace['harness:identity'] !== 'copy text') throw new Error('migrated legacy root config was rewritten')
 console.log('LEGACY ROOT ID OK', JSON.stringify({ parentId: legacyCopy.parentId }))
 
-// --- v4 full branch configs are still reduced to an own delta -------------------
+// --- v4 branch ids still get their explicit parent edge --------------------------
 writeFileSync(stateFile, JSON.stringify({
   version: 4,
   defaultProfile: 'p',
@@ -3021,8 +3752,8 @@ apply(v4Host.ctx)
 const v4State = await v4Host.call('state', {})
 const v4Branch = v4State.value.profiles.find((entry) => entry.id === 'p-1')
 if (!v4Branch || v4Branch.parentId !== 'p') throw new Error('v4 branch was not migrated to parentId: ' + JSON.stringify(v4Branch && v4Branch.parentId))
-if (!v4Branch.own.sections.includes('X')) throw new Error('v4 branch own delta was not derived: ' + JSON.stringify(v4Branch.own))
-if (v4Branch.sections.replace.Y !== 'parent text') throw new Error('v4 branch kept a parent-controlled replacement')
+if (v4Branch.own !== undefined) throw new Error('v4 branch kept ownership metadata: ' + JSON.stringify(v4Branch.own))
+if (v4Branch.sections.replace.Y !== 'branch text') throw new Error('v4 branch config was rewritten: ' + JSON.stringify(v4Branch.sections))
 // A 0.3-style save (no own marker) must stay a root even though "p-2" looks
 // like a child of "p".
 const legacySave = { ...profile, id: 'p-2', label: 'Legacy save' }
@@ -3030,10 +3761,13 @@ const legacySaved = await v4Host.call('save-profile', { profile: legacySave })
 if (!legacySaved.ok) throw new Error('legacy-style save failed: ' + JSON.stringify(legacySaved.error))
 const legacySavedProfile = legacySaved.value.profiles.find((entry) => entry.id === 'p-2')
 if (!legacySavedProfile || legacySavedProfile.parentId !== null) throw new Error('legacy-style root was attached to a branch: ' + JSON.stringify(legacySavedProfile && legacySavedProfile.parentId))
-await new Promise((resolve) => setTimeout(resolve, 80))
-const legacySavedDoc = JSON.parse(readFileSync(stateFile, 'utf8'))
+const legacySavedDoc = await waitForValue(
+  () => { try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return null } },
+  (doc) => doc && doc.version === 6 && doc.profiles && doc.profiles['p-2'] && doc.profiles['p-2'].parentId === null,
+  'legacy-style root edge was not persisted',
+)
 if (legacySavedDoc.profiles['p-2'].parentId !== null) throw new Error('legacy-style root edge was not persisted')
-console.log('V4 BRANCH MIGRATION OK', JSON.stringify({ own: v4Branch.own.sections, parentId: v4Branch.parentId }))
+console.log('V4 BRANCH MIGRATION OK', JSON.stringify({ parentId: v4Branch.parentId }))
 
 // --- a newer state format is never overwritten -----------------------------------
 writeFileSync(stateFile, JSON.stringify({ version: 7, defaultProfile: 'future', profiles: { future: { id: 'future', label: 'Future' } }, bindings: [], sessions: {} }))
@@ -3061,42 +3795,78 @@ const legacyHost = makeHostCtx()
 apply(legacyHost.ctx)
 const legacyState = await legacyHost.call('state', {})
 if (!legacyState.ok || !legacyState.value.profiles.some((profile) => profile.id === 'legacy')) throw new Error('legacy state path was not read')
-await new Promise((resolve) => setTimeout(resolve, 80))
+const legacyRetired = await waitForValue(
+  () => ({
+    state: (() => { try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return null } })(),
+    legacyExists: existsSync(testHome + '/context-presets/state.json'),
+    migratedExists: existsSync(testHome + '/context-presets/state.json.migrated'),
+  }),
+  (snapshot) => snapshot.state && snapshot.state.version === 6 && snapshot.state.profiles && snapshot.state.profiles.legacy
+    && !snapshot.legacyExists && snapshot.migratedExists,
+  'legacy state was not migrated and retired',
+)
 const migratedFromLegacy = JSON.parse(readFileSync(stateFile, 'utf8'))
+if (!legacyRetired.state.profiles.legacy) throw new Error('legacy state was not read')
 if (migratedFromLegacy.version !== 6 || !migratedFromLegacy.profiles.legacy) throw new Error('legacy state was not migrated to storages/context-presets')
+if (!existsSync(testHome + '/context-presets/state.json.migrated') || existsSync(testHome + '/context-presets/state.json')) throw new Error('migrated state source was not retired')
 if (migratedFromLegacy.bindings[0].workspace !== 'C:/tmp') throw new Error('legacy state bindings were lost during migration')
 const legacyDelete = await legacyHost.call('delete-profile', { id: 'legacy' })
 if (legacyDelete.ok !== false) throw new Error('deleting the only remaining profile tree was allowed')
 console.log('LEGACY STORAGE MIGRATION OK', JSON.stringify(migratedFromLegacy.bindings))
 
+// --- a corrupt state stays read-only; parser excerpts must never reach logs -------
+const corruptWarnings = []
+const originalCorruptWarn = console.warn
+console.warn = (...args) => { corruptWarnings.push(args.map(String).join(' ')) }
+try {
+  // V8 quotes the text next to the unexpected token, even in a truncated error.
+  const corruptText = '{"prefix":#"SENTRY_PRIVATE"}'
+  writeFileSync(stateFile, corruptText)
+  writeFileSync(testHome + '/storages/context-presets/catalog.json', '{"text":#"SENTRY_CAPTURE"}')
+  const corruptHost = makeHostCtx()
+  apply(corruptHost.ctx)
+  const corruptRead = await corruptHost.call('state', {})
+  if (!corruptRead.ok) throw new Error('corrupt state did not stay readable')
+  const corruptWrite = await corruptHost.call('save-profile', {
+    profile: { id: 'corrupt-write', label: 'Corrupt write', sections: { mode: 'all', names: [], replace: {} }, contexts: { mode: 'all', names: [], replace: {} }, skills: { mode: 'all', names: [], replace: {} }, tools: { mode: 'all', names: [], replace: {} }, prompt: { prefix: '', suffix: '' } },
+  })
+  if (corruptWrite.ok !== false || !/could not be read/.test(corruptWrite.error.message)) throw new Error('corrupt state was overwritten: ' + JSON.stringify(corruptWrite))
+  if (readFileSync(stateFile, 'utf8') !== corruptText) throw new Error('corrupt state bytes changed')
+  console.log('CORRUPT STATE GUARD OK')
 
+  // --- a corrupt legacy state is not migrated into defaults -----------------------
+  rmSync(stateFile, { force: true })
+  rmSync(testHome + '/context-presets', { recursive: true, force: true })
+  mkdirSync(testHome + '/context-presets', { recursive: true })
+  const legacyFile = testHome + '/context-presets/state.json'
+  const legacyText = '{"prefix":"SENTRY_PRIVATE",}'
+  writeFileSync(legacyFile, legacyText)
+  const corruptLegacyHost = makeHostCtx()
+  apply(corruptLegacyHost.ctx)
+  await waitForValue(
+    () => corruptWarnings,
+    (lines) => lines.some((line) => line.includes('[context-presets] state JSON parse failed') && line.includes('path=' + legacyFile)),
+    'corrupt legacy state was not parsed',
+  )
+  if (existsSync(stateFile)) throw new Error('corrupt legacy state produced a default primary')
+  if (readFileSync(legacyFile, 'utf8') !== legacyText) throw new Error('corrupt legacy state was renamed or rewritten')
+  console.log('CORRUPT LEGACY GUARD OK')
 
-
-// --- a corrupt primary state is never replaced by defaults -----------------------
-const corruptText = '{ "version": 5, "profiles": '
-writeFileSync(stateFile, corruptText)
-const corruptHost = makeHostCtx()
-apply(corruptHost.ctx)
-const corruptRead = await corruptHost.call('state', {})
-if (!corruptRead.ok) throw new Error('corrupt state did not stay readable')
-const corruptWrite = await corruptHost.call('save-profile', {
-  profile: { id: 'corrupt-write', label: 'Corrupt write', sections: { mode: 'all', names: [], replace: {} }, contexts: { mode: 'all', names: [], replace: {} }, skills: { mode: 'all', names: [], replace: {} }, tools: { mode: 'all', names: [], replace: {} }, prompt: { prefix: '', suffix: '' } },
-})
-if (corruptWrite.ok !== false || !/could not be read/.test(corruptWrite.error.message)) throw new Error('corrupt state was overwritten: ' + JSON.stringify(corruptWrite))
-if (readFileSync(stateFile, 'utf8') !== corruptText) throw new Error('corrupt state bytes changed')
-console.log('CORRUPT STATE GUARD OK')
-
-// --- a corrupt legacy state is not migrated into defaults -----------------------
-rmSync(stateFile, { force: true })
-rmSync(testHome + '/context-presets', { recursive: true, force: true })
-mkdirSync(testHome + '/context-presets', { recursive: true })
-writeFileSync(testHome + '/context-presets/state.json', corruptText)
-const corruptLegacyHost = makeHostCtx()
-apply(corruptLegacyHost.ctx)
-await new Promise((resolve) => setTimeout(resolve, 80))
-if (existsSync(stateFile)) throw new Error('corrupt legacy state produced a default primary')
-if (readFileSync(testHome + '/context-presets/state.json', 'utf8') !== corruptText) throw new Error('corrupt legacy state was renamed or rewritten')
-console.log('CORRUPT LEGACY GUARD OK')
+  const parseWarnings = corruptWarnings.filter((line) => line.includes('[context-presets] state JSON parse failed'))
+  for (const path of [stateFile, legacyFile]) {
+    if (!parseWarnings.some((line) => line.includes('path=' + path) && line.includes('type=SyntaxError'))) {
+      throw new Error('state parse warning lacks path or error type')
+    }
+  }
+  if (!parseWarnings.some((line) => line.includes('path=' + legacyFile) && line.includes('position=' + legacyText.indexOf('}')))) {
+    throw new Error('state parse warning lost the numeric offset')
+  }
+  if (corruptWarnings.some((line) => line.includes('SENTRY') || line.includes('catalog.json'))
+    || parseWarnings.some((line) => /message=|stack=/.test(line))) throw new Error('unsafe state parse warning or noisy catalog fallback')
+  console.log('STORAGE PARSE LOG PRIVACY OK')
+} finally {
+  console.warn = originalCorruptWarn
+}
 
 // --- a v3 document with 200 workspace + 1 model row migrates in full ------------
 const manyBindings = {
@@ -3114,20 +3884,23 @@ apply(capacityHost.ctx)
 const capacityState = await capacityHost.call('state', {})
 if (capacityState.value.bindings.length !== 201) throw new Error('v3 bindings truncated on load: ' + capacityState.value.bindings.length)
 if (!capacityState.value.bindings.some((row) => row.model === 'deepseek-flash')) throw new Error('v3 model binding was lost')
-await new Promise((resolve) => setTimeout(resolve, 80))
-const capacityFile = JSON.parse(readFileSync(stateFile, 'utf8'))
+const capacityFile = await waitForValue(
+  () => { try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return null } },
+  (doc) => doc && doc.version === 6 && Array.isArray(doc.bindings) && doc.bindings.length === 201,
+  'v3 bindings were not persisted',
+)
 if (capacityFile.bindings.length !== 201) throw new Error('v3 bindings truncated on persist: ' + capacityFile.bindings.length)
 console.log('BINDING MIGRATION CAPACITY OK', capacityFile.bindings.length)
 
-// --- a normal edit over the cap is rejected, not silently truncated ------------
+// --- a large edit is saved in full, not rejected or truncated -------------------
 const overCapacity = await capacityHost.call('apply', {
   format: 'unified',
-  bindingsBaseRev: await bindingsRevFrom(capacityHost.call),
   bindings: Array.from({ length: 401 }, (_, index) => ({ id: 'over-' + index, model: 'm' + index, profile: 'p' })),
 })
-if (overCapacity.ok !== false || !/too many bindings/.test(overCapacity.error.message)) throw new Error('over-cap binding edit was not rejected: ' + JSON.stringify(overCapacity))
-if (JSON.parse(readFileSync(stateFile, 'utf8')).bindings.length !== 201) throw new Error('over-cap edit changed the persisted table')
-console.log('BINDING CAPACITY GUARD OK')
+if (!overCapacity.ok) throw new Error('large binding edit was rejected: ' + JSON.stringify(overCapacity))
+if (overCapacity.value.bindings.length !== 401) throw new Error('large binding edit was truncated: ' + overCapacity.value.bindings.length)
+if (JSON.parse(readFileSync(stateFile, 'utf8')).bindings.length !== 401) throw new Error('large binding edit was not persisted')
+console.log('BINDING LARGE TABLE OK')
 
 // --- an old client that sends both arrays keeps both halves --------------------
 await capacityHost.call('apply', {
@@ -3149,14 +3922,14 @@ if (!dualIds.includes('legacy-w') || !dualIds.includes('legacy-m')) throw new Er
 if (dualIds.includes('seed-w') || dualIds.includes('seed-m')) throw new Error('dual legacy apply kept replaced rows: ' + JSON.stringify(dualIds))
 console.log('LEGACY DUAL ARRAY OK', JSON.stringify(dualIds))
 
-// --- createOnly rejects a second browser that chose the same id ----------------
+// --- editing a profile with a matching id updates it instead of rejecting ------
 const createProfile = { id: 'race', label: 'Race', sections: { mode: 'all', names: [], replace: {} }, contexts: { mode: 'all', names: [], replace: {} }, skills: { mode: 'all', names: [], replace: {} }, tools: { mode: 'all', names: [], replace: {} }, prompt: { prefix: '', suffix: '' } }
 const firstCreate = await capacityHost.call('save-profile', { profile: createProfile, createOnly: true })
 if (!firstCreate.ok) throw new Error('first create failed: ' + JSON.stringify(firstCreate.error))
 const secondCreate = await capacityHost.call('save-profile', { profile: { ...createProfile, label: 'Race 2' }, createOnly: true })
-if (secondCreate.ok !== false || !/already exists/.test(secondCreate.error.message)) throw new Error('createOnly did not reject a duplicate id: ' + JSON.stringify(secondCreate))
-if (JSON.parse(readFileSync(stateFile, 'utf8')).profiles.race.label !== 'Race') throw new Error('createOnly overwrote the first profile')
-console.log('CREATE ONLY OK')
+if (!secondCreate.ok) throw new Error('duplicate id save was rejected: ' + JSON.stringify(secondCreate))
+if (JSON.parse(readFileSync(stateFile, 'utf8')).profiles.race.label !== 'Race 2') throw new Error('matching id did not update the profile')
+console.log('PROFILE UPSERT OK')
 
 // --- an offline session keeps its saved workspace on a model switch ------------
 writeFileSync(stateFile, JSON.stringify({
@@ -3420,7 +4193,7 @@ if (!modernConditionalRow || modernConditionalRow.on !== false || modernConditio
 }
 const modernRunCodeRow = modernCaptureTools.find((row) => row.name === 'run_code')
 if (!modernRunCodeRow || modernRunCodeRow.on !== true) throw new Error('0.3 admitted root tool state wrong: ' + JSON.stringify(modernRunCodeRow))
-const modernError = await modernHost.call('save-profile', { profile: { id: 'bad id', label: 'x' } })
+const modernError = await modernHost.call('save-profile', { profile: { label: 'x' } })
 if (modernError.ok !== false || modernError.error.code !== 'context-presets/error' || typeof modernError.error.message !== 'string') {
   throw new Error('0.3 rpc.handle error result malformed: ' + JSON.stringify(modernError))
 }
@@ -3429,6 +4202,54 @@ console.log('MODERN HOST COMPAT OK', JSON.stringify({
   tools: modernToolRows.map((row) => [row.name, row.origin]),
   restricted: modernHost.restrictedTools,
 }))
+
+// Both scope paths must distinguish the installed DSH duplicate diagnostic
+// from an arbitrary provider failure, and retry only that failed effect.
+for (const scope of ['injected', 'direct']) {
+  const systemPrompt = modernHost.ctx.systemPrompt
+  const originalMerge = systemPrompt.layers.merge
+  const originalContext = systemPrompt.context
+  const attempts = []
+  const warnings = []
+  const originalWarn = console.warn
+  if (scope === 'direct') modernHost.agent.ctx.get = (name) => modernHost.ctx[name]
+  systemPrompt.layers.merge = function (agent, pick) {
+    const layers = originalMerge.call(this, agent, pick)
+    if (layers.has('modern:ctx')) layers.set('modern:owned', { order: 25, text: 'private provider text' })
+    return layers
+  }
+  systemPrompt.context = (shadow) => {
+    attempts.push(shadow.name)
+    if (shadow.name === 'modern:owned') throw new Error('prompt context "modern:owned" is already registered in this scope')
+    if (shadow.name === 'modern:ctx' && attempts.filter((name) => name === shadow.name).length <= 2) {
+      throw new Error('prompt context "modern:ctx" is already registered in this scope: ' + shadow.text)
+    }
+    return originalContext(shadow)
+  }
+  console.warn = (line) => warnings.push(line)
+  try {
+    const shadowProfile = { ...modernProfile, contexts: {
+      mode: 'except', names: ['working-directory:current', 'modern:owned'], replace: { 'modern:ctx': 'PRIVATE_SHADOW_TEXT' },
+    } }
+    if (!(await modernHost.call('save-profile', { profile: shadowProfile })).ok) throw new Error('shadow retry fixture failed')
+    for (let step = 0; step < 3; step++) {
+      if (!(await modernHost.call('sync-selection', { session: 'session-modern', view: 'chip' })).ok) throw new Error('shadow retry apply failed')
+    }
+    const expected = 'working-directory:current,modern:ctx,modern:owned,modern:ctx,modern:ctx'
+    if (attempts.join(',') !== expected) throw new Error(scope + ' retried the wrong shadows: ' + attempts.join(','))
+    if (warnings.length !== 1 || !warnings[0].includes('[context-presets] context shadow failed')
+      || !warnings[0].includes('scope=' + scope) || !warnings[0].includes('context=modern:ctx')
+      || !warnings[0].includes('session=session-modern') || warnings[0].includes('PRIVATE_SHADOW_TEXT')) {
+      throw new Error(scope + ' unsafe or duplicate shadow diagnostics: ' + JSON.stringify(warnings))
+    }
+  } finally {
+    console.warn = originalWarn
+    systemPrompt.layers.merge = originalMerge
+    systemPrompt.context = originalContext
+    delete modernHost.agent.ctx.get
+  }
+}
+console.log('CONTEXT SHADOW FAILURE + RETRY OK')
 
 // --- DSH 0.3 complete prompt section + included tool registries ----------------
 function makeCompleteHostCtx() {
@@ -4478,3 +5299,965 @@ console.log('DIRECT CATALOG SHADOW ISOLATION OK', JSON.stringify({
   persona: scannedPersona.preview.slice(0, 30),
   context: scannedContext.preview.slice(0, 30),
 }))
+
+// --- Host state, persistence and RPC core regressions -----------------------
+const previousCoreHome = process.env.DSH_HOME
+const coreHome = testHome + '/state-core-home'
+const coreFile = coreHome + '/storages/context-presets/state.json'
+let coreHost = null
+let loadHost = null
+try {
+  rmSync(coreHome, { recursive: true, force: true })
+  mkdirSync(coreHome + '/storages/context-presets', { recursive: true })
+  process.env.DSH_HOME = coreHome
+  const coreProfile = (id, extra = {}) => ({
+    id,
+    label: id,
+    sections: { mode: 'all', names: [], replace: {} },
+    contexts: { mode: 'all', names: [], replace: {} },
+    skills: { mode: 'all', names: [], replace: {} },
+    tools: { mode: 'all', names: [], replace: {} },
+    messages: { mode: 'all', names: [], replace: {} },
+    prompt: { prefix: '', suffix: '' },
+    ...extra,
+  })
+  coreHost = makeHostCtx()
+  apply(coreHost.ctx)
+  const saveCore = async (profile, extra = {}) => coreHost.call('save-profile', { profile, ...extra })
+  const baseSave = await saveCore(coreProfile('core-base', { label: 'Base' }))
+  if (!baseSave.ok) throw new Error('core fixture profile save failed: ' + JSON.stringify(baseSave.error))
+  const otherSaved = await saveCore(coreProfile('core-other', { label: 'Other' }))
+  if (!otherSaved.ok) throw new Error('core fixture other profile save failed: ' + JSON.stringify(otherSaved.error))
+
+  // R1: binding writes accept arbitrary lengths, duplicate rows/ids and
+  // prototype-like ids, generating unique ids and skipping malformed rows.
+  const coreBaseBinding = { id: 'core-b1', workspace: '/core-ws', model: '', profile: 'core-base' }
+  const initialBindings = await coreHost.call('apply', {
+    format: 'unified',
+    bindings: [coreBaseBinding],
+  })
+  if (!initialBindings.ok) throw new Error('binding fixture failed: ' + JSON.stringify(initialBindings.error))
+  const tolerantRows = [
+    { ...coreBaseBinding, id: 'cb-long-ws', workspace: 'w'.repeat(2001) },
+    { ...coreBaseBinding, id: 'cb-long-model', workspace: '', model: 'm'.repeat(501) },
+    { ...coreBaseBinding, id: 'cb-unknown', profile: 'no-such-profile' },
+    { ...coreBaseBinding, id: 'cb-dup-1', workspace: '/dup-ws', model: 'dup-model' },
+    { ...coreBaseBinding, id: 'cb-dup-2', workspace: '/dup-ws/', model: 'dup-model' },
+    { ...coreBaseBinding, id: 'cb-same', model: 'one' },
+    { ...coreBaseBinding, id: 'cb-same', model: 'two' },
+    { ...coreBaseBinding, id: 42, model: 'num-id' },
+    { ...coreBaseBinding, id: '   ', model: 'blank-id' },
+    { ...coreBaseBinding, id: '__proto__', model: 'proto-id' },
+    { id: 'cb-empty', workspace: '', model: '', profile: 'core-base' },
+    'not-a-row',
+    { ...coreBaseBinding, id: 'cb-ws-type', workspace: 42, model: 'ws-type' },
+    { ...coreBaseBinding, id: 'cb-model-type', workspace: '', model: 42 },
+    { ...coreBaseBinding, id: 'cb-model-type2', model: 'valid-model' },
+  ]
+  const tolerantApply = await coreHost.call('apply', { format: 'unified', bindings: tolerantRows })
+  if (!tolerantApply.ok) throw new Error('tolerant binding apply failed: ' + JSON.stringify(tolerantApply.error))
+  const tolerantBindings = tolerantApply.value.bindings
+  if (tolerantBindings.length !== 11) throw new Error('tolerant binding count wrong: ' + tolerantBindings.length + ' ' + JSON.stringify(tolerantBindings))
+  const longWsRow = tolerantBindings.find((row) => row.workspace.length === 2001)
+  const longModelRow = tolerantBindings.find((row) => row.model.length === 501)
+  if (!longWsRow || !longModelRow) throw new Error('long workspace/model was truncated')
+  if (tolerantBindings.filter((row) => row.workspace === '/dup-ws' && row.model === 'dup-model').length !== 2) {
+    throw new Error('duplicate workspace/model rows were dropped')
+  }
+  if (new Set(tolerantBindings.map((row) => row.id)).size !== tolerantBindings.length) throw new Error('duplicate binding ids were not made unique')
+  if (!tolerantBindings.some((row) => row.id === '__proto__')) throw new Error('prototype-like binding id was rejected')
+  const strictBindingDisk = JSON.parse(readFileSync(coreFile, 'utf8')).bindings
+  if (strictBindingDisk.length !== 11) throw new Error('tolerant binding write did not reach disk')
+  console.log('TOLERANT BINDING WRITE OK')
+
+  // R2: create/update markers are ignored; apply always upserts named profiles.
+  const applyCreate = await coreHost.call('apply', {
+    profiles: [coreProfile('core-made', { label: 'Made' })],
+    createIds: ['core-made'],
+  })
+  if (!applyCreate.ok) throw new Error('apply create failed: ' + JSON.stringify(applyCreate.error))
+  const applyUpdate = await coreHost.call('apply', {
+    profiles: [coreProfile('core-made', { label: 'Made v2' })],
+    updateIds: ['core-made'],
+  })
+  if (!applyUpdate.ok) throw new Error('apply update failed: ' + JSON.stringify(applyUpdate.error))
+  const updatedMade = (await coreHost.call('state', {})).value.profiles.find((entry) => entry.id === 'core-made')
+  if (!updatedMade || updatedMade.label !== 'Made v2') throw new Error('apply upsert did not update the profile')
+  if (!(await coreHost.call('delete-profile', { id: 'core-made' })).ok) throw new Error('apply fixture delete failed')
+  const resurrect = await coreHost.call('apply', {
+    profiles: [coreProfile('core-made', { label: 'Resurrected' })],
+    updateIds: ['core-made'],
+  })
+  if (!resurrect.ok) throw new Error('stale draft was not allowed to recreate the profile: ' + JSON.stringify(resurrect))
+  const afterResurrect = (await coreHost.call('state', {})).value
+  if (!afterResurrect.profiles.some((entry) => entry.id === 'core-made')) throw new Error('resurrected profile missing')
+  if (JSON.parse(readFileSync(coreFile, 'utf8')).profiles['core-made'].label !== 'Resurrected') throw new Error('resurrected profile did not reach disk')
+  console.log('APPLY UPSERT OK')
+
+  // R3: prototype-like profile and session names are plain keys on safe maps.
+  for (const id of ['constructor', 'toString', '__proto__']) {
+    const savedProto = await coreHost.call('save-profile', { profile: coreProfile(id, { label: 'Proto ' + id }) })
+    if (!savedProto.ok) throw new Error('prototype-like profile id was rejected: ' + id + ' ' + JSON.stringify(savedProto.error))
+  }
+  const protoDefault = await coreHost.call('set-default', { id: 'constructor' })
+  if (!protoDefault.ok || protoDefault.value.defaultProfile !== 'constructor') throw new Error('prototype-like default profile was rejected: ' + JSON.stringify(protoDefault))
+  for (const sessionId of ['__proto__', 'constructor']) {
+    const protoSession = await coreHost.call('set-session', { session: sessionId, profile: 'core-base' })
+    if (!protoSession.ok) throw new Error('prototype-like session id was rejected: ' + sessionId + ' ' + JSON.stringify(protoSession.error))
+  }
+  const afterProto = (await coreHost.call('state', {})).value
+  if (!afterProto.profiles.some((entry) => entry.id === 'constructor') || !afterProto.profiles.some((entry) => entry.id === 'toString')) {
+    throw new Error('prototype-like profile missing from snapshot')
+  }
+  const protoDisk = JSON.parse(readFileSync(coreFile, 'utf8'))
+  if (!protoDisk.sessions.__proto__ || !protoDisk.sessions.constructor) throw new Error('prototype-like session was not persisted')
+  if (Object.prototype.evil !== undefined) throw new Error('prototype was polluted')
+  await coreHost.call('set-default', { id: 'default' })
+  console.log('PROTOTYPE KEY SUPPORT OK')
+
+  // R4: long labels, long session ids and profile id "auto" are accepted.
+  const longSessionId = 's'.repeat(201)
+  const labelLimit = await saveCore(coreProfile('core-long-label', { label: 'L'.repeat(201) }))
+  if (!labelLimit.ok) throw new Error('over-long profile label was rejected: ' + JSON.stringify(labelLimit))
+  const longLabelProfile = (await coreHost.call('state', {})).value.profiles.find((entry) => entry.id === 'core-long-label')
+  if (!longLabelProfile || longLabelProfile.label.length !== 201) throw new Error('long label was truncated')
+  const autoProfile = await saveCore(coreProfile('auto', { label: 'Auto profile' }))
+  if (!autoProfile.ok) throw new Error('profile id auto was rejected: ' + JSON.stringify(autoProfile))
+  for (const [label, result] of [
+    ['set-session long id', await coreHost.call('set-session', { session: longSessionId, profile: 'core-base' })],
+    ['sync-selection long id', await coreHost.call('sync-selection', { session: longSessionId })],
+    ['inherit-parent long id', await coreHost.call('inherit-session', { parent: longSessionId, child: 'core-ok-child' })],
+    ['inherit child __proto__', await coreHost.call('inherit-session', { parent: 'core-ok-parent', child: '__proto__' })],
+  ]) {
+    if (!result.ok) throw new Error('long/prototype session id was rejected (' + label + '): ' + JSON.stringify(result.error))
+  }
+  console.log('LONG LABEL + SESSION ID OK')
+
+  // R5: explicit parentId ordering and cycle protection in apply.
+  const explicitChild = coreProfile('explicit-child', {
+    label: 'Explicit child',
+    parentId: 'explicit-parent',
+    sections: { mode: 'all', names: [], replace: { 'tool:read': 'child read' } },
+    own: { sections: ['tool:read'], contexts: [], skills: [], tools: [], messages: [] },
+  })
+  const explicitParent = coreProfile('explicit-parent', {
+    label: 'Explicit parent',
+    sections: { mode: 'except', names: ['tool:read'], replace: {} },
+  })
+  const explicitApplied = await coreHost.call('apply', {
+    profiles: [explicitChild, explicitParent],
+  })
+  if (!explicitApplied.ok) throw new Error('explicit parentId apply failed: ' + JSON.stringify(explicitApplied.error))
+  const explicitState = explicitApplied.value.profiles
+  const explicitChildState = explicitState.find((entry) => entry.id === 'explicit-child')
+  if (!explicitChildState || explicitChildState.parentId !== 'explicit-parent') {
+    throw new Error('explicit parentId edge was lost: ' + JSON.stringify(explicitChildState && explicitChildState.parentId))
+  }
+  if (explicitChildState.own !== undefined || explicitChildState.sections.replace['tool:read'] !== 'child read') {
+    throw new Error('explicit parentId child lost its independent config: ' + JSON.stringify(explicitChildState))
+  }
+  const cycleA = coreProfile('cycle-a', {
+    label: 'Cycle A',
+    parentId: 'cycle-b',
+    own: { sections: [], contexts: [], skills: [], tools: [], messages: [] },
+  })
+  const cycleB = coreProfile('cycle-b', {
+    label: 'Cycle B',
+    parentId: 'cycle-a',
+    own: { sections: [], contexts: [], skills: [], tools: [], messages: [] },
+  })
+  const cycleApply = await coreHost.call('apply', { profiles: [cycleA, cycleB], createIds: ['cycle-a', 'cycle-b'] })
+  if (cycleApply.ok !== false || !/cycle/.test(cycleApply.error.message)) {
+    throw new Error('cyclic apply was not rejected: ' + JSON.stringify(cycleApply))
+  }
+  const afterCycleApply = (await coreHost.call('state', {})).value
+  if (afterCycleApply.profiles.some((entry) => entry.id === 'cycle-a' || entry.id === 'cycle-b')) {
+    throw new Error('cyclic apply persisted a profile')
+  }
+  console.log('APPLY PARENT ORDER + CYCLE OK')
+
+  // R6: inherit-session keeps an existing child choice and copies only a child
+  // that has no pin yet.
+  if (!(await coreHost.call('set-session', { session: 'core-parent-session', profile: 'core-base' })).ok) {
+    throw new Error('inherit parent fixture failed')
+  }
+  if (!(await coreHost.call('set-session', { session: 'core-child-session', profile: 'core-other' })).ok) {
+    throw new Error('inherit child fixture failed')
+  }
+  const inheritKeep = await coreHost.call('inherit-session', { parent: 'core-parent-session', child: 'core-child-session' })
+  if (!inheritKeep.ok || inheritKeep.value.profile !== 'core-other') {
+    throw new Error('inherit-session overwrote an existing child pin: ' + JSON.stringify(inheritKeep))
+  }
+  let coreDoc = JSON.parse(readFileSync(coreFile, 'utf8'))
+  if (coreDoc.sessions['core-child-session']?.profile !== 'core-other' || coreDoc.sessions['core-child-session']?.mode !== 'manual') {
+    throw new Error('inherit-session rewrote an existing child choice on disk')
+  }
+  const inheritFresh = await coreHost.call('inherit-session', { parent: 'core-parent-session', child: 'core-child-new' })
+  if (!inheritFresh.ok || inheritFresh.value.profile !== 'core-base') {
+    throw new Error('inherit-session did not copy a fresh child: ' + JSON.stringify(inheritFresh))
+  }
+  coreDoc = JSON.parse(readFileSync(coreFile, 'utf8'))
+  if (coreDoc.sessions['core-child-new']?.profile !== 'core-base' || coreDoc.sessions['core-child-new']?.mode !== 'manual') {
+    throw new Error('inherit-session fresh child pin was not persisted')
+  }
+  console.log('INHERIT SESSION NO OVERWRITE OK')
+
+  // R7: persisted documents keep prototype-like keys, identity and long labels.
+  loadHost = makeHostCtx()
+  apply(loadHost.ctx)
+  const rawLoaded = '{"version":6,"defaultProfile":"constructor",'
+    + '"profiles":{"constructor":{"id":"constructor","label":"Bad"},'
+    + '"__proto__":{"id":"__proto__","label":"Proto"},'
+    + '"alpha":{"id":"beta","label":"' + 'L'.repeat(250) + '",'
+    + '"sections":{"mode":"all","names":[],"replace":{"__proto__":"evil"}},'
+    + '"contexts":{"mode":"all","names":[],"replace":{}},'
+    + '"skills":{"mode":"all","names":[],"replace":{}},'
+    + '"tools":{"mode":"all","names":[],"replace":{}},'
+    + '"messages":{"mode":"all","names":[],"replace":{}},'
+    + '"prompt":{"prefix":"","suffix":""}}},'
+    + '"bindings":[{"id":"b-ok","workspace":"/loaded","model":"","profile":"constructor"}],'
+    + '"sessions":{"__proto__":{"profile":"alpha","mode":"manual","at":1},'
+    + '"constructor":{"profile":"alpha","mode":"manual","at":2},'
+    + '"toString":{"profile":"alpha","mode":"manual","at":3},'
+    + '"keep":{"profile":"alpha","mode":"manual","at":4},'
+    + '"auto-session":{"profile":"auto","mode":"auto","at":5}}}'
+  writeFileSync(coreFile, rawLoaded)
+  const loaded = await loadHost.call('state', {})
+  if (!loaded.ok) throw new Error('reserved-key state failed to load: ' + JSON.stringify(loaded.error))
+  if (loaded.value.defaultProfile !== 'constructor') throw new Error('prototype-like defaultProfile was not kept: ' + loaded.value.defaultProfile)
+  const loadedAlpha = loaded.value.profiles.find((entry) => entry.id === 'alpha')
+  if (!loadedAlpha || loadedAlpha.id !== 'alpha') throw new Error('profile map key did not force profile.id: ' + JSON.stringify(loadedAlpha))
+  if (loadedAlpha.label.length !== 250) throw new Error('long loaded label was truncated: ' + loadedAlpha.label.length)
+  if (!Object.prototype.hasOwnProperty.call(loadedAlpha.sections.replace, '__proto__')
+    || loadedAlpha.sections.replace['__proto__'] !== 'evil') throw new Error('prototype-like replace key was lost on load')
+  for (const id of ['constructor', '__proto__']) {
+    if (!loaded.value.profiles.some((entry) => entry.id === id)) throw new Error('prototype-like profile lost on load: ' + id)
+  }
+  if (loaded.value.bindings.length !== 1 || loaded.value.bindings[0].profile !== 'constructor') {
+    throw new Error('binding to a prototype-like profile was dropped: ' + JSON.stringify(loaded.value.bindings))
+  }
+  const protoReplace = JSON.parse('{"__proto__":"evil"}')
+  const strictReplace = await loadHost.call('save-profile', {
+    profile: coreProfile('core-bad-replace', { sections: { mode: 'all', names: [], replace: protoReplace } }),
+  })
+  if (!strictReplace.ok) throw new Error('prototype-like replace key was rejected on write: ' + JSON.stringify(strictReplace))
+  const savedBadReplace = (await loadHost.call('state', {})).value.profiles.find((entry) => entry.id === 'core-bad-replace')
+  if (!savedBadReplace || !Object.prototype.hasOwnProperty.call(savedBadReplace.sections.replace, '__proto__')) {
+    throw new Error('prototype-like replace key was not stored')
+  }
+  const afterLoadSave = await loadHost.call('save-profile', { profile: coreProfile('core-after-load', { label: 'After load' }) })
+  if (!afterLoadSave.ok) throw new Error('post-load save failed: ' + JSON.stringify(afterLoadSave.error))
+  const loadedDisk = JSON.parse(readFileSync(coreFile, 'utf8'))
+  if (loadedDisk.defaultProfile !== 'constructor' || loadedDisk.profiles.alpha.id !== 'alpha' || loadedDisk.profiles.alpha.label.length !== 250) {
+    throw new Error('identity/label was not persisted')
+  }
+  for (const id of ['constructor', '__proto__']) {
+    if (!Object.keys(loadedDisk.profiles).includes(id)) throw new Error('prototype-like profile was not persisted: ' + id)
+  }
+  for (const id of ['constructor', 'toString', '__proto__']) {
+    if (!Object.keys(loadedDisk.sessions).includes(id)) throw new Error('prototype-like session was not persisted: ' + id)
+  }
+  if (!loadedDisk.sessions.keep || loadedDisk.sessions.keep.profile !== 'alpha'
+    || !loadedDisk.sessions['auto-session'] || loadedDisk.sessions['auto-session'].profile !== 'auto') {
+    throw new Error('valid sessions were lost')
+  }
+  console.log('STATE FREE KEYS + IDENTITY OK')
+
+  // R8: cyclic persisted parentId edges are broken on load.
+  const cycleStateRaw = JSON.stringify({
+    version: 6,
+    defaultProfile: 'cyc-a',
+    profiles: {
+      'cyc-a': { id: 'cyc-a', label: 'Cyc A', parentId: 'cyc-b', sections: { mode: 'all' }, contexts: { mode: 'all' }, skills: { mode: 'all' }, tools: { mode: 'all' }, messages: { mode: 'all' }, prompt: { prefix: '', suffix: '' } },
+      'cyc-b': { id: 'cyc-b', label: 'Cyc B', parentId: 'cyc-a', sections: { mode: 'all' }, contexts: { mode: 'all' }, skills: { mode: 'all' }, tools: { mode: 'all' }, messages: { mode: 'all' }, prompt: { prefix: '', suffix: '' } },
+    },
+    bindings: [],
+    sessions: {},
+  })
+  writeFileSync(coreFile, cycleStateRaw)
+  const cycleRead = await loadHost.call('state', {})
+  if (!cycleRead.ok) throw new Error('cyclic state failed to load: ' + JSON.stringify(cycleRead.error))
+  const cycleProfiles = cycleRead.value.profiles
+  const cycA = cycleProfiles.find((entry) => entry.id === 'cyc-a')
+  const cycB = cycleProfiles.find((entry) => entry.id === 'cyc-b')
+  if (!cycA || !cycB || (cycA.parentId !== null && cycB.parentId !== null)) {
+    throw new Error('cyclic parent edges survived loading: ' + JSON.stringify([cycA && cycA.parentId, cycB && cycB.parentId]))
+  }
+  const cyclePersist = await loadHost.call('save-profile', { profile: coreProfile('core-cycle-after', { label: 'After cycle' }) })
+  if (!cyclePersist.ok) throw new Error('save after cyclic load failed: ' + JSON.stringify(cyclePersist.error))
+  const cycleDisk = JSON.parse(readFileSync(coreFile, 'utf8'))
+  if (cycleDisk.profiles['cyc-a'].parentId !== null && cycleDisk.profiles['cyc-b'].parentId !== null) {
+    throw new Error('cyclic parent edges were persisted')
+  }
+  console.log('STATE CYCLE LOAD GUARD OK')
+
+  // R9: the refresh stamp detects a same-size, same-mtime rewrite through
+  // ctime/inode so a changed file is never skipped as unchanged.
+  const stampState = {
+    version: 6,
+    defaultProfile: 'stamp-profile',
+    profiles: {
+      'stamp-profile': {
+        id: 'stamp-profile', label: 'AAAA',
+        sections: { mode: 'all', names: [], replace: {} },
+        contexts: { mode: 'all', names: [], replace: {} },
+        skills: { mode: 'all', names: [], replace: {} },
+        tools: { mode: 'all', names: [], replace: {} },
+        messages: { mode: 'all', names: [], replace: {} },
+        prompt: { prefix: '', suffix: '' },
+      },
+    },
+    bindings: [],
+    sessions: {},
+  }
+  const stampText = JSON.stringify(stampState, null, 2) + '\n'
+  writeFileSync(coreFile, stampText)
+  const stampBefore = await loadHost.call('state', {})
+  if (!stampBefore.ok || stampBefore.value.profiles.find((entry) => entry.id === 'stamp-profile')?.label !== 'AAAA') {
+    throw new Error('stamp fixture failed to load')
+  }
+  const oldStat = statSync(coreFile)
+  const replacedText = stampText.replace('"label": "AAAA"', '"label": "BBBB"')
+  if (replacedText === stampText || Buffer.byteLength(replacedText) !== Buffer.byteLength(stampText)) {
+    throw new Error('stamp fixture replacement was not same-size')
+  }
+  const stampTemp = coreFile + '.same-size-temp'
+  writeFileSync(stampTemp, replacedText)
+  utimesSync(stampTemp, oldStat.atimeMs / 1000, oldStat.mtimeMs / 1000)
+  renameSync(stampTemp, coreFile)
+  const restoredStat = statSync(coreFile)
+  if (restoredStat.mtimeMs !== oldStat.mtimeMs || restoredStat.size !== oldStat.size || restoredStat.ino === oldStat.ino) {
+    throw new Error('stamp fixture could not create a same-size same-mtime replacement')
+  }
+  const stampAfter = await loadHost.call('state', {})
+  const stampReloaded = stampAfter.value.profiles.find((entry) => entry.id === 'stamp-profile')
+  if (!stampReloaded || stampReloaded.label !== 'BBBB') {
+    throw new Error('same-size same-mtime rewrite was skipped by refresh: ' + JSON.stringify(stampReloaded && stampReloaded.label))
+  }
+  console.log('REFRESH STAMP INODE/CTIME OK')
+
+  // R10: a stale refresh read cannot overwrite a concurrent commit.
+  const raceHome = testHome + '/state-refresh-race-home'
+  const raceFile = raceHome + '/storages/context-presets/state.json'
+  rmSync(raceHome, { recursive: true, force: true })
+  mkdirSync(raceHome + '/storages/context-presets', { recursive: true })
+  const { Store } = hostModule
+  const raceEnv = process.env.DSH_HOME
+  process.env.DSH_HOME = raceHome
+  try {
+    writeFileSync(raceFile, JSON.stringify({ version: 6, defaultProfile: 'default', profiles: { default: { id: 'default', label: 'Default' } }, bindings: [], sessions: {} }))
+    const reader = new Store({})
+    await reader.ready()
+    const writer = new Store({})
+    await writer.ready()
+    await writer.mutate((state) => { state.profiles.mid = { id: 'mid', label: 'Mid' } })
+    const originalRead = reader.readStateFile.bind(reader)
+    let releaseRead
+    const readGate = new Promise((resolve) => { releaseRead = resolve })
+    let readStarted
+    const readHit = new Promise((resolve) => { readStarted = resolve })
+    let paused = false
+    reader.readStateFile = async (path) => {
+      const text = await originalRead(path)
+      if (!paused) {
+        paused = true
+        readStarted()
+        await readGate
+      }
+      return text
+    }
+    const refreshing = reader.refresh()
+    await readHit
+    await writer.mutate((state) => { state.profiles.newer = { id: 'newer', label: 'Newer' } })
+    releaseRead()
+    await refreshing
+    if (!reader.state.profiles.mid || !reader.state.profiles.newer) {
+      throw new Error('stale refresh overwrote committed state: ' + JSON.stringify(Object.keys(reader.state.profiles)))
+    }
+  } finally {
+    process.env.DSH_HOME = raceEnv
+  }
+  console.log('REFRESH COMMIT RACE OK')
+
+  // R11: deleting a future-version file resets the read-only guard.
+  writeFileSync(coreFile, JSON.stringify({ version: 7, defaultProfile: 'future', profiles: { future: { id: 'future', label: 'Future' } }, bindings: [], sessions: {} }))
+  const futureRead = await loadHost.call('state', {})
+  if (!futureRead.ok) throw new Error('future-version state did not stay readable')
+  const futureRefused = await loadHost.call('save-profile', { profile: coreProfile('future-refused', { label: 'Refused' }) })
+  if (futureRefused.ok !== false || !/newer/.test(futureRefused.error.message)) {
+    throw new Error('future-version file was overwritten: ' + JSON.stringify(futureRefused))
+  }
+  if (JSON.parse(readFileSync(coreFile, 'utf8')).version !== 7) throw new Error('future-version file bytes changed')
+  rmSync(coreFile, { force: true })
+  const futureRecovered = await loadHost.call('save-profile', { profile: coreProfile('future-recovered', { label: 'Recovered' }) })
+  if (!futureRecovered.ok) throw new Error('future-version guard did not reset after deleting the file: ' + JSON.stringify(futureRecovered))
+  const futureDisk = JSON.parse(readFileSync(coreFile, 'utf8'))
+  if (futureDisk.version !== 6 || !futureDisk.profiles['future-recovered']) {
+    throw new Error('write after deleting future-version file did not persist v6 state')
+  }
+  console.log('FUTURE VERSION DELETE RECOVERY OK')
+} finally {
+  if (loadHost !== null) await loadHost.dispose()
+  if (coreHost !== null) await coreHost.dispose()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  process.env.DSH_HOME = previousCoreHome
+}
+console.log('HOST STATE/RPC CORE REGRESSIONS OK')
+
+// --- Host runtime capture/scope regressions ---------------------------------
+// R1: complete prompt persona suffix and prefix+suffix composition.
+{
+  const suffixShadow = await pinComplete(completeProfile('complete-suffix', {
+    prompt: { prefix: '', suffix: 'S {{model}} {{unknown}}' },
+  }))
+  if (!suffixShadow || suffixShadow.complete !== true || suffixShadow.text !== 'S complete-model {{unknown}}' || suffixShadow.interpolate !== false) {
+    throw new Error('complete suffix shadow wrong: ' + JSON.stringify(suffixShadow))
+  }
+  const suffixCapture = await captureCompleteSection('S complete-model {{unknown}}')
+  if (!suffixCapture || suffixCapture.on !== true || suffixCapture.overridden !== true
+    || suffixCapture.text !== 'S complete-model {{unknown}}' || suffixCapture.source !== 'Complete persona') {
+    throw new Error('complete suffix capture wrong: ' + JSON.stringify(suffixCapture))
+  }
+  const bothShadow = await pinComplete(completeProfile('complete-both', {
+    prompt: { prefix: 'P {{model}}', suffix: 'S {{model}}' },
+  }))
+  if (!bothShadow || bothShadow.complete !== true || bothShadow.text !== 'P complete-model\n\nS complete-model' || bothShadow.interpolate !== false) {
+    throw new Error('complete prefix+suffix shadow wrong: ' + JSON.stringify(bothShadow))
+  }
+  console.log('COMPLETE SUFFIX OK', JSON.stringify({ suffix: suffixShadow.text, both: bothShadow.text }))
+}
+
+// R2: skills cache follows host preset/step scope; step capture keeps the
+// preset recorded at assembly time after a later host-preset switch.
+{
+  const removeOwned = directHost.addSection(directHost.presetKeys.standard, {
+    name: 'standard:owned', order: 300, text: 'Standard owned section',
+  })
+  try {
+    const sourceScan = await directHost.call('rescan', {})
+    if (!sourceScan.ok) throw new Error('runtime source scan failed: ' + JSON.stringify(sourceScan.error))
+
+    const ownerAgent = directHost.makeAgent('direct-owner-snapshot', 'standard')
+    await directHost.created(ownerAgent)
+    const ownerPin = await directHost.call('set-session', { session: 'direct-owner-snapshot', profile: 'direct-default', view: 'chip' })
+    if (!ownerPin.ok) throw new Error('owner snapshot pin failed: ' + JSON.stringify(ownerPin.error))
+    await directHost.waterfall(ownerAgent, directHost.captureToolStep(ownerAgent))
+    directHost.switchHostPreset(ownerAgent, 'chat')
+    const ownerState = await directHost.call('state', { session: 'direct-owner-snapshot' })
+    if (!ownerState.ok || !ownerState.value.capture) throw new Error('owner snapshot state failed')
+    const ownedRow = ownerState.value.capture.sections.find((row) => row.name === 'standard:owned')
+    if (!ownedRow || ownedRow.origin !== 'preset' || ownedRow.provider !== 'standard') {
+      throw new Error('capture followed the viewing-time preset instead of the step preset: ' + JSON.stringify(ownedRow))
+    }
+
+    const cacheAgent = directHost.makeAgent('direct-skills-cache', 'standard')
+    await directHost.created(cacheAgent)
+    const cachePin = await directHost.call('set-session', { session: 'direct-skills-cache', profile: 'direct-default', view: 'chip' })
+    if (!cachePin.ok) throw new Error('skills cache pin failed: ' + JSON.stringify(cachePin.error))
+    await directHost.waterfall(cacheAgent, directHost.captureToolStep(cacheAgent))
+    const firstCacheState = await directHost.call('state', { session: 'direct-skills-cache' })
+    const firstSkills = firstCacheState.value.capture.skills.map((row) => row.name)
+    if (!firstSkills.includes('office')) throw new Error('standard preset skill cache fixture wrong: ' + JSON.stringify(firstSkills))
+    directHost.switchHostPreset(cacheAgent, 'chat')
+    await directHost.waterfall(cacheAgent, directHost.captureToolStep(cacheAgent))
+    const secondCacheState = await directHost.call('state', { session: 'direct-skills-cache' })
+    const secondSkills = secondCacheState.value.capture.skills.map((row) => row.name)
+    if (!secondSkills.includes('chat-skill') || secondSkills.includes('office')) {
+      throw new Error('skills capture reused the previous host preset cache: ' + JSON.stringify(secondSkills))
+    }
+    console.log('SKILLS CACHE SCOPE + STEP PRESET OWNER OK', JSON.stringify({ owner: ownedRow.provider, before: firstSkills, after: secondSkills }))
+  } finally {
+    removeOwned()
+  }
+}
+
+// R3: PTC explicit empty declarations admit no tool, including SDK bindings.
+{
+  const emptyPtcAgent = directHost.makeAgent('direct-ptc-empty', 'ptc', { provider: 'cpa', model: 'm1' })
+  await directHost.created(emptyPtcAgent)
+  const emptyPtcPin = await directHost.call('set-session', { session: 'direct-ptc-empty', profile: 'direct-empty', view: 'chip' })
+  if (!emptyPtcPin.ok) throw new Error('empty PTC pin failed: ' + JSON.stringify(emptyPtcPin.error))
+  await directHost.waterfall(emptyPtcAgent, { declarations: [] })
+  const emptyPtcState = await directHost.call('state', { session: 'direct-ptc-empty' })
+  if (!emptyPtcState.ok || !emptyPtcState.value.capture) throw new Error('empty PTC state failed')
+  const ptcEmptyCapture = emptyPtcState.value.capture
+  const ptcEmptyRun = ptcEmptyCapture.tools.find((row) => row.name === 'run_code')
+  if (!ptcEmptyRun || ptcEmptyRun.on !== false || ptcEmptyRun.sent !== false) {
+    throw new Error('PTC empty declarations still admitted run_code: ' + JSON.stringify(ptcEmptyRun))
+  }
+  for (const name of ['shared_tool', 'sdk_example']) {
+    const row = ptcEmptyCapture.tools.find((item) => item.name === name)
+    if (!row || row.on !== false) throw new Error('PTC empty declarations left SDK binding active (' + name + '): ' + JSON.stringify(row))
+  }
+  console.log('PTC EMPTY ADMISSION OK')
+}
+
+// R4: a complete section with a non-persona name still receives persona
+// prefix/suffix wrapped around the complete content.
+{
+  const removeCompleteBody = directHost.addSection(directHost.presetKeys.standard, {
+    name: 'standard:body', order: 700, text: 'Standard host body', complete: true,
+  })
+  try {
+    const bodySaved = await directHost.call('save-profile', {
+      profile: directProfile('direct-complete-body', { prompt: { prefix: 'Pre {{model}}', suffix: 'Suf {{model}}' } }),
+    })
+    if (!bodySaved.ok) throw new Error('complete body profile save failed: ' + JSON.stringify(bodySaved.error))
+    const bodyAgent = directHost.makeAgent('direct-complete-body', 'standard', { provider: 'cpa', model: 'm1' })
+    await directHost.created(bodyAgent)
+    const bodyPin = await directHost.call('set-session', { session: 'direct-complete-body', profile: 'direct-complete-body', view: 'chip' })
+    if (!bodyPin.ok) throw new Error('complete body pin failed: ' + JSON.stringify(bodyPin.error))
+    const bodyAssembly = await directHost.systemPrompt.assemble({ scope: bodyAgent, modelSelection: bodyAgent.selection })
+    const bodySection = bodyAssembly.sections.find((section) => section.name === 'standard:body')
+    if (!bodySection || bodySection.text !== 'Pre m1\n\nStandard host body\n\nSuf m1' || bodySection.complete !== true) {
+      throw new Error('non-persona complete section lost persona prefix/suffix: ' + JSON.stringify(bodyAssembly.sections))
+    }
+    console.log('COMPLETE NON-PERSONA WRAPPING OK')
+  } finally {
+    removeCompleteBody()
+  }
+}
+
+// R5: mixed host (direct tools/systemPrompt + injected skills) completes skill
+// discovery through the injected fiber; failures retry and logs are redacted.
+{
+  const mixedSaved = await directHost.call('save-profile', {
+    profile: directProfile('direct-mixed-skills', {
+      skills: { mode: 'except', names: ['chat-skill'], replace: {} },
+      tools: { mode: 'except', names: ['route_tool'], replace: {} },
+    }),
+  })
+  if (!mixedSaved.ok) throw new Error('mixed host profile save failed: ' + JSON.stringify(mixedSaved.error))
+  const mixedAgent = directHost.makeAgent('direct-mixed-skills', 'chat')
+  const originalMixedGet = mixedAgent.ctx.get
+  let mixedFail = { list: true, register: false }
+  let mixedListCalls = 0
+  let mixedRegisterCalls = 0
+  let mixedInjectCalls = 0
+  const mixedService = {
+    async list() {
+      mixedListCalls += 1
+      if (mixedFail.list) throw new Error('PRIVATE_MIXED_LIST_ERROR')
+      return [{ name: 'chat-skill', description: 'Chat skill', provider: 'chat' }]
+    },
+    register(skill) {
+      mixedRegisterCalls += 1
+      if (mixedFail.register) throw new Error('PRIVATE_MIXED_REGISTER_ERROR')
+      if (!(mixedAgent.__skillShadows instanceof Map)) mixedAgent.__skillShadows = new Map()
+      mixedAgent.__skillShadows.set(skill.name, { ...skill })
+      return () => { mixedAgent.__skillShadows.delete(skill.name) }
+    },
+  }
+  mixedAgent.ctx.get = (name) => (name === 'skills' ? undefined : originalMixedGet(name))
+  mixedAgent.ctx.inject = (deps, callback) => {
+    if (deps.includes('skills')) {
+      mixedInjectCalls += 1
+      callback({ skills: mixedService })
+    }
+    return { dispose: async () => {} }
+  }
+  const mixedWarnings = []
+  const originalMixedWarn = console.warn
+  console.warn = (line) => mixedWarnings.push(String(line))
+  try {
+    await directHost.created(mixedAgent)
+    const firstMixed = await directHost.call('set-session', { session: 'direct-mixed-skills', profile: 'direct-mixed-skills', view: 'chip' })
+    if (!firstMixed.ok) throw new Error('mixed host pin failed: ' + JSON.stringify(firstMixed.error))
+    if (!directHost.layers.ensure(mixedAgent).restrictions.length) throw new Error('mixed host lost direct tool restriction')
+    if (mixedAgent.__skillShadows && mixedAgent.__skillShadows.has('chat-skill')) {
+      throw new Error('mixed host installed a skill shadow before discovery succeeded')
+    }
+    mixedFail = { list: false, register: true }
+    const secondMixed = await directHost.call('sync-selection', { session: 'direct-mixed-skills', view: 'chip' })
+    if (!secondMixed.ok) throw new Error('mixed host retry 1 failed: ' + JSON.stringify(secondMixed.error))
+    if (mixedAgent.__skillShadows && mixedAgent.__skillShadows.has('chat-skill')) {
+      throw new Error('mixed host committed skill shadows after a registration failure')
+    }
+    mixedFail = { list: false, register: false }
+    const thirdMixed = await directHost.call('sync-selection', { session: 'direct-mixed-skills', view: 'chip' })
+    if (!thirdMixed.ok) throw new Error('mixed host retry 2 failed: ' + JSON.stringify(thirdMixed.error))
+    if (!mixedAgent.__skillShadows || !mixedAgent.__skillShadows.has('chat-skill')) {
+      throw new Error('mixed host did not register the injected skill shadow after retries')
+    }
+    const beforeIdle = { list: mixedListCalls, register: mixedRegisterCalls }
+    await directHost.call('sync-selection', { session: 'direct-mixed-skills', view: 'chip' })
+    if (mixedListCalls !== beforeIdle.list || mixedRegisterCalls !== beforeIdle.register) {
+      throw new Error('mixed host repeated skill work after the signature was committed')
+    }
+    if (mixedInjectCalls < 1) throw new Error('mixed host never used the skills injection fallback')
+    if (mixedWarnings.some((line) => line.includes('PRIVATE_MIXED'))) {
+      throw new Error('mixed host forwarded raw host skill errors to the log: ' + JSON.stringify(mixedWarnings))
+    }
+    if (!mixedWarnings.some((line) => line.includes('skill discovery failed') || line.includes('skill restriction failed'))) {
+      throw new Error('mixed host did not log the skill failure: ' + JSON.stringify(mixedWarnings))
+    }
+    console.log('MIXED HOST SKILL FALLBACK + RETRY OK', JSON.stringify({ inject: mixedInjectCalls, list: mixedListCalls, register: mixedRegisterCalls }))
+  } finally {
+    console.warn = originalMixedWarn
+  }
+}
+
+// R6: complete/tool shadow registration failures do not commit signatures and
+// are retried on the next ordinary apply; raw host error text stays out of logs.
+{
+  const retryCompleteSave = await directHost.call('save-profile', {
+    profile: directProfile('direct-retry-complete', {
+      sections: { mode: 'all', names: [], replace: { 'deployment:persona-prefix': 'Retry persona' } },
+    }),
+  })
+  if (!retryCompleteSave.ok) throw new Error('complete retry profile save failed')
+  const retryCompleteAgent = directHost.makeAgent('direct-retry-complete', 'chat')
+  await directHost.created(retryCompleteAgent)
+  const originalEnsure = directHost.layers.ensure
+  let failComplete = true
+  directHost.layers.ensure = function (scope) {
+    if (failComplete && scope === retryCompleteAgent) throw new Error('PRIVATE_COMPLETE_ERROR')
+    return originalEnsure.call(this, scope)
+  }
+  const completeWarnings = []
+  const originalRetryWarn = console.warn
+  console.warn = (line) => completeWarnings.push(String(line))
+  try {
+    const failedPin = await directHost.call('set-session', { session: 'direct-retry-complete', profile: 'direct-retry-complete', view: 'chip' })
+    if (!failedPin.ok) throw new Error('complete failure pin failed: ' + JSON.stringify(failedPin.error))
+  } finally {
+    directHost.layers.ensure = originalEnsure
+    console.warn = originalRetryWarn
+  }
+  const beforeCompleteRetry = directHost.effectivePersona(retryCompleteAgent)
+  if (!beforeCompleteRetry || beforeCompleteRetry.text !== 'Chat persona' || beforeCompleteRetry.complete !== true) {
+    throw new Error('failed complete shadow still changed the prompt: ' + JSON.stringify(beforeCompleteRetry))
+  }
+  if (completeWarnings.some((line) => line.includes('PRIVATE_COMPLETE_ERROR'))) {
+    throw new Error('complete shadow failure log leaked raw host error: ' + JSON.stringify(completeWarnings))
+  }
+  if (!completeWarnings.some((line) => line.includes('complete section shadow skipped'))) {
+    throw new Error('complete shadow failure was not logged: ' + JSON.stringify(completeWarnings))
+  }
+  const retryCompletePin = await directHost.call('sync-selection', { session: 'direct-retry-complete', view: 'chip' })
+  if (!retryCompletePin.ok) throw new Error('complete retry apply failed: ' + JSON.stringify(retryCompletePin.error))
+  const afterCompleteRetry = directHost.effectivePersona(retryCompleteAgent)
+  if (!afterCompleteRetry || afterCompleteRetry.text !== 'Retry persona' || afterCompleteRetry.complete !== true) {
+    throw new Error('complete shadow was not retried after a failed registration: ' + JSON.stringify(afterCompleteRetry))
+  }
+  console.log('COMPLETE SHADOW RETRY OK')
+
+  const retryToolsSave = await directHost.call('save-profile', {
+    profile: directProfile('direct-retry-tools', { tools: { mode: 'except', names: ['route_tool'], replace: {} } }),
+  })
+  if (!retryToolsSave.ok) throw new Error('tool retry profile save failed')
+  const retryToolsAgent = directHost.makeAgent('direct-retry-tools', 'chat')
+  await directHost.created(retryToolsAgent)
+  const originalToolsGet = retryToolsAgent.ctx.get
+  let failToolRestrict = true
+  retryToolsAgent.ctx.get = (name) => {
+    const value = originalToolsGet(name)
+    if (name === 'tools' && value) {
+      return {
+        ...value,
+        restrict(filter) {
+          if (failToolRestrict) throw new Error('PRIVATE_TOOL_ERROR')
+          return value.restrict(filter)
+        },
+      }
+    }
+    return value
+  }
+  const toolWarnings = []
+  const originalToolWarn = console.warn
+  console.warn = (line) => toolWarnings.push(String(line))
+  try {
+    const failedToolPin = await directHost.call('set-session', { session: 'direct-retry-tools', profile: 'direct-retry-tools', view: 'chip' })
+    if (!failedToolPin.ok) throw new Error('tool failure pin failed: ' + JSON.stringify(failedToolPin.error))
+  } finally {
+    failToolRestrict = false
+    console.warn = originalToolWarn
+  }
+  const beforeToolRetry = directHost.layers.ensure(retryToolsAgent).restrictions.length
+  if (beforeToolRetry !== 0) throw new Error('failed tool restrict was still installed: ' + beforeToolRetry)
+  if (toolWarnings.some((line) => line.includes('PRIVATE_TOOL_ERROR'))) {
+    throw new Error('tool restriction failure log leaked raw host error: ' + JSON.stringify(toolWarnings))
+  }
+  if (!toolWarnings.some((line) => line.includes('tool restriction skipped'))) {
+    throw new Error('tool restriction failure was not logged: ' + JSON.stringify(toolWarnings))
+  }
+  const retryToolsPin = await directHost.call('sync-selection', { session: 'direct-retry-tools', view: 'chip' })
+  if (!retryToolsPin.ok) throw new Error('tool retry apply failed: ' + JSON.stringify(retryToolsPin.error))
+  const afterToolRetry = directHost.layers.ensure(retryToolsAgent).restrictions.length
+  if (afterToolRetry < 1) throw new Error('tool restriction was not retried after a failed apply')
+  console.log('TOOL RESTRICTION RETRY OK')
+}
+
+// R7: a manual pin refreshes model-derived shadows on model/selection even when
+// no direct services exist (async injection fallback).
+{
+  const manualFallbackSaved = await directHost.call('save-profile', {
+    profile: directProfile('direct-manual-fallback', {
+      contexts: { mode: 'all', names: [], replace: { 'working-directory:current': 'fb {{model}}' } },
+      prompt: { prefix: 'ManualFB {{model}}', suffix: '' },
+    }),
+  })
+  if (!manualFallbackSaved.ok) throw new Error('manual fallback profile save failed: ' + JSON.stringify(manualFallbackSaved.error))
+  const manualFallbackAgent = directHost.makeAgent('direct-manual-fallback', 'chat', { provider: 'cpa', model: 'm1' })
+  await directHost.created(manualFallbackAgent)
+  manualFallbackAgent.ctx.get = () => undefined
+  manualFallbackAgent.ctx.inject = (deps, callback) => {
+    const scoped = {}
+    if (deps.includes('systemPrompt')) {
+      scoped.systemPrompt = {
+        layers: directHost.layers,
+        section: (shadow) => directHost.addSection(manualFallbackAgent, shadow),
+        context: (entry) => directHost.addContext(manualFallbackAgent, entry),
+      }
+    }
+    if (deps.includes('tools')) {
+      scoped.tools = {
+        layers: directHost.layers,
+        getAll: (scope) => directHost.toolsService.getAll(scope),
+        restrict: (filter) => {
+          const layer = directHost.layers.ensure(manualFallbackAgent)
+          const compiled = {}
+          if (filter && filter.deny !== undefined) compiled.deny = new Set(filter.deny)
+          if (filter && filter.allow !== undefined) compiled.allow = new Set(filter.allow)
+          layer.restrictions.push(compiled)
+          return () => {
+            const at = layer.restrictions.indexOf(compiled)
+            if (at >= 0) layer.restrictions.splice(at, 1)
+          }
+        },
+        guard: (guard) => {
+          const layer = directHost.layers.ensure(manualFallbackAgent)
+          layer.guards.push(guard)
+          return () => {
+            const at = layer.guards.indexOf(guard)
+            if (at >= 0) layer.guards.splice(at, 1)
+          }
+        },
+      }
+    }
+    if (deps.includes('skills')) {
+      scoped.skills = {
+        list: async () => [],
+        register: (skill) => {
+          if (!(manualFallbackAgent.__skillShadows instanceof Map)) manualFallbackAgent.__skillShadows = new Map()
+          manualFallbackAgent.__skillShadows.set(skill.name, { ...skill })
+          return () => { manualFallbackAgent.__skillShadows.delete(skill.name) }
+        },
+      }
+    }
+    callback(scoped)
+    return { dispose: async () => {} }
+  }
+  const manualFallbackPin = await directHost.call('set-session', {
+    session: 'direct-manual-fallback', profile: 'direct-manual-fallback', view: 'chip',
+  })
+  if (!manualFallbackPin.ok) throw new Error('manual fallback pin failed: ' + JSON.stringify(manualFallbackPin.error))
+  const fallbackBefore = directHost.effectivePersona(manualFallbackAgent)
+  if (!fallbackBefore || fallbackBefore.text !== 'ManualFB m1' || fallbackBefore.complete !== true) {
+    throw new Error('manual fallback initial complete shadow wrong: ' + JSON.stringify(fallbackBefore))
+  }
+  const fallbackContextBefore = (await directHost.systemPrompt.assemble({ scope: manualFallbackAgent, modelSelection: manualFallbackAgent.selection }))
+    .contexts.find((entry) => entry.name === 'working-directory:current')
+  if (!fallbackContextBefore || fallbackContextBefore.text !== 'fb m1') {
+    throw new Error('manual fallback initial context shadow wrong: ' + JSON.stringify(fallbackContextBefore))
+  }
+  directHost.selectModel(manualFallbackAgent, { provider: 'cpa', model: 'm2' })
+  await waitForValue(() => directHost.effectivePersona(manualFallbackAgent), (persona) => persona && persona.text === 'ManualFB m2', 'manual fallback model switch did not refresh complete shadow')
+  const fallbackContextAfter = (await directHost.systemPrompt.assemble({ scope: manualFallbackAgent, modelSelection: manualFallbackAgent.selection }))
+    .contexts.find((entry) => entry.name === 'working-directory:current')
+  if (!fallbackContextAfter || fallbackContextAfter.text !== 'fb m2') {
+    throw new Error('manual fallback model switch did not refresh context shadow: ' + JSON.stringify(fallbackContextAfter))
+  }
+  console.log('MANUAL FALSE-DIRECT FALLBACK OK')
+}
+
+// R8: concurrent rescan calls share one scan promise and both return the new
+// capture instead of the previous global snapshot.
+{
+  const originalAssemble = directHost.ctx.systemPrompt.assemble
+  let releaseGate
+  let gateHit = false
+  let globalAssembleCalls = 0
+  const gate = new Promise((resolve) => { releaseGate = resolve })
+  directHost.ctx.systemPrompt.assemble = async (options = {}) => {
+    if (options.scope === undefined) globalAssembleCalls += 1
+    const result = await originalAssemble.call(directHost.ctx.systemPrompt, options)
+    if (options.scope === undefined && !gateHit) {
+      gateHit = true
+      await gate
+    }
+    return result
+  }
+  try {
+    const firstScan = directHost.call('rescan', {})
+    for (let attempt = 0; attempt < 100 && !gateHit; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+    if (!gateHit) throw new Error('rescan gate was never reached')
+    const secondScan = directHost.call('rescan', {})
+    await settle(5)
+    releaseGate()
+    const [firstResult, secondResult] = await Promise.all([firstScan, secondScan])
+    if (!firstResult.ok || !secondResult.ok) throw new Error('concurrent rescan failed: ' + JSON.stringify([firstResult.error, secondResult.error]))
+    if (!firstResult.value.capture || !secondResult.value.capture || firstResult.value.capture.id !== secondResult.value.capture.id) {
+      throw new Error('concurrent rescan returned different captures: ' + JSON.stringify([firstResult.value.capture && firstResult.value.capture.id, secondResult.value.capture && secondResult.value.capture.id]))
+    }
+    if (globalAssembleCalls !== 1) throw new Error('concurrent rescan ran ' + globalAssembleCalls + ' global assemblies')
+    if (firstResult.value.scanning !== false || secondResult.value.scanning !== false) {
+      throw new Error('concurrent rescan left scanning true')
+    }
+    console.log('RESCAN SHARED PROMISE OK', firstResult.value.capture.id)
+  } finally {
+    directHost.ctx.systemPrompt.assemble = originalAssemble
+  }
+}
+
+// R9: a disk catalog loaded fresh without a source index must not label host
+// builtin entries as preset entries.
+{
+  const attributionHome = testHome + '/runtime-source-attribution-home'
+  rmSync(attributionHome, { recursive: true, force: true })
+  mkdirSync(attributionHome + '/storages/context-presets', { recursive: true })
+  writeFileSync(attributionHome + '/storages/context-presets/catalog.json', JSON.stringify({
+    version: 1,
+    sessions: {},
+    global: { id: 'disk-global-source', at: Date.now(), scope: 'global', sections: [] },
+    truncated: false,
+  }, null, 2) + '\n')
+  const attributionHost = makeDirectHostCtx()
+  const attributionDisposers = []
+  const originalAttributionEffect = attributionHost.ctx.effect
+  attributionHost.ctx.effect = (fn) => {
+    const dispose = originalAttributionEffect(fn)
+    attributionDisposers.push(dispose)
+    return dispose
+  }
+  const previousAttributionHome = process.env.DSH_HOME
+  process.env.DSH_HOME = attributionHome
+  try {
+    apply(attributionHost.ctx)
+    const attributionAgent = attributionHost.makeAgent('direct-attribution', 'standard')
+    await attributionHost.created(attributionAgent)
+    const attributionPin = await attributionHost.call('set-session', { session: 'direct-attribution', profile: 'default', view: 'chip' })
+    if (!attributionPin.ok) throw new Error('attribution pin failed: ' + JSON.stringify(attributionPin.error))
+    await attributionHost.waterfall(attributionAgent, attributionHost.captureToolStep(attributionAgent))
+    const attributionState = await attributionHost.call('state', { session: 'direct-attribution' })
+    if (!attributionState.ok || !attributionState.value.capture) throw new Error('attribution state failed')
+    const identityRow = attributionState.value.capture.sections.find((row) => row.name === 'harness:identity')
+    if (!identityRow || identityRow.origin !== 'builtin' || identityRow.provider !== 'host') {
+      throw new Error('host builtin section misattributed before the first source scan: ' + JSON.stringify(identityRow))
+    }
+    console.log('UNSCANNED SOURCE ATTRIBUTION OK')
+  } finally {
+    process.env.DSH_HOME = previousAttributionHome
+    for (const dispose of attributionDisposers.splice(0).reverse()) {
+      try { await dispose() } catch (error) { /* test cleanup */ }
+    }
+  }
+}
+
+// R10: concurrent first reads share one catalog load and keep disk captures.
+{
+  const concurrentHome = testHome + '/runtime-concurrent-load-home'
+  rmSync(concurrentHome, { recursive: true, force: true })
+  mkdirSync(concurrentHome + '/context-presets', { recursive: true })
+  writeFileSync(concurrentHome + '/context-presets/catalog.json', JSON.stringify({
+    version: 1,
+    at: Date.now(),
+    sessions: {
+      'session-concurrent': {
+        id: 'persisted-concurrent', at: Date.now(), scope: 'session', sessionId: 'session-concurrent',
+        profileId: null, provider: null, model: null, ptc: false,
+        sections: [{ name: 'harness:identity', channel: 'sections', group: 'harness', origin: 'builtin', provider: 'host', chars: 4, on: true, present: true, blocked: false, overridden: false, text: 'disk', source: 'disk' }],
+        contexts: [], tools: [], skills: [], messages: [],
+        totals: { sections: 4, contexts: 0, tools: 0, skills: 0, messages: 0, all: 4 },
+        host: { system: null, tools: null, messages: null, window: null },
+      },
+    },
+    global: { id: 'disk-global-concurrent', at: Date.now(), scope: 'global', sections: [] },
+    truncated: false,
+  }, null, 2) + '\n')
+  const previousConcurrentHome = process.env.DSH_HOME
+  process.env.DSH_HOME = concurrentHome
+  let concurrentHost = null
+  try {
+    concurrentHost = makeHostCtx()
+    apply(concurrentHost.ctx)
+    const [firstRead, secondRead] = await Promise.all([
+      concurrentHost.call('state', { session: 'session-concurrent' }),
+      concurrentHost.call('state', { session: 'session-concurrent' }),
+    ])
+    if (!firstRead.ok || !secondRead.ok) throw new Error('concurrent state failed')
+    if (!firstRead.value.capture || !secondRead.value.capture
+      || firstRead.value.capture.id !== 'persisted-concurrent'
+      || secondRead.value.capture.id !== 'persisted-concurrent') {
+      throw new Error('concurrent first read did not share the catalog load: ' + JSON.stringify([firstRead.value.capture && firstRead.value.capture.id, secondRead.value.capture && secondRead.value.capture.id]))
+    }
+    const globalRead = await concurrentHost.call('state', {})
+    if (!globalRead.ok || !globalRead.value.capture || globalRead.value.capture.id !== 'disk-global-concurrent') {
+      throw new Error('old disk global capture was overwritten by a concurrent scan: ' + JSON.stringify(globalRead.value && globalRead.value.capture && globalRead.value.capture.id))
+    }
+    console.log('CONCURRENT CATALOG LOAD OK')
+  } finally {
+    if (concurrentHost !== null) await concurrentHost.dispose()
+    process.env.DSH_HOME = previousConcurrentHome
+  }
+}
+
+// R11: failed catalog writes remove their temp file, and a small catalog is not
+// marked truncated.
+{
+  const previousCatalogHome = process.env.DSH_HOME
+  const catalogFailHome = testHome + '/runtime-catalog-fail-home'
+  rmSync(catalogFailHome, { recursive: true, force: true })
+  mkdirSync(catalogFailHome + '/storages/context-presets/catalog.json', { recursive: true })
+  process.env.DSH_HOME = catalogFailHome
+  let catalogFailHost = null
+  try {
+    catalogFailHost = makeHostCtx()
+    apply(catalogFailHost.ctx)
+    const catalogWarnings = []
+    const originalCatalogWarn = console.warn
+    console.warn = (line) => catalogWarnings.push(String(line))
+    try {
+      const failedScan = await catalogFailHost.call('rescan', {})
+      if (!failedScan.ok) throw new Error('catalog failure rescan failed')
+      await waitForValue(() => catalogWarnings, (lines) => lines.some((line) => line.includes('catalog persist failed')), 'catalog persist failure was not logged')
+    } finally {
+      console.warn = originalCatalogWarn
+    }
+    await waitForValue(
+      () => readdirSync(catalogFailHome + '/storages/context-presets').filter((item) => item.includes('.tmp-')),
+      (temps) => temps.length === 0,
+      'failed catalog persist left a temporary file',
+      2000,
+    )
+    rmSync(catalogFailHome + '/storages/context-presets/catalog.json', { recursive: true, force: true })
+  } finally {
+    if (catalogFailHost !== null) await catalogFailHost.dispose()
+    process.env.DSH_HOME = previousCatalogHome
+  }
+  const catalogSmallHome = testHome + '/runtime-catalog-small-home'
+  rmSync(catalogSmallHome, { recursive: true, force: true })
+  mkdirSync(catalogSmallHome + '/storages/context-presets', { recursive: true })
+  process.env.DSH_HOME = catalogSmallHome
+  let catalogSmallHost = null
+  try {
+    catalogSmallHost = makeHostCtx()
+    apply(catalogSmallHost.ctx)
+    const smallScan = await catalogSmallHost.call('rescan', {})
+    if (!smallScan.ok) throw new Error('small catalog rescan failed')
+    const smallPath = catalogSmallHome + '/storages/context-presets/catalog.json'
+    const smallId = smallScan.value.capture && smallScan.value.capture.id
+    await waitForValue(
+      () => (existsSync(smallPath) ? JSON.parse(readFileSync(smallPath, 'utf8')) : null),
+      (catalog) => catalog && catalog.global && catalog.global.id === smallId,
+      'small catalog was not written',
+    )
+    const smallCatalog = JSON.parse(readFileSync(smallPath, 'utf8'))
+    if (smallCatalog.truncated !== false) throw new Error('untruncated catalog marked truncated: ' + JSON.stringify(smallCatalog.truncated))
+    console.log('CATALOG TEMP CLEANUP + TRUNCATION FLAG OK')
+  } finally {
+    if (catalogSmallHost !== null) await catalogSmallHost.dispose()
+    process.env.DSH_HOME = previousCatalogHome
+  }
+}
+console.log('HOST RUNTIME CAPTURE REGRESSIONS OK')

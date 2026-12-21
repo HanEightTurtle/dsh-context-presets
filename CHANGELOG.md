@@ -4,6 +4,14 @@
 
 导出预设时可选「导出全部」，把选定预设及其全部分支一起导出并在导入时恢复继承关系。
 
+### 审查与稳定性修复
+
+- 状态与 RPC 写入约定：绑定提交严格校验行对象、workspace/model 上限、未知 profile、重复 `workspace+model` 与非法/保留 id，超限或非法整次拒绝；`apply` 增加 `createIds`/`updateIds`/`updateBases`（及 snapshot `profileDigests`），拒绝复活已删除预设或覆盖删除后复用同一 id 的预设，未携带 `updateIds` 的旧客户端保留 upsert 兼容；`inherit-session` 不覆盖已有子会话选择。
+- 状态健壮性：profile/session 映射改用自有属性安全查询并拒绝原型保留键；profile 以映射 key 为权威 id、限制 label 与 session id 为 200 字符并保留 `auto`；显式 `parentId` 按拓扑顺序处理并在加载时断环；`refresh` 读取前后复核文件修订（含 inode/ctime），并清除已删除未来版本文件的只读保护；日志脱敏宿主错误消息。
+- 作用域与捕获：无直接 skills 服务时走注入式技能回退，影子/技能发现失败不提交签名并重试；complete prompt 支持 persona 后缀与非 persona 名称包裹；手动固定会话无直接服务时补异步刷新；技能捕获缓存按宿主预设/scope/步骤隔离；PTC 显式空准入不再标为可用；步骤归属优先使用步骤快照预设；并发 `load`/`rescan`/`materialize` 共享 Promise 与构建状态，未扫描来源不误归为预设；catalog 写失败清理临时文件，`truncated` 只反映实际裁剪。
+- 客户端：过期草稿通过 `updateIds`/`updateBases` 拒绝覆盖并保留本地内容；会话注入行跨步骤去重、已改写风险上下文显示风险、切换会话重置抽屉与筛选；过期状态响应不回滚新快照并去重加载、成功响应清除加载错误并提供首次加载重试；绑定草稿可单独重置；概览最重分组按字符排序、分组按来源与 provider 拆分；环状预设树防递归，补全键盘导航、可访问名称与通知定时器清理。
+- 检查、测试与发布：`check-manifest` 覆盖 `t()`/`tr()` 字面量、动态前缀、三元键、运行时资源与 `files` 打包、`meta.detail` 路径、客户端版本注释与锚定 semver，并拦截截图路径反斜杠/盘符；新增 push/PR CI 工作流，`publish.yml` 的 `workflow_dispatch` 也要求标签引用；selftest 以条件等待替代固定 sleep，补权限断言与上述回归，并包含解析器日志隐私、catalog 写入复用与旧文件退休、上下文影子重试等修复。
+
 ### 分享与导入
 
 - 条目页工具栏新增「导出全部」：导出当前预设及其全部后代分支（含未应用草稿）为预设树 JSON（`kind: dsh-context-presets/profile`，格式 v2，`profiles` 数组）。选中的预设若是分支，先合并父级配置并去掉 `own`/外部 `parentId` 作为新树根导出，后代保留相对父级的 `own` 增量。

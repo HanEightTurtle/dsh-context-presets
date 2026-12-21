@@ -7,10 +7,21 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const at = (name) => join(root, name)
 const fail = (message) => { throw new Error(message) }
+const normalize = (entry) => entry.replace(/^\.\//, '')
 const expand = (pattern) => {
-  if (!pattern.includes('*')) return existsSync(at(pattern)) ? [pattern] : []
-  const dir = dirname(pattern)
-  const base = pattern.slice(pattern.lastIndexOf('/') + 1)
+  const value = normalize(pattern)
+  if (!value.includes('*')) {
+    if (!existsSync(at(value))) return []
+    if (statSync(at(value)).isDirectory()) {
+      return readdirSync(at(value), { withFileTypes: true }).flatMap((entry) => {
+        const child = value + '/' + entry.name
+        return entry.isDirectory() ? expand(child + '/*') : [child]
+      })
+    }
+    return [value]
+  }
+  const dir = dirname(value)
+  const base = value.slice(value.lastIndexOf('/') + 1)
   if (!existsSync(at(dir))) return []
   const matcher = new RegExp('^' + base.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$')
   return readdirSync(at(dir)).filter((name) => matcher.test(name)).map((name) => (dir === '.' ? name : dir + '/' + name))
@@ -21,7 +32,7 @@ const mustExist = (pattern, label) => {
 
 const pkg = JSON.parse(readFileSync(at('package.json'), 'utf8'))
 if (typeof pkg.name !== 'string' || pkg.name.length === 0) fail('package.json name is missing')
-if (typeof pkg.version !== 'string' || !/^\d+\.\d+\.\d+/.test(pkg.version)) fail('package.json version is not semver')
+if (typeof pkg.version !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(pkg.version)) fail('package.json version is not semver')
 if (pkg.type !== 'module') fail('package.json type must be module')
 
 const index = readFileSync(at('index.js'), 'utf8')
@@ -32,10 +43,24 @@ if (versionMatch[1] !== pkg.version) fail('index.js version ' + versionMatch[1] 
 const client = readFileSync(at('client.js'), 'utf8')
 if (!/window\.__ModuleLoader__\.load\(\{/.test(client)) fail('client.js is not a client module bundle')
 if (!/id: "dsh-context-presets"/.test(client)) fail('client.js factory id does not match the package')
+const clientVersion = client.match(/\/\/ dsh-context-presets client half \(v([^)]+)\)\./)
+if (!clientVersion) fail('client.js header version is missing')
+if (clientVersion[1] !== pkg.version) fail('client.js version ' + clientVersion[1] + ' != package.json ' + pkg.version)
 
-for (const [key, target] of Object.entries(pkg.exports || {})) mustExist(target, 'exports[' + key + ']')
+const packed = new Set((pkg.files || []).flatMap(expand))
+for (const [key, target] of Object.entries(pkg.exports || {})) {
+  mustExist(target, 'exports[' + key + ']')
+  if (typeof target === 'string' && normalize(target) !== 'package.json') {
+    for (const match of expand(target)) {
+      if (!packed.has(match)) fail('exports[' + key + '] target ' + match + ' is not included in package.json files')
+    }
+  }
+}
 for (const entry of pkg.files || []) mustExist(entry, 'files entry')
-for (const entry of ['index.js', 'client.js', 'cordis.patch.yml', 'README.md', 'CHANGELOG.md', 'LICENSE']) mustExist(entry, 'runtime file')
+for (const entry of ['index.js', 'client.js', 'cordis.patch.yml', 'README.md', 'CHANGELOG.md', 'LICENSE', 'icon.svg', 'icon-180.png', 'locale/en.json', 'locale/zh.json']) {
+  mustExist(entry, 'runtime file')
+  if (!packed.has(entry)) fail('runtime file ' + entry + ' is not included in package.json files')
+}
 
 const dsh = pkg.dsh || {}
 if (!dsh.bundle || typeof dsh.bundle.patch !== 'string') fail('dsh.bundle.patch is missing')
@@ -67,6 +92,16 @@ for (const locale of ['en', 'zh']) {
   const document = JSON.parse(readFileSync(at(file), 'utf8'))
   if (!document.meta || typeof document.meta.title !== 'string' || document.meta.title.length === 0) fail(file + ' has no meta.title')
   if (typeof document.meta.description !== 'string' || document.meta.description.length === 0) fail(file + ' has no meta.description')
+  if (document.meta.detail !== undefined) {
+    const detail = document.meta.detail
+    if (typeof detail !== 'string' || detail.length === 0) fail(file + ' meta.detail must be a non-empty relative path')
+    if (detail.startsWith('/') || detail.startsWith('\\') || /^[A-Za-z]:/.test(detail)) fail(file + ' meta.detail must be relative')
+    if (detail.includes('\\')) fail(file + ' meta.detail must use forward slashes')
+    if (detail.split('/').includes('..')) fail(file + ' meta.detail may not leave the plugin directory')
+    if (!/\.(md|markdown)$/i.test(detail)) fail(file + ' meta.detail must name a Markdown file')
+    mustExist(detail, file + ' meta.detail')
+    if (!packed.has(normalize(detail))) fail(file + ' meta.detail is not included in package.json files')
+  }
 }
 
 const icon = 'icon.svg'
@@ -111,6 +146,7 @@ if (existsSync(at(screenshotsFile))) {
       continue
     }
     if (entry.startsWith('/')) fail(screenshotsFile + ' paths must be relative: ' + entry)
+    if (entry.includes('\\') || /^[A-Za-z]:/.test(entry)) fail(screenshotsFile + ' paths must use forward-slash relative paths: ' + entry)
     if (entry.split('/').includes('..')) fail(screenshotsFile + ' paths may not leave the plugin directory: ' + entry)
     mustExist(entry, 'screenshot')
   }
@@ -135,8 +171,59 @@ const enKeys = new Set(Object.keys(locales.en))
 if (zhKeys.size === 0 || enKeys.size === 0) fail('client locale dictionaries are empty')
 for (const key of zhKeys) if (!enKeys.has(key)) fail('locale key missing from en: ' + key)
 for (const key of enKeys) if (!zhKeys.has(key)) fail('locale key missing from zh: ' + key)
-for (const match of client.matchAll(/\bt\(\s*"([^"]+)"\s*[,)]/g)) {
-  if (!zhKeys.has(match[1])) fail('t("' + match[1] + '") has no locale entry')
+
+// Scan every t()/tr() call as a balanced expression, so literal keys, tr()
+// calls, ternary branches and object arguments are all covered.
+const calls = []
+for (const match of client.matchAll(/\b(?:t|tr)\(/g)) {
+  const start = match.index + match[0].length
+  let depth = 1
+  let index = start
+  let quote = null
+  let escaped = false
+  for (; index < client.length; index += 1) {
+    const ch = client[index]
+    if (quote !== null) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') quote = ch
+    else if (ch === '(') depth += 1
+    else if (ch === ')') {
+      depth -= 1
+      if (depth === 0) break
+    }
+  }
+  calls.push(client.slice(start, index))
+}
+const literalKey = /^[a-z][A-Za-z0-9]*(?:\.[A-Za-z0-9_-]+)+$/
+const dynamicCandidates = {
+  'channel.': ['all', 'sections', 'contexts', 'tools', 'skills', 'messages'],
+  'origin.': ['all', 'builtin', 'preset', 'plugin', 'mcp', 'skill', 'message'],
+  'status.': ['all', 'on', 'off', 'modified'],
+  'sessionView.status.': ['on', 'off', 'absent'],
+  'page.tab.': ['entries', 'bindings', 'overview'],
+}
+const seenPrefixes = new Set()
+for (const call of calls) {
+  for (const match of call.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g)) {
+    const literal = match[1] ?? match[2] ?? ''
+    if (literalKey.test(literal) && !zhKeys.has(literal)) fail('t("' + literal + '") has no locale entry')
+  }
+  for (const match of call.matchAll(/"([A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z0-9]+)*\.)"\s*\+/g)) {
+    const prefix = match[1]
+    seenPrefixes.add(prefix)
+    const candidates = dynamicCandidates[prefix]
+    if (!candidates) fail('dynamic locale prefix "' + prefix + '" is not covered by check-manifest')
+    for (const candidate of candidates) {
+      if (!zhKeys.has(prefix + candidate)) fail('dynamic locale key ' + prefix + candidate + ' has no locale entry')
+    }
+  }
+}
+for (const prefix of Object.keys(dynamicCandidates)) {
+  if (!seenPrefixes.has(prefix)) fail('dynamic locale prefix ' + prefix + ' is no longer used; sync dynamicCandidates')
 }
 
 console.log('MANIFEST OK', pkg.name + '@' + pkg.version, zhKeys.size + ' locale keys')

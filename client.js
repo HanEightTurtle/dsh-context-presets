@@ -3,8 +3,8 @@
 // The main panel is the global catalog. Every edit is staged; "应用" writes.
 // Tabs: entries / merged workspace-and-model bindings / overview. Profile
 // management lives inline on the entries tab, and the channel list starts with
-// "全部". A conversation-view tab shows the live session read-only: enabled,
-// disabled, and entries the session never had.
+// "全部". A conversation-view tab shows the live session (enabled, disabled,
+// and entries the session never had) and can edit the resolved preset's draft.
 window.__ModuleLoader__.load({
   id: "dsh-context-presets",
   factory: (require) => {
@@ -57,8 +57,8 @@ window.__ModuleLoader__.load({
       "entries.addSiblingTreeTitle": "新增同级（复制当前预设 {label} 及其全部分支）",
       "entries.addBranchTitle": "新增分支（仅复制当前预设 {label}）",
       "entries.treeHint": "点击切换预设；+ 同级（仅当前），⧉ 同级（连同全部分支），↳ 分支（仅当前）；新预设会复制配置。",
-      "entries.inheritHint": "分支继承父级已启用/改写的条目；只有父级禁用的条目可在分支中启用或改写。",
-      "entries.branchHint": "此预设是分支：父级已启用/改写的条目随父级同步，只有父级禁用的条目可以启用或改写。",
+      "entries.inheritHint": "分支是创建时复制的独立预设，创建后可自由修改，不再随父级变化。",
+      "entries.branchHint": "此预设是分支：创建时复制自父级，现在可自由修改，不再随父级同步。",
       "entries.treeAria": "目标预设树",
       "entries.setDefault": "设为默认",
       "entries.delete": "删除",
@@ -88,9 +88,6 @@ window.__ModuleLoader__.load({
       "entries.empty.filtered": "当前过滤条件下没有条目。",
       "entries.step": "step {step}",
       "entries.badge.overridden": "已改写",
-      "entries.badge.inherited": "随父级",
-      "entries.inheritedTitle": "父级已启用或改写此条目；分支不可修改，随父级同步",
-      "entries.inheritedNote": "此条目来自父级，随父级同步；分支只能修改父级禁用的条目。",
       "entries.badge.risk": "风险",
       "entries.badge.riskTitle": "宿主环境事实：禁用或改写后，模型将不知道当前工作目录 / 沙箱 / 审批状态",
       "entries.badge.ineffective": "开关未生效",
@@ -111,7 +108,6 @@ window.__ModuleLoader__.load({
       "status.on": "已启用",
       "status.off": "已禁用",
       "status.modified": "已修改",
-      "status.absent": "此会话未带",
       "origin.all": "全部来源",
       "origin.builtin": "DSH 自带",
       "origin.preset": "Agent 预设",
@@ -127,6 +123,7 @@ window.__ModuleLoader__.load({
       "bindings.heading": "工作区 / 模型 → 预设",
       "bindings.hint": "绑定表从上到下匹配，命中第一行即停止。一行可以只填工作区、只填模型，或两者都填；两者都填最具体，只填一项的行会自动排到最后。拖动左侧手柄可调整同一组内的先后顺序（手柄聚焦后也可用 ↑ / ↓）。工作区按绝对路径精确匹配；模型支持 * 和前缀通配（如 gpt-6.2-*）。被上面更宽或相同的行完全覆盖、运行时永远不会命中的行会标为「优先级无效」。",
       "bindings.workspace": "工作区",
+      "bindings.discard": "放弃绑定草稿",
       "bindings.workspacePlaceholder": "留空表示不限工作区",
       "bindings.model": "模型",
       "bindings.modelPlaceholder": "留空表示不限模型；* 或 gpt-6.2-*",
@@ -145,31 +142,17 @@ window.__ModuleLoader__.load({
       "overview.sections": "系统提示段落",
       "overview.contexts": "运行时上下文",
       "overview.tools": "工具 schema",
-      "overview.count": "{count} 条",
       "overview.note.estimate": "禁用条目不计入；改写按草稿文本长度计算；persona 前后缀计入段落。这里只估算预设本身，不读取会话实测。",
       "overview.note.persona": "persona 前后缀另计 {chars} 字符。",
-      "overview.hostSystem": "宿主 system",
-      "overview.hostTools": "宿主 tools",
-      "overview.hostMessages": "宿主 messages",
-      "overview.lastRequest": "上次请求实测",
-      "overview.ptc": "PTC：仅 run_code",
-      "overview.native": "原生 schema",
-      "overview.injections": "会话中注入",
-      "overview.injectionsNote": "消息级条目",
       "overview.skills": "技能目录",
-      "overview.skillsNote": "catalog 行",
-      "overview.window": "窗口",
       "overview.heaviest": "最重的分组",
       "overview.group": "{chars} 字符 · {count} 条",
       "overview.notes": "说明",
-      "overview.note.ptc": "PTC 模式：请求里只有 run_code 一个工具 schema；其余工具的说明在 tools:sdk 段落里。工具行标“SDK 内”表示它不随 API 的 tools 数组发送。",
-      "overview.note.native": "原生执行器：工具 schema 随请求发送。",
-      "overview.note.global": "当前是全局目录（由“重新扫描”生成），还没有会话级捕获。",
-      "overview.note.session": "当前是会话级捕获，来自真实组装瀑布。",
       "overview.empty": "还没有全局目录数据。",
       "sessionView.label": "上下文",
       "sessionView.title": "会话上下文",
-      "sessionView.readonly": "只读",
+      "sessionView.editable": "可编辑预设 · 下一步生效",
+      "sessionView.applied": "已应用到预设，下一步生效",
       "sessionView.subtitle": "会话 {id} · 捕获于 {time}",
       "sessionView.profile": "预设 {id}",
       "sessionView.counts": "启用 {on} · 禁用 {off} · 此会话未带 {absent}",
@@ -192,7 +175,7 @@ window.__ModuleLoader__.load({
       "share.import": "导入预设",
       "share.exportHint": "复制下面的 JSON 分享给别人。导出的是当前草稿（未应用的修改也会包含）。",
       "share.exportAllHint": "复制下面的 JSON 分享给别人。导出的是当前预设及其全部分支的草稿（未应用的修改也会包含）。",
-      "share.importHint": "粘贴别人的预设或预设树 JSON；导入后作为新预设（分支保持继承层级），不会覆盖现有预设。",
+      "share.importHint": "粘贴别人的预设或预设树 JSON；导入后作为新预设（分支保持树形层级），不会覆盖现有预设。",
       "share.copy": "复制到剪贴板",
       "share.copied": "已复制",
       "share.copyFailed": "复制失败，请手动全选复制",
@@ -230,6 +213,8 @@ window.__ModuleLoader__.load({
       "chip.footer.autoWorkspace": "自动模式按绑定表匹配，当前命中带工作区的行；切换模型仍会按表重新匹配；预设内容修改在下一步生效。",
       "chip.footer.autoUnpinned": "发送第一条消息后固定预设名；之前切换模型会按绑定表重新匹配。",
       "chip.switching": "切换中…",
+      "chip.switchFailed": "未能切换预设，请重试。",
+      "chip.syncFailed": "模型选择尚未同步。请重新选择自动或所需预设。",
       "chip.auto": "自动",
       "panel.label": "上下文预设",
     };
@@ -272,8 +257,8 @@ window.__ModuleLoader__.load({
       "entries.addSiblingTreeTitle": "Add sibling with all its branches (clone {label} and descendants)",
       "entries.addBranchTitle": "Add branch (current profile only: {label})",
       "entries.treeHint": "Click a row to switch. + sibling (current only), ⧉ sibling with all branches, ↳ branch (current only); new profiles clone the row's config.",
-      "entries.inheritHint": "A branch inherits entries the parent enables or rewrites; only entries the parent disables can be enabled or rewritten in the branch.",
-      "entries.branchHint": "This is a branch profile: entries enabled or rewritten by the parent follow the parent; only entries the parent disables can be enabled or rewritten here.",
+      "entries.inheritHint": "A branch is an independent copy made at creation; edit it freely afterwards without affecting the parent.",
+      "entries.branchHint": "This branch was copied from its parent at creation and is now edited independently; changes no longer follow the parent.",
       "entries.treeAria": "Target profile tree",
       "entries.setDefault": "Set default",
       "entries.delete": "Delete",
@@ -303,9 +288,6 @@ window.__ModuleLoader__.load({
       "entries.empty.filtered": "No entries match the current filters.",
       "entries.step": "step {step}",
       "entries.badge.overridden": "Rewritten",
-      "entries.badge.inherited": "Inherited",
-      "entries.inheritedTitle": "The parent enables or rewrites this entry; the branch cannot change it and follows the parent.",
-      "entries.inheritedNote": "This entry comes from the parent and follows it; a branch can only change entries the parent disables.",
       "entries.badge.risk": "Risk",
       "entries.badge.riskTitle": "Host environment fact: after disabling or rewriting it the model no longer knows the working directory / sandbox / approval state",
       "entries.badge.ineffective": "Toggle inactive",
@@ -326,7 +308,6 @@ window.__ModuleLoader__.load({
       "status.on": "Enabled",
       "status.off": "Disabled",
       "status.modified": "Modified",
-      "status.absent": "Not included",
       "origin.all": "All sources",
       "origin.builtin": "DSH built-in",
       "origin.preset": "Agent preset",
@@ -340,6 +321,7 @@ window.__ModuleLoader__.load({
       "origin.skillText": "Skill · {provider}",
       "origin.messageText": "Session injection · {name}",
       "bindings.heading": "Workspace / model → profile",
+      "bindings.discard": "Discard binding draft",
       "bindings.hint": "Matches top to bottom and stops at the first hit. A row may fill only a workspace, only a model, or both; rows filling both are the specific ones, and single-field rows are kept last automatically. Drag the handle on the left to reorder a row within its group (or focus the handle and use ↑ / ↓). Workspaces match by absolute path; models accept * and prefix wildcards (gpt-6.2-*). A row fully covered by a broader or identical row above is marked “Shadowed” because it can never be reached.",
       "bindings.workspace": "Workspace",
       "bindings.workspacePlaceholder": "Empty means any workspace",
@@ -360,31 +342,17 @@ window.__ModuleLoader__.load({
       "overview.sections": "Prompt sections",
       "overview.contexts": "Runtime contexts",
       "overview.tools": "Tool schemas",
-      "overview.count": "{count} entries",
       "overview.note.estimate": "Disabled entries are excluded; rewrites use the draft text length; the persona prefix/suffix counts toward sections. This estimates the preset only, not a session measurement.",
       "overview.note.persona": "The persona prefix/suffix adds {chars} chars.",
-      "overview.hostSystem": "Host system",
-      "overview.hostTools": "Host tools",
-      "overview.hostMessages": "Host messages",
-      "overview.lastRequest": "measured from the last request",
-      "overview.ptc": "PTC: run_code only",
-      "overview.native": "native schemas",
-      "overview.injections": "Session injections",
-      "overview.injectionsNote": "message-level entries",
       "overview.skills": "Skill catalog",
-      "overview.skillsNote": "catalog rows",
-      "overview.window": "Window",
       "overview.heaviest": "Heaviest groups",
       "overview.group": "{chars} chars · {count} rows",
       "overview.notes": "Notes",
-      "overview.note.ptc": "PTC mode: the request carries only the run_code schema; the other tools live in the tools:sdk section. A tool marked “Inside SDK” is not sent in the API tools array.",
-      "overview.note.native": "Native executor: tool schemas are sent with the request.",
-      "overview.note.global": "Showing the global catalog from “Rescan”; no session capture yet.",
-      "overview.note.session": "Showing a session capture from the real assembly waterfall.",
       "overview.empty": "No global catalog yet.",
       "sessionView.label": "Context",
       "sessionView.title": "Session context",
-      "sessionView.readonly": "Read-only",
+      "sessionView.editable": "Editable preset · applies next step",
+      "sessionView.applied": "Applied to the preset; takes effect on the next step",
       "sessionView.subtitle": "Session {id} · captured {time}",
       "sessionView.profile": "profile {id}",
       "sessionView.counts": "{on} enabled · {off} disabled · {absent} not included",
@@ -407,7 +375,7 @@ window.__ModuleLoader__.load({
       "share.import": "Import profile",
       "share.exportHint": "Copy the JSON below to share it. The current draft is exported, including unapplied edits.",
       "share.exportAllHint": "Copy the JSON below to share it. The current profile and all its branches are exported, including unapplied edits.",
-      "share.importHint": "Paste a profile or profile-tree JSON; it is imported as new profile(s) with branch inheritance preserved and never overwrites existing profiles.",
+      "share.importHint": "Paste a profile or profile-tree JSON; it is imported as new profile(s) with the tree hierarchy preserved and never overwrites existing profiles.",
       "share.copy": "Copy to clipboard",
       "share.copied": "Copied",
       "share.copyFailed": "Copy failed; select and copy manually",
@@ -445,6 +413,8 @@ window.__ModuleLoader__.load({
       "chip.footer.autoWorkspace": "Auto mode matches the binding table and the current row includes a workspace; switching models still re-matches the table. Profile edits apply on the next step.",
       "chip.footer.autoUnpinned": "Pins the profile name after the first message; before that, a model switch re-matches the table.",
       "chip.switching": "Switching…",
+      "chip.switchFailed": "Could not switch presets. Please try again.",
+      "chip.syncFailed": "Model selection has not synced. Select Auto or your preferred preset again.",
       "chip.auto": "Auto",
       "panel.label": "Context presets",
     };
@@ -581,20 +551,19 @@ window.__ModuleLoader__.load({
       return profiles;
     }
 
-    // Exported branches keep their own delta; the selected root is flattened
-    // into a full standalone root so importing it never needs its old parent.
+    // Exported profiles carry their full independent config; the tree edge is
+    // kept for layout and the selected root is flattened into a standalone root.
     function subtreeExportProfiles(profiles, drafts, rootId) {
       const savedById = new Map((profiles || []).map((profile) => [profile.id, profile]));
       const idList = [...savedById.keys(), ...Object.keys(drafts || {})];
       return profileSubtree(profiles, rootId).map(({ profile }, index) => {
         const resolved = effectiveDraftProfile(profile.id, drafts || {}, savedById, idList) || profile;
         const copy = JSON.parse(JSON.stringify(resolved));
+        delete copy.own;
         if (index === 0) {
           copy.parentId = null;
-          delete copy.own;
         } else {
           copy.parentId = profileParent(profile, idList);
-          if (!copy.own || typeof copy.own !== "object" || Array.isArray(copy.own)) copy.own = emptyOwn();
         }
         return copy;
       });
@@ -615,26 +584,9 @@ window.__ModuleLoader__.load({
       return id;
     }
 
-    function deriveOwnForImport(parent, branch) {
-      const own = emptyOwn();
-      for (const channel of PROFILE_CHANNELS) {
-        const parentChannel = parent && parent[channel];
-        const parentNames = parentChannel && parentChannel.mode === "except" ? (parentChannel.names || []) : [];
-        const branchChannel = branch && branch[channel];
-        const branchNames = branchChannel && branchChannel.mode === "except" ? (branchChannel.names || []) : [];
-        const branchReplace = branchChannel && branchChannel.replace && typeof branchChannel.replace === "object" ? branchChannel.replace : {};
-        for (const name of parentNames) {
-          const enabled = !branchChannel || branchChannel.mode !== "except" || branchNames.indexOf(name) < 0;
-          const replaced = typeof branchReplace[name] === "string";
-          if (enabled || replaced) own[channel].push(name);
-        }
-      }
-      return own;
-    }
-
     // Rebuild an imported tree under fresh ids, preserving explicit parent
-    // edges and branch deltas. Every profile is created atomically so a bad
-    // tree cannot leave a dangling branch behind.
+    // edges. Every profile is created atomically so a bad tree cannot leave a
+    // dangling branch behind.
     function buildImportedProfiles(incoming, existingIds) {
       const byId = new Map();
       const entries = [];
@@ -669,12 +621,10 @@ window.__ModuleLoader__.load({
         const copy = JSON.parse(JSON.stringify(source));
         copy.id = newId;
         copy.parentId = newParentId;
+        delete copy.own;
         if (isRoot) {
-          delete copy.own;
           const label = typeof copy.label === "string" && copy.label.trim().length > 0 ? copy.label.trim() : newId;
           copy.label = label + t("entries.importedSuffix");
-        } else if (!copy.own || typeof copy.own !== "object" || Array.isArray(copy.own)) {
-          copy.own = deriveOwnForImport(byId.get(parentOf.get(oldId)), copy);
         }
         copies.push(copy);
         for (const childOldId of children.get(oldId) || []) {
@@ -701,8 +651,8 @@ window.__ModuleLoader__.load({
       { key: "messages" },
     ];
     const DATA_CHANNELS = ["sections", "contexts", "tools", "skills", "messages"];
-    // The global entry catalog has no session-injection channel; that channel
-    // belongs to the read-only per-session Context view.
+    // The global entry catalog also lists session-injection kinds; the
+    // per-session Context view shows the exact step rows.
     // The global catalog also lists observed session-injection kinds (without
     // conversation bodies), so every context source is visible from one page.
     const MAIN_CHANNELS = CHANNELS;
@@ -811,6 +761,7 @@ window.__ModuleLoader__.load({
       ".cp-pop{position:fixed;z-index:10000;min-width:280px;max-width:min(340px,100vw - 16px);padding:8px;border-radius:var(--dsw-radius-lg);border:0.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);box-shadow:0 10px 28px rgba(0,0,0,.22);display:flex;flex-direction:column;gap:2px;}",
       ".cp-pop-item{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer;}",
       ".cp-pop-item:hover,.cp-pop-item:focus-visible{background:var(--dsw-alias-bg-module-platform);}",
+      ".cp-pop-item[aria-disabled=true]{opacity:.6;cursor:wait;}",
       ".cp-profile-trigger{max-width:320px;justify-content:flex-start;gap:8px;}",
       ".cp-profile-trigger .cp-profile-label{flex:1;min-width:0;}",
       ".cp-profile-trigger .cp-profile-caret{margin-left:auto;color:var(--dsw-alias-label-secondary);}",
@@ -828,9 +779,22 @@ window.__ModuleLoader__.load({
     ].join("\n");
 
     const fmt = (value) => { const n = Number(value) || 0; return n.toLocaleString("en-US"); };
-    const k = (value) => { const n = Number(value) || 0; return n < 1000 ? String(n) : (Math.round(n / 100) / 10) + "k"; };
     const shortId = (id) => (typeof id === "string" && id.length > 12 ? id.slice(-8) : String(id || ""));
     const timeText = (at) => { try { return new Date(Number(at)).toLocaleString(); } catch (error) { return t("common.unknown"); } };
+    const compareRevs = (left, right) => {
+      const parse = (value) => typeof value === "string" && /^\d+(?::\d+)*$/.test(value)
+        ? value.split(":").map(Number)
+        : null;
+      const a = parse(left);
+      const b = parse(right);
+      if (a === null || b === null) return null;
+      for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+        const x = a[index] === undefined ? 0 : a[index];
+        const y = b[index] === undefined ? 0 : b[index];
+        if (x !== y) return x < y ? -1 : 1;
+      }
+      return 0;
+    };
 
     function enabledFor(profile, channel, name) {
       const current = profile && profile[channel];
@@ -859,6 +823,10 @@ window.__ModuleLoader__.load({
       } else if (current.names.indexOf(name) < 0) {
         current.names.push(name);
       }
+    }
+    function setReplaceValue(replace, name, value) {
+      if (!replace || typeof replace !== "object") return;
+      Object.defineProperty(replace, name, { value, enumerable: true, writable: true, configurable: true });
     }
     function originText(row) {
       const provider = row.provider || "";
@@ -1044,11 +1012,15 @@ window.__ModuleLoader__.load({
       for (const group of children.values()) group.sort((left, right) => compareProfileIds(left.id, right.id));
       roots.sort((left, right) => compareProfileIds(left.id, right.id));
       const rows = [];
+      const visited = new Set();
       const walk = (profile, depth) => {
+        if (!profile || visited.has(profile.id)) return;
+        visited.add(profile.id);
         rows.push({ profile, depth });
         for (const child of children.get(profile.id) || []) walk(child, depth + 1);
       };
       for (const root of roots) walk(root, 0);
+      for (const profile of list) if (!visited.has(profile.id)) walk(profile, 0);
       return rows;
     }
 
@@ -1064,9 +1036,12 @@ window.__ModuleLoader__.load({
       }
       for (const group of children.values()) group.sort((left, right) => compareProfileIds(left.id, right.id));
       const rows = [];
+      const visited = new Set();
       const walk = (id, depth) => {
+        if (visited.has(id)) return;
         const profile = list.find((entry) => entry.id === id);
         if (!profile) return;
+        visited.add(id);
         rows.push({ profile, depth });
         for (const child of children.get(id) || []) walk(child.id, depth + 1);
       };
@@ -1085,95 +1060,11 @@ window.__ModuleLoader__.load({
       return candidate;
     }
 
-    function emptyOwn() {
-      const own = {};
-      for (const key of PROFILE_CHANNELS) own[key] = [];
-      return own;
-    }
-    function parentDisables(parent, channel, name) {
-      const config = parent && parent[channel];
-      return Boolean(config && config.mode === "except" && (config.names || []).indexOf(name) >= 0);
-    }
-    function setBranchEnabled(profile, parent, channel, name, enabled) {
-      if (!parent || !parentDisables(parent, channel, name)) return;
-      const own = profile.own && typeof profile.own === "object" ? profile.own : emptyOwn();
-      for (const key of PROFILE_CHANNELS) if (!Array.isArray(own[key])) own[key] = [];
-      const config = profile[channel];
-      if (!config) return;
-      const names = config.mode === "except" ? (config.names || []).slice() : [];
-      const ownSet = new Set(own[channel]);
-      if (enabled) {
-        ownSet.add(name);
-        const at = names.indexOf(name);
-        if (at >= 0) names.splice(at, 1);
-      } else {
-        ownSet.delete(name);
-        if (names.indexOf(name) < 0) names.push(name);
-      }
-      if (names.length === 0) { config.mode = "all"; config.names = []; }
-      else { config.mode = "except"; config.names = names; }
-      own[channel] = Array.from(ownSet);
-      profile.own = own;
-    }
-    function setBranchAllEnabled(profile, parent) {
-      const own = profile.own && typeof profile.own === "object" ? profile.own : emptyOwn();
-      for (const key of PROFILE_CHANNELS) {
-        const parentChannel = parent && parent[key];
-        const parentNames = parentChannel && parentChannel.mode === "except" ? (parentChannel.names || []).slice() : [];
-        profile[key].mode = "all";
-        profile[key].names = [];
-        own[key] = parentNames;
-      }
-      profile.own = own;
-    }
-
-    /**
-     * Merge a parent draft into a branch draft with the same rules the host
-     * applies. The branch may own only entries the parent disables; everything
-     * the parent enables or rewrites wins. This keeps the editor's locks and
-     * "effective" view aligned with what the next apply will actually store.
-     */
-    function mergeDraftBranch(parent, branch) {
-      const result = JSON.parse(JSON.stringify(branch));
-      const own = {};
-      for (const channel of PROFILE_CHANNELS) {
-        const parentChannel = parent && parent[channel];
-        const parentNames = parentChannel && parentChannel.mode === "except" ? (parentChannel.names || []) : [];
-        const branchChannel = branch && branch[channel] ? branch[channel] : {};
-        const branchOwn = branch && branch.own && Array.isArray(branch.own[channel]) ? branch.own[channel] : [];
-        const ownNames = branchOwn.filter((name) => parentNames.indexOf(name) >= 0);
-        const names = [];
-        const replace = {};
-        const parentReplace = parentChannel && parentChannel.replace ? parentChannel.replace : {};
-        for (const name of Object.keys(parentReplace)) {
-          if (parentNames.indexOf(name) < 0) replace[name] = parentReplace[name];
-        }
-        for (const name of parentNames) {
-          if (ownNames.indexOf(name) < 0) { names.push(name); continue; }
-          const ownText = branchChannel.replace ? branchChannel.replace[name] : undefined;
-          if (typeof ownText === "string") replace[name] = ownText;
-        }
-        own[channel] = ownNames;
-        result[channel] = { mode: names.length > 0 ? "except" : "all", names, replace };
-      }
-      result.own = own;
-      return result;
-    }
-
-    /** Saved config plus every pending ancestor draft, resolved from the root. */
-    function effectiveDraftProfile(id, draftsById, savedById, idList, seen = new Set()) {
-      if (typeof id !== "string" || seen.has(id)) return savedById.get(id) || null;
-      seen.add(id);
+    // Branches are independent copies. The tree edge only orders and groups
+    // profiles; edits never depend on what the parent currently contains.
+    function effectiveDraftProfile(id, draftsById, savedById) {
       const base = draftsById[id] || savedById.get(id);
-      if (!base) return null;
-      const parentId = profileParent(base, idList);
-      if (parentId === null) {
-        const root = JSON.parse(JSON.stringify(base));
-        delete root.own;
-        return root;
-      }
-      const parent = effectiveDraftProfile(parentId, draftsById, savedById, idList, seen);
-      return parent ? mergeDraftBranch(parent, base) : base;
+      return base ? JSON.parse(JSON.stringify(base)) : null;
     }
 
     function groupRows(items) {
@@ -1181,7 +1072,7 @@ window.__ModuleLoader__.load({
       const map = new Map();
       const originRank = { builtin: 0, preset: 1, plugin: 2, mcp: 3, skill: 4, message: 5 };
       for (const item of items) {
-        const key = (item.row.origin || "builtin") + "::" + (item.row.group || "other");
+        const key = (item.row.origin || "builtin") + "::" + (item.row.provider || "") + "::" + (item.row.group || "other");
         if (!map.has(key)) {
           const provider = item.row.provider || "";
           const groupName = item.row.group || "other";
@@ -1206,10 +1097,13 @@ window.__ModuleLoader__.load({
 
     function Styles() { return h("style", null, CSS); }
 
-    function Toggle({ on, onChange, disabled }) {
+    function Toggle({ on, onChange, disabled, label }) {
+      const title = on ? t("toggle.on") : t("toggle.off");
+      const accessible = label ? label + " · " + title : title;
       return h("button", {
         type: "button", role: "switch", "aria-checked": on, disabled: disabled, onClick: onChange,
-        title: on ? t("toggle.on") : t("toggle.off"),
+        title: title,
+        "aria-label": accessible,
         style: {
           width: 30, height: 17, padding: 0, borderRadius: 999, position: "relative", flex: "0 0 auto", cursor: disabled ? "default" : "pointer",
           border: "0.5px solid var(--dsw-alias-border-l2)",
@@ -1236,8 +1130,7 @@ window.__ModuleLoader__.load({
           // A persona-added section has no pristine source; fall back to its
           // effective text so editing it does not start from an empty box.
           const base = payload.source && payload.source.length > 0 ? payload.source : payload.text;
-          // An inherited (locked) section shows the parent's effective rewrite.
-          // The session view has no preset draft and keeps the captured text.
+          // Use the draft rewrite when present, otherwise the editable source.
           const current = channel === "sections" || channel === "contexts"
             ? (replace[target.name] !== undefined ? replace[target.name] : (typeof onStage === "function" ? base : payload.text))
             : payload.text;
@@ -1264,7 +1157,6 @@ window.__ModuleLoader__.load({
             h("span", { className: "cp-grow" }),
             h("button", { className: "cp-btn", onClick: onClose }, t("common.close"))
           ),
-          target.locked ? h("div", { className: "cp-notice" }, t("entries.inheritedNote")) : null,
           targetGone ? h("div", { className: "cp-notice" }, t("drawer.targetGone")) : null,
           target.row && target.row.risk === true
             ? h("div", { className: "cp-notice" }, t("drawer.risk"))
@@ -1346,6 +1238,36 @@ window.__ModuleLoader__.load({
       }), [profiles, drafts]);
       const rows = useMemo(() => profileTreeRows(displayProfiles), [displayProfiles]);
       const selected = displayProfiles.find((profile) => profile.id === selectedId) || displayProfiles[0];
+      const focusTrigger = () => {
+        const trigger = triggerRef.current;
+        if (trigger !== null && typeof trigger.focus === "function") trigger.focus();
+      };
+      const closeAndFocus = () => {
+        onClose();
+        focusTrigger();
+      };
+      const onTreeKeyDown = (event) => {
+        if (!event || typeof event.key !== "string") return;
+        const root = popRef.current;
+        if (root === null || typeof root.querySelectorAll !== "function") return;
+        if (event.key === "Escape") {
+          if (typeof event.preventDefault === "function") event.preventDefault();
+          closeAndFocus();
+          return;
+        }
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
+        const items = Array.from(root.querySelectorAll('[role="treeitem"]'));
+        if (items.length === 0) return;
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        const active = typeof document === "undefined" ? null : document.activeElement;
+        const at = items.indexOf(active);
+        let next = at;
+        if (event.key === "Home") next = 0;
+        else if (event.key === "End") next = items.length - 1;
+        else if (event.key === "ArrowDown") next = at < 0 ? 0 : Math.min(items.length - 1, at + 1);
+        else next = at < 0 ? items.length - 1 : Math.max(0, at - 1);
+        if (items[next] && typeof items[next].focus === "function") items[next].focus();
+      };
 
       const place = () => {
         if (triggerRef.current === null || typeof window === "undefined") return;
@@ -1369,12 +1291,11 @@ window.__ModuleLoader__.load({
         const onPointerDown = (event) => {
           if (triggerRef.current !== null && triggerRef.current.contains(event.target)) return;
           if (popRef.current !== null && popRef.current.contains(event.target)) return;
-          onClose();
+          closeAndFocus();
         };
         const onKey = (event) => {
           if (event.key !== "Escape") return;
-          onClose();
-          if (triggerRef.current !== null) triggerRef.current.focus();
+          closeAndFocus();
         };
         const onMove = (event) => {
           const target = event && event.target;
@@ -1394,7 +1315,7 @@ window.__ModuleLoader__.load({
       }, [open]);
 
       const create = (id, mode) => {
-        onClose();
+        closeAndFocus();
         onCreate(id, mode);
       };
 
@@ -1420,6 +1341,7 @@ window.__ModuleLoader__.load({
           className: "cp-profile-pop",
           role: "tree",
           "aria-label": t("entries.treeAria"),
+          onKeyDown: onTreeKeyDown,
           style: anchor === null ? { visibility: "hidden" } : anchor.top === undefined
             ? { left: anchor.left, bottom: anchor.bottom, width: anchor.width }
             : { left: anchor.left, top: anchor.top, width: anchor.width },
@@ -1435,7 +1357,7 @@ window.__ModuleLoader__.load({
               role: "treeitem",
               "aria-selected": profile.id === selectedId,
               className: "cp-profile-pick" + (profile.id === selectedId ? " active" : ""),
-              onClick: () => { onSelect(profile.id); onClose(); },
+              onClick: () => { onSelect(profile.id); closeAndFocus(); },
             },
               h("span", { className: "cp-profile-label" }, profile.label || profile.id),
               profile.id !== profile.label ? h("span", { className: "cp-profile-id" }, profile.id) : null,
@@ -1479,7 +1401,6 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = useState("");
       const [collapsed, setCollapsed] = useState({});
       const [drawer, setDrawer] = useState(null);
-      const [drawerGone, setDrawerGone] = useState(false);
       const drawerRef = useRef(null);
       const [drafts, setDrafts] = useState({});
       const [bindings, setBindings] = useState([]);
@@ -1489,24 +1410,19 @@ window.__ModuleLoader__.load({
       const [settingsOpen, setSettingsOpen] = useState(false);
       const [share, setShare] = useState(null);
       const [notice, setNotice] = useState(null);
+      const [loadError, setLoadError] = useState(null);
       // A poll that started before the user edited a binding must not replace it
       // when it lands: the ref is written synchronously, unlike a state closure.
       const bindingsDirtyRef = useRef(false);
-      // Baseline revision of the server binding table the local draft was
-      // edited from; sent with an apply so stale whole-table submissions are
-      // rejected instead of overwriting another panel's rows.
-      const bindingsRevRef = useRef(null);
       // Monotonic local edit versions let a completed save clear only drafts
       // that were not edited again while the RPC was in flight.
       const bindingsVersionRef = useRef(0);
       const draftVersionsRef = useRef(new Map());
       const draftSeqRef = useRef(0);
-      // Binding ids whose profile field the user changed in this draft. A
-      // server-side remap (deleted profile, possibly with a reused id) may
-      // override the profile of every other row, but never a row the user is
-      // explicitly editing.
-      const profileTouchedRef = useRef(new Set());
       const revRef = useRef(null);
+      const stateEpochRef = useRef(0);
+      const loadInFlightRef = useRef(null);
+      const noticeTimerRef = useRef(null);
       const markBindingsDirty = (dirty) => { bindingsDirtyRef.current = dirty; setBindingsDirty(dirty); };
       const touchDraft = (id) => {
         draftSeqRef.current += 1;
@@ -1514,82 +1430,67 @@ window.__ModuleLoader__.load({
       };
 
       const applyState = useCallback((next) => {
-        if (!next) return;
+        if (!next) return false;
+        const order = compareRevs(next.rev, revRef.current);
+        // A response that started before a newer write must never roll the UI
+        // back to an older snapshot (or an older capture revision).
+        if (order !== null && order < 0) return false;
+        stateEpochRef.current += 1;
+        setLoadError(null);
         // A revision the client already holds comes back as a tiny unchanged
         // envelope; do not reset drafts or bindings for it.
-        if (next.unchanged === true) { revRef.current = next.rev; return; }
-        revRef.current = next.rev;
+        if (next.unchanged === true) {
+          if (next.rev !== undefined) revRef.current = next.rev;
+          return true;
+        }
+        if (next.rev !== undefined) revRef.current = next.rev;
         setState(next);
         setBindings((previous) => {
           const incoming = orderBindings(next.bindings || []);
           if (bindingsDirtyRef.current !== true) {
-            profileTouchedRef.current.clear();
-            bindingsRevRef.current = typeof next.bindingsRev === "string" ? next.bindingsRev : null;
+            // A capture refresh can change the snapshot without changing any
+            // row. Keep the memoized hints until the actual table changes.
+            if (previous.length === incoming.length && previous.every((row, index) => {
+              const other = incoming[index];
+              return row.id === other.id && row.workspace === other.workspace && row.model === other.model && row.profile === other.profile;
+            })) return previous;
             return incoming;
           }
-          // Keep the user's unsaved table, but reconcile rows whose profile no
-          // longer exists. The server already removed or remapped those rows;
-          // ignoring its snapshot would resend a dangling id and either drop
-          // the row or bind it to a profile that reused the id.
-          const byId = new Map(incoming.map((row) => [row.id, row]));
-          const alive = new Set((next.profiles || []).map((profile) => profile.id));
-          let changed = false;
-          const merged = [];
-          for (const row of previous) {
-            const server = byId.get(row.id);
-            let profile = row.profile;
-            if (!alive.has(profile)) {
-              changed = true;
-              profileTouchedRef.current.delete(row.id);
-              if (!server || !alive.has(server.profile)) continue;
-              profile = server.profile;
-            } else if (server && server.profile !== profile && !profileTouchedRef.current.has(row.id)) {
-              // The server owns the row and the user has not edited this field;
-              // adopt its mapping instead of resurrecting a stale reference.
-              changed = true;
-              profile = server.profile;
-            }
-            merged.push(profile === row.profile ? row : { ...row, profile });
-          }
-          return changed ? orderBindings(merged) : previous;
-        });
-        // A profile deleted elsewhere (or as part of a deleted subtree) must not
-        // keep a draft alive: applying it would silently recreate the profile.
-        setDrafts((previous) => {
-          const ids = Object.keys(previous);
-          if (ids.length === 0) return previous;
-          const alive = new Set((next.profiles || []).map((profile) => profile.id));
-          let changed = false;
-          const copy = {};
-          for (const id of ids) {
-            if (alive.has(id)) copy[id] = previous[id];
-            else {
-              changed = true;
-              draftVersionsRef.current.delete(id);
-            }
-          }
-          return changed ? copy : previous;
+          // Unapplied local binding edits win over a background snapshot.
+          return previous;
         });
         setSelectedId((current) => {
           if (current && (next.profiles || []).some((profile) => profile.id === current)) return current;
           const fallback = (next.profiles || []).find((profile) => profile.id === next.defaultProfile) || (next.profiles || [])[0];
           return fallback ? fallback.id : null;
         });
-        // Latch a deleted drawer target for the rest of that drawer's lifetime
-        // in separate state: keeping the target object identity stable avoids
-        // re-running the drawer's load effect and overwriting local edits.
-        const currentDrawer = drawerRef.current;
-        if (currentDrawer && currentDrawer.profileId !== undefined
-          && !(next.profiles || []).some((profile) => profile.id === currentDrawer.profileId)) {
-          drawerRef.current = { ...currentDrawer, gone: true };
-          setDrawerGone(true);
-        }
+        return true;
       }, []);
 
-      const load = useCallback(() => rpc("state", revRef.current ? { knownRev: revRef.current } : {})
-        .then(applyState).catch((reason) => setError(String(reason && reason.message ? reason.message : reason))), [applyState]);
+      const load = useCallback(() => {
+        if (loadInFlightRef.current !== null) return loadInFlightRef.current;
+        const epoch = stateEpochRef.current;
+        const request = rpc("state", revRef.current ? { knownRev: revRef.current } : {})
+          .then((next) => {
+            applyState(next);
+            setLoadError(null);
+          })
+          .catch((reason) => {
+            if (stateEpochRef.current === epoch) {
+              setLoadError(String(reason && reason.message ? reason.message : reason));
+            }
+          })
+          .finally(() => {
+            if (loadInFlightRef.current === request) loadInFlightRef.current = null;
+          });
+        loadInFlightRef.current = request;
+        return request;
+      }, [applyState]);
 
       useEffect(() => { void load(); }, [load]);
+      useEffect(() => () => {
+        if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current);
+      }, []);
       // Poll only while the document is visible, and refresh immediately when
       // it becomes visible again. An idle hidden tab now makes no requests.
       useEffect(() => {
@@ -1613,13 +1514,23 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(timer);
       }, [state, load]);
 
+      // All binding setters keep specificity order, including unsaved edits.
+      const bindingRows = useMemo(() => tab === "bindings"
+        ? bindings.map((binding, index, list) => ({ ...binding, invalid: bindingShadowed(list, index) }))
+        : [], [tab, bindings]);
+      const profiles = state?.profiles;
+      const selected = profiles?.find((profile) => profile.id === selectedId) || profiles?.[0];
+      const deleteCount = useMemo(() => selected ? profileSubtree(profiles, selected.id).length : 0, [profiles, selected]);
+
       if (state === null) {
-        return h("div", { className: "cp-page" }, h(Styles), h("div", { className: "cp-title-row" }, h("div", { className: "cp-title" }, t("page.title"))),
-          error ? h("div", { className: "cp-error" }, error) : h("div", { className: "cp-empty" }, t("page.loading")));
+        return h("div", { className: "cp-page" }, h(Styles),
+          h("div", { className: "cp-title-row" },
+            h("div", { className: "cp-title" }, t("page.title")),
+            h("span", { className: "cp-grow" }),
+            loadError ? h("button", { className: "cp-btn", onClick: () => void load() }, t("page.refresh")) : null),
+          loadError ? h("div", { className: "cp-error" }, loadError) : h("div", { className: "cp-empty" }, t("page.loading")));
       }
 
-      const profiles = state.profiles || [];
-      const selected = profiles.find((profile) => profile.id === selectedId) || profiles[0];
       const profilesById = new Map(profiles.map((profile) => [profile.id, profile]));
       const profileIdList = [...profilesById.keys(), ...Object.keys(drafts)];
       // Drafts are full effective configs. Resolving the chain on every render
@@ -1629,17 +1540,12 @@ window.__ModuleLoader__.load({
       const selectedParentId = profileParent(selected, profileIdList);
       const selectedParent = selectedParentId === null ? null : effectiveDraftProfile(selectedParentId, drafts, profilesById, profileIdList);
       const isBranch = selectedParentId !== null && selectedParent !== null;
-      const deleteSubtree = profileSubtree(profiles, selected.id);
-      const deleteBranchCount = Math.max(0, deleteSubtree.length - 1);
-      const deleteBlocked = deleteSubtree.length >= profiles.length;
+      const deleteBranchCount = Math.max(0, deleteCount - 1);
+      const deleteBlocked = deleteCount >= profiles.length;
       const deleteTitle = deleteBranchCount > 0
         ? t("entries.deleteSubtreeTitle", { count: deleteBranchCount })
         : t("entries.deleteTitle");
-      const lockedEntry = (channel, name) => {
-        if (!isBranch) return false;
-        const config = selectedParent[channel];
-        return !(config && config.mode === "except" && (config.names || []).indexOf(name) >= 0);
-      };
+      const lockedEntry = () => false;
       const dirtyCount = Object.keys(drafts).length + (bindingsDirty ? 1 : 0);
       // The main page is the global catalog; a session capture is never shown here.
       const capture = state.capture && state.capture.scope === "global" ? state.capture : null;
@@ -1653,18 +1559,14 @@ window.__ModuleLoader__.load({
           return { ...previous, [selected.id]: copy };
         });
       };
-      const editDraftFor = (profileId, mutator) => {
-        if (!profilesById.has(profileId)) return false;
+      const editDraftFor = (profileId, mutator, fallbackBase) => {
         touchDraft(profileId);
         setDrafts((previous) => {
-          const saved = profilesById.get(profileId);
-          if (!saved) return previous;
-          const base = previous[profileId] || JSON.parse(JSON.stringify(saved));
+          const saved = profilesById.get(profileId) || fallbackBase;
+          const base = previous[profileId] || (saved ? JSON.parse(JSON.stringify(saved)) : null);
+          if (!base) return previous;
           const copy = JSON.parse(JSON.stringify(base));
-          const ids = [...new Set([...profilesById.keys(), ...Object.keys(previous)])];
-          const parentId = profileParent(copy, ids);
-          const parent = parentId === null ? null : effectiveDraftProfile(parentId, previous, profilesById, ids);
-          mutator(copy, parent);
+          mutator(copy, null);
           return { ...previous, [profileId]: copy };
         });
         return true;
@@ -1672,8 +1574,7 @@ window.__ModuleLoader__.load({
       const toggleEntry = (item) => {
         if (item.locked) return;
         editDraft((copy) => {
-          if (isBranch) setBranchEnabled(copy, selectedParent, item.row.channel, item.row.name, !item.on);
-          else setEnabled(copy, item.row.channel, item.row.name, !item.on);
+          setEnabled(copy, item.row.channel, item.row.name, !item.on);
         });
       };
       const editableRows = (group) => group.rows.filter((item) => editableRow(item.row) && !item.locked);
@@ -1685,10 +1586,14 @@ window.__ModuleLoader__.load({
         setDrafts({});
         draftVersionsRef.current.clear();
         setBindings(orderBindings(state.bindings || []));
-        bindingsRevRef.current = typeof state.bindingsRev === "string" ? state.bindingsRev : null;
         bindingsVersionRef.current += 1;
-        profileTouchedRef.current.clear();
         markBindingsDirty(false);
+      };
+      const discardBindings = () => {
+        setBindings(orderBindings(state.bindings || []));
+        bindingsVersionRef.current += 1;
+        markBindingsDirty(false);
+        setError(null);
       };
       const applyAll = async () => {
         setBusy(true); setError(null);
@@ -1702,20 +1607,8 @@ window.__ModuleLoader__.load({
           if (submitsBindings) {
             payload.bindings = bindings;
             payload.format = "unified";
-            payload.bindingsBaseRev = bindingsRevRef.current;
           }
           const next = await rpc("apply", payload);
-          const acceptedBindingsRev = next && typeof next.bindingsAcceptedRev === "string"
-            ? next.bindingsAcceptedRev
-            : (next && typeof next.bindingsRev === "string" ? next.bindingsRev : null);
-          if (submitsBindings && acceptedBindingsRev !== null) {
-            // Local edits made during the save are based on the submitted
-            // table, which the server just accepted. Use the revision the
-            // server accepted (not the later snapshot revision, which may
-            // belong to another writer) as their baseline. When no newer
-            // local edit exists, applyState adopts next.bindingsRev below.
-            bindingsRevRef.current = acceptedBindingsRev;
-          }
           setDrafts((previous) => {
             let changed = false;
             const copy = { ...previous };
@@ -1730,26 +1623,31 @@ window.__ModuleLoader__.load({
             return changed ? copy : previous;
           });
           if (submitsBindings && bindingsVersionRef.current === submittedBindingsVersion) {
-            profileTouchedRef.current.clear();
             markBindingsDirty(false);
           }
           applyState(next);
-        } catch (reason) { setError(String(reason && reason.message ? reason.message : reason)); } finally { setBusy(false); }
+        } catch (reason) {
+          const message = String(reason && reason.message ? reason.message : reason);
+          setError(message);
+        } finally { setBusy(false); }
       };
-      const stageDrawer = (target, value) => editDraftFor(target.profileId, (copy, parent) => {
+      const stageDrawer = (target, value) => editDraftFor(target.profileId, (copy) => {
         const ch = copy[target.channel];
         if (!ch) return;
         if (value === null || value === undefined) {
           delete ch.replace[target.name];
         } else {
-          ch.replace[target.name] = value;
-          if (parent !== null) setBranchEnabled(copy, parent, target.channel, target.name, true);
+          setReplaceValue(ch.replace, target.name, value);
         }
-      });
+      }, target.draft);
 
       const notify = (message) => {
+        if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current);
         setNotice(message);
-        setTimeout(() => setNotice(null), 4000);
+        noticeTimerRef.current = setTimeout(() => {
+          noticeTimerRef.current = null;
+          setNotice(null);
+        }, 4000);
       };
 
       const deleteProfile = () => {
@@ -1774,49 +1672,16 @@ window.__ModuleLoader__.load({
         const ids = new Set([...profiles.map((profile) => profile.id), ...Object.keys(drafts)]);
         const idList = [...ids];
         const sourceParent = profileParent(source, idList);
-        // New branch inheritance follows the saved parent, so copy the source's
-        // pending draft chain in the same batch when it is needed. Otherwise a
-        // branch created from an unsaved parent would silently lose those edits.
-        const parentOfId = (id) => {
-          const profile = drafts[id] || profiles.find((entry) => entry.id === id);
-          return profile ? profileParent(profile, idList) : null;
-        };
-        // A pending ancestor only has to be written when it changes a channel
-        // the new branch inherits. Persona/label-only drafts are unrelated to
-        // inheritance and must not be committed by creating a sibling.
-        const affectsInheritance = (id) => {
-          const pending = drafts[id];
-          if (!pending) return false;
-          const saved = profiles.find((entry) => entry.id === id);
-          if (!saved) return false;
-          for (const channel of PROFILE_CHANNELS) {
-            if (JSON.stringify(pending[channel] || null) !== JSON.stringify(saved[channel] || null)) return true;
-          }
-          return false;
-        };
-        const draftAncestors = (includeSelf) => {
-          const chain = [];
-          const seen = new Set();
-          let cursor = sourceKey;
-          while (typeof cursor === "string" && !seen.has(cursor)) {
-            seen.add(cursor);
-            const self = cursor === sourceKey;
-            if (drafts[cursor] && ((includeSelf && self) || (!self && affectsInheritance(cursor)))) chain.push(drafts[cursor]);
-            cursor = parentOfId(cursor);
-          }
-          return chain;
-        };
         const finish = (list, label, selectedProfileId, context = []) => {
           const merged = new Map();
           for (const profile of [...context, ...list]) merged.set(profile.id, profile);
           const profilesToSave = [...merged.values()];
           const clearedDraftIds = context.map((profile) => profile.id);
           const clearedDraftVersions = new Map(clearedDraftIds.map((id) => [id, draftVersionsRef.current.get(id)]));
-          const createIds = list.map((profile) => profile.id);
           setBusy(true);
           const request = profilesToSave.length === 1
-            ? rpc("save-profile", { profile: profilesToSave[0], createOnly: createIds.length === 1 })
-            : rpc("apply", { profiles: profilesToSave, createIds });
+            ? rpc("save-profile", { profile: profilesToSave[0] })
+            : rpc("apply", { profiles: profilesToSave });
           request.then((next) => {
             applyState(next);
             if (clearedDraftIds.length > 0) {
@@ -1863,7 +1728,7 @@ window.__ModuleLoader__.load({
             }
             return copy;
           });
-          finish(clones, clones[0].label, newRootId, draftAncestors(false));
+          finish(clones, clones[0].label, newRootId, []);
           return;
         }
         const id = allocateProfileId(ids, sourceKey, mode, sourceParent);
@@ -1871,9 +1736,8 @@ window.__ModuleLoader__.load({
         copy.id = id;
         copy.label = t("entries.untitled");
         copy.parentId = mode === "branch" ? sourceKey : sourceParent;
-        if (copy.parentId === null) delete copy.own;
-        else if (mode === "branch") copy.own = emptyOwn();
-        finish([copy], copy.label, id, draftAncestors(mode === "branch"));
+        delete copy.own;
+        finish([copy], copy.label, id, []);
       };
 
       const exportProfile = (all) => {
@@ -1892,8 +1756,8 @@ window.__ModuleLoader__.load({
         const copies = buildImportedProfiles(incoming, [...profiles.map((profile) => profile.id), ...Object.keys(drafts)]);
         const rootCopy = copies[0];
         const next = copies.length === 1
-          ? await rpc("save-profile", { profile: rootCopy, createOnly: true })
-          : await rpc("apply", { profiles: copies, createIds: copies.map((profile) => profile.id) });
+          ? await rpc("save-profile", { profile: rootCopy })
+          : await rpc("apply", { profiles: copies });
         applyState(next);
         setSelectedId(rootCopy.id);
         setShare(null);
@@ -1975,6 +1839,7 @@ window.__ModuleLoader__.load({
       }
       const personaChars = personaPrefix.length + personaSuffix.length;
       const estimateGroups = groupRows(estimateRows);
+      const heaviestGroups = estimateGroups.slice().sort((left, right) => right.chars - left.chars);
 
       const statusCounts = { on: 0, off: 0, modified: 0 };
       for (const row of rows) {
@@ -2019,8 +1884,7 @@ window.__ModuleLoader__.load({
       const settings = settingsOpen ? h("div", { className: "cp-card" },
         h("div", { className: "cp-card-head" }, t("entries.settings"), h("span", { className: "cp-badge" }, draft.id), h("span", { className: "cp-grow" }),
           h("button", { className: "cp-btn", onClick: () => editDraft((copy) => {
-            if (isBranch) setBranchAllEnabled(copy, selectedParent);
-            else for (const key of PROFILE_CHANNELS) { copy[key].mode = "all"; copy[key].names = []; }
+            for (const key of PROFILE_CHANNELS) { copy[key].mode = "all"; copy[key].names = []; }
           }) }, t("entries.enableAll"))),
         h("div", { className: "cp-muted" }, t("entries.settingsHint")),
         isBranch ? h("div", { className: "cp-notice", style: { marginTop: 8 } }, t("entries.branchHint")) : null,
@@ -2085,7 +1949,19 @@ window.__ModuleLoader__.load({
               ? h("div", { className: "cp-empty" }, t("entries.empty.filtered"))
               : h("div", null,
                 ...groups.map((group) => h("div", { key: group.key, className: "cp-group" },
-                  h("div", { className: "cp-group-head", onClick: () => setCollapsed((current) => ({ ...current, [group.key]: current[group.key] !== true })) },
+                  h("div", {
+                    className: "cp-group-head",
+                    role: "button",
+                    tabIndex: 0,
+                    "aria-expanded": collapsed[group.key] !== true,
+                    onClick: () => setCollapsed((current) => ({ ...current, [group.key]: current[group.key] !== true })),
+                    onKeyDown: (event) => {
+                      if (!event || (event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar")) return;
+                      if (event.target && event.currentTarget && event.target !== event.currentTarget) return;
+                      if (typeof event.preventDefault === "function") event.preventDefault();
+                      setCollapsed((current) => ({ ...current, [group.key]: current[group.key] !== true }));
+                    },
+                  },
                     h("span", { className: "cp-caret" }, collapsed[group.key] ? "▸" : "▾"),
                     h("span", null, group.label),
                     h("span", { className: "cp-badge" }, String(group.rows.length)),
@@ -2101,19 +1977,17 @@ window.__ModuleLoader__.load({
                         const enable = !groupAllOn(group);
                         editDraft((copy) => {
                           for (const item of list) {
-                            if (isBranch) setBranchEnabled(copy, selectedParent, item.row.channel, item.row.name, enable);
-                            else setEnabled(copy, item.row.channel, item.row.name, enable);
+                            setEnabled(copy, item.row.channel, item.row.name, enable);
                           }
                         });
                       },
                     }, groupAllOn(group) ? t("entries.groupDisableAll") : t("entries.groupEnableAll"))
                   ),
                   collapsed[group.key] ? null : group.rows.map((item) => h("div", { key: item.row.channel + ":" + item.row.name + (item.row.step == null ? "" : ":" + item.row.step), className: "cp-row" },
-                    !editableRow(item.row) ? h("span", { style: { width: 30, flex: "0 0 auto" } }) : h(Toggle, { on: item.on, disabled: item.locked, onChange: () => toggleEntry(item) }),
+                    !editableRow(item.row) ? h("span", { style: { width: 30, flex: "0 0 auto" } }) : h(Toggle, { on: item.on, disabled: item.locked, label: item.row.name, onChange: () => toggleEntry(item) }),
                     h("span", { className: "cp-name" }, item.row.name),
                     channel === "all" ? h("span", { className: "cp-badge" }, channelLabel(item.row.channel)) : null,
                     h("span", { className: "cp-badge" }, originText(item.row)),
-                    item.locked ? h("span", { className: "cp-badge", title: t("entries.inheritedTitle") }, t("entries.badge.inherited")) : null,
                     item.replaced ? h("span", { className: "cp-badge accent" }, t("entries.badge.overridden")) : null,
                     item.row.channel === "contexts" && item.row.risk === true && (!item.on || item.replaced)
                       ? h("span", { className: "cp-badge warn", title: t("entries.badge.riskTitle") }, t("entries.badge.risk"))
@@ -2130,27 +2004,18 @@ window.__ModuleLoader__.load({
                     h("button", { className: "cp-link", onClick: () => {
                       const nextDrawer = { channel: item.row.channel, name: item.row.name, row: item.row, draft, locked: item.locked, session: capture ? capture.sessionId : null, profileId: selected.id };
                       drawerRef.current = nextDrawer;
-                      setDrawerGone(false);
                       setDrawer(nextDrawer);
                     } },
-                      item.locked ? t("entries.action.view") : (item.row.channel === "sections" || item.row.channel === "contexts" ? t("entries.action.edit") : t("entries.action.view")))
+                      (item.row.channel === "sections" || item.row.channel === "contexts" ? t("entries.action.edit") : t("entries.action.view")))
                   ))
                 ))
               )
       );
 
       const knownWorkspaces = state.workspaces || [];
-      const bindingRows = orderBindings(bindings || []).map((binding, index, list) => ({ ...binding, invalid: bindingShadowed(list, index) }));
       const updateBindings = (mutator) => {
-        const beforeProfiles = new Map((bindings || []).map((row) => [row.id, row.profile]));
         const next = orderBindings(bindings || []).slice();
         mutator(next);
-        const kept = new Set();
-        for (const row of next) {
-          kept.add(row.id);
-          if (beforeProfiles.has(row.id) && beforeProfiles.get(row.id) !== row.profile) profileTouchedRef.current.add(row.id);
-        }
-        for (const id of [...profileTouchedRef.current]) if (!kept.has(id)) profileTouchedRef.current.delete(id);
         setBindings(orderBindings(next));
         bindingsVersionRef.current += 1;
         markBindingsDirty(true);
@@ -2186,8 +2051,9 @@ window.__ModuleLoader__.load({
           next.splice(0, next.length, ...moved);
         });
       };
-      const bindingsPanel = h("div", { className: "cp-card" },
+      const bindingsPanel = tab !== "bindings" ? null : h("div", { className: "cp-card" },
         h("div", { className: "cp-card-head" }, t("bindings.heading"), h("span", { className: "cp-grow" }),
+          h("button", { className: "cp-btn", disabled: busy || !bindingsDirty, onClick: discardBindings }, t("bindings.discard")),
           h("button", { className: "cp-btn", onClick: () => updateBindings((next) => {
             next.push({ id: "b" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), workspace: "", model: "*", profile: state.defaultProfile });
           }) }, t("common.add"))),
@@ -2291,8 +2157,8 @@ window.__ModuleLoader__.load({
         ),
         h("div", { className: "cp-card" },
           h("div", { className: "cp-card-head" }, t("overview.heaviest")),
-          ...estimateGroups.slice(0, 10).map((group) => {
-            const max = Math.max(1, ...estimateGroups.map((entry) => entry.chars));
+          ...heaviestGroups.slice(0, 10).map((group) => {
+            const max = Math.max(1, heaviestGroups.length > 0 ? heaviestGroups[0].chars : 1);
             return h("div", { key: group.key, style: { marginBottom: 8 } },
               h("div", { className: "cp-toolbar", style: { margin: "0 0 4px" } },
                 h("span", { className: "cp-name" }, group.label),
@@ -2317,13 +2183,13 @@ window.__ModuleLoader__.load({
       return h("div", { className: "cp-page" },
         h(Styles),
         header,
+        loadError ? h("div", { className: "cp-error" }, loadError) : null,
         error ? h("div", { className: "cp-error" }, error) : null,
         notice ? h("div", { className: "cp-notice" }, notice) : null,
         body,
         drawer ? h(Drawer, {
           target: drawer,
-          targetGone: drawerGone === true || drawer.gone === true || (drawer.profileId !== undefined && !profilesById.has(drawer.profileId)),
-          onClose: () => { drawerRef.current = null; setDrawerGone(false); setDrawer(null); },
+          onClose: () => { drawerRef.current = null; setDrawer(null); },
           onStage: drawer.locked || drawer.profileId === undefined ? undefined : (value) => stageDrawer(drawer, value),
         }) : null,
         share ? h(ShareDialog, { mode: share.mode, all: share.all === true, initialText: share.text, error: share.error, onClose: () => setShare(null), onImport: importProfile }) : null
@@ -2354,7 +2220,9 @@ window.__ModuleLoader__.load({
      * never saw are kept as "not included" instead of silently disappearing. */
     function mergeSessionRows(sessionCapture, globalCapture) {
       const merged = new Map();
-      const keyOf = (row) => row.channel + ":" + row.name + (row.step == null ? "" : ":" + row.step);
+      const keyOf = (row) => row.channel === "messages"
+        ? "messages:" + row.name
+        : row.channel + ":" + row.name + (row.step == null ? "" : ":" + row.step);
       const add = (row, inSession) => {
         const key = keyOf(row);
         const existing = merged.get(key);
@@ -2373,7 +2241,7 @@ window.__ModuleLoader__.load({
     function SessionPresetsView(props) {
       const tr = props.t || t;
       const sessionId = props.sessionId;
-      const [snapshot, setSnapshot] = useState({ loading: true, error: null, session: null, global: null });
+      const [snapshot, setSnapshot] = useState({ loading: true, error: null, session: null, global: null, profiles: [], profileId: null, sessionPinned: false, sessionMode: "auto" });
       const [nonce, setNonce] = useState(0);
       const [channel, setChannel] = useState("all");
       const [status, setStatus] = useState("all");
@@ -2381,6 +2249,20 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = useState("");
       const [collapsed, setCollapsed] = useState({});
       const [drawer, setDrawer] = useState(null);
+      const [drafts, setDrafts] = useState({});
+      const [busy, setBusy] = useState(false);
+      const [notice, setNotice] = useState(null);
+
+      useEffect(() => {
+        setDrawer(null);
+        setDrafts({});
+        setNotice(null);
+        setChannel("all");
+        setStatus("all");
+        setOrigin("all");
+        setQuery("");
+        setCollapsed({});
+      }, [sessionId]);
 
       useEffect(() => {
         if (!sessionId) return undefined;
@@ -2395,11 +2277,20 @@ window.__ModuleLoader__.load({
             rpc("state", {}),
           ]).then(([sessionState, globalState]) => {
             if (cancelled) return;
+            const profiles = sessionState && Array.isArray(sessionState.profiles) ? sessionState.profiles : [];
+            const pinnedId = sessionState && sessionState.sessionPinned ? sessionState.sessionProfile : null;
+            const profileId = pinnedId && profiles.some((profile) => profile.id === pinnedId)
+              ? pinnedId
+              : (sessionState && typeof sessionState.resolved === "string" ? sessionState.resolved : null);
             setSnapshot({
               loading: false,
               error: null,
               session: sessionState && sessionState.capture ? sessionState.capture : null,
               global: globalState && globalState.capture && globalState.capture.scope === "global" ? globalState.capture : null,
+              profiles,
+              profileId,
+              sessionPinned: sessionState ? sessionState.sessionPinned === true : false,
+              sessionMode: sessionState && sessionState.sessionMode ? sessionState.sessionMode : "auto",
             });
           }).catch((reason) => {
             if (cancelled) return;
@@ -2420,6 +2311,56 @@ window.__ModuleLoader__.load({
 
       const sessionCapture = snapshot.session && snapshot.session.scope === "session" && snapshot.session.sessionId === sessionId ? snapshot.session : null;
       const merged = useMemo(() => mergeSessionRows(sessionCapture, snapshot.global), [sessionCapture, snapshot.global]);
+      const profiles = snapshot.profiles || [];
+      const targetId = snapshot.profileId;
+      const targetProfile = targetId ? profiles.find((profile) => profile.id === targetId) || null : null;
+      const draft = targetId && drafts[targetId] ? drafts[targetId] : targetProfile;
+      const hasDraft = Object.keys(drafts).length > 0;
+      const editDraft = (mutator) => {
+        if (!targetId || !targetProfile) return;
+        setDrafts((previous) => {
+          const base = previous[targetId] || targetProfile;
+          const copy = JSON.parse(JSON.stringify(base));
+          mutator(copy);
+          return { ...previous, [targetId]: copy };
+        });
+        setNotice(null);
+      };
+      const applyDrafts = async () => {
+        if (busy || !hasDraft) return;
+        setBusy(true);
+        setNotice(null);
+        try {
+          const next = await rpc("apply", { profiles: Object.values(drafts), session: sessionId });
+          setDrafts({});
+          if (next) {
+            const nextProfiles = Array.isArray(next.profiles) ? next.profiles : profiles;
+            const pinnedId = next.sessionPinned ? next.sessionProfile : null;
+            const profileId = pinnedId && nextProfiles.some((profile) => profile.id === pinnedId)
+              ? pinnedId
+              : (typeof next.resolved === "string" ? next.resolved : targetId);
+            setSnapshot((previous) => ({
+              ...previous,
+              loading: false,
+              error: null,
+              session: next.capture ? next.capture : previous.session,
+              profiles: nextProfiles,
+              profileId,
+              sessionPinned: next.sessionPinned === true,
+              sessionMode: next.sessionMode || previous.sessionMode,
+            }));
+          }
+          setNotice(tr("sessionView.applied"));
+        } catch (reason) {
+          setSnapshot((previous) => ({ ...previous, error: String(reason && reason.message ? reason.message : reason) }));
+        } finally {
+          setBusy(false);
+        }
+      };
+      const discardDrafts = () => {
+        setDrafts({});
+        setNotice(null);
+      };
       const statusCounts = { on: 0, off: 0, absent: 0 };
       for (const item of merged) statusCounts[item.status] += 1;
       const visible = [];
@@ -2431,7 +2372,8 @@ window.__ModuleLoader__.load({
           const haystack = (item.row.name + " " + (item.row.provider || "") + " " + (item.row.group || "") + " " + (item.row.channel || "")).toLowerCase();
           if (!haystack.includes(query.trim().toLowerCase())) continue;
         }
-        visible.push({ row: item.row, on: item.status === "on", status: item.status, replaced: item.row.overridden === true });
+        const toggleOn = draft ? rowEnabled(draft, item.row) : item.status === "on";
+        visible.push({ row: item.row, on: item.status === "on", toggleOn, status: item.status, replaced: item.row.overridden === true, inSession: item.inSession });
       }
       const groups = groupRows(visible);
       const visibleChars = visible.reduce((total, item) => total + (Number(item.row.chars) || 0), 0);
@@ -2459,21 +2401,46 @@ window.__ModuleLoader__.load({
         channel: item.row.channel,
         name: item.row.name,
         row: item.row,
-        session: item.status === "absent" ? null : (sessionCapture ? sessionCapture.sessionId : null),
+        draft,
+        profileId: targetId || undefined,
+        session: item.inSession ? sessionId : null,
       });
+      const stageDrawer = (target, value) => {
+        if (!targetId || !targetProfile) return;
+        editDraft((copy) => {
+          const ch = copy[target.channel];
+          if (!ch) return;
+          if (value === null || value === undefined) delete ch.replace[target.name];
+          else setReplaceValue(ch.replace, target.name, value);
+        });
+      };
+      const groupAllOn = (group) => {
+        if (!draft) return false;
+        const list = group.rows.filter((item) => editableRow(item.row));
+        return list.length > 0 && list.every((item) => rowEnabled(draft, item.row));
+      };
 
       return h("div", { className: "cp-page cp-session-page" },
         h(Styles),
         h("div", { className: "cp-title-row" },
           h("div", { className: "cp-title" }, tr("sessionView.title")),
-          h("span", { className: "cp-badge" }, tr("sessionView.readonly")),
+          targetId ? h("span", { className: "cp-badge" }, tr("sessionView.profile", { id: targetId })) : null,
+          h("span", { className: "cp-badge" }, tr("sessionView.editable")),
           h("span", { className: "cp-grow" }),
           snapshot.loading ? h("span", { className: "cp-muted" }, tr("page.loading")) : null,
           h("button", { className: "cp-btn", onClick: () => setNonce((value) => value + 1) }, tr("page.refresh"))
         ),
         h("div", { className: "cp-sub" }, subtitle),
         details ? h("div", { className: "cp-sub" }, details) : null,
+        hasDraft ? h("div", { className: "cp-apply" },
+          h("span", null, tr("page.apply.unsaved")),
+          h("span", { className: "cp-muted" }, tr("page.apply.drafts", { count: Object.keys(drafts).length })),
+          h("span", { className: "cp-grow" }),
+          h("button", { className: "cp-btn primary", disabled: busy, onClick: () => void applyDrafts() }, tr("page.apply.apply")),
+          h("button", { className: "cp-btn", disabled: busy, onClick: discardDrafts }, tr("page.apply.discard"))
+        ) : null,
         snapshot.error ? h("div", { className: "cp-error" }, snapshot.error) : null,
+        notice ? h("div", { className: "cp-notice" }, notice) : null,
         !sessionCapture
           ? h("div", { className: "cp-empty" }, snapshot.loading ? tr("page.loading") : tr("sessionView.empty"))
           : h("div", null,
@@ -2501,20 +2468,53 @@ window.__ModuleLoader__.load({
               ? h("div", { className: "cp-empty" }, tr("entries.empty.filtered"))
               : h("div", null,
                 ...groups.map((group) => h("div", { key: group.key, className: "cp-group" },
-                  h("div", { className: "cp-group-head", onClick: () => setCollapsed((current) => ({ ...current, [group.key]: current[group.key] !== true })) },
+                  h("div", {
+                    className: "cp-group-head",
+                    role: "button",
+                    tabIndex: 0,
+                    "aria-expanded": collapsed[group.key] !== true,
+                    onClick: () => setCollapsed((current) => ({ ...current, [group.key]: current[group.key] !== true })),
+                    onKeyDown: (event) => {
+                      if (!event || (event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar")) return;
+                      if (event.target && event.currentTarget && event.target !== event.currentTarget) return;
+                      if (typeof event.preventDefault === "function") event.preventDefault();
+                      setCollapsed((current) => ({ ...current, [group.key]: current[group.key] !== true }));
+                    },
+                  },
                     h("span", { className: "cp-caret" }, collapsed[group.key] ? "▸" : "▾"),
                     h("span", null, group.label),
                     h("span", { className: "cp-badge" }, String(group.rows.length)),
                     h("span", { className: "cp-grow" }),
-                    h("span", { className: "cp-muted" }, charsOf(group.chars))
+                    h("span", { className: "cp-muted" }, charsOf(group.chars)),
+                    h("button", {
+                      className: "cp-btn",
+                      disabled: !draft || busy || group.rows.filter((item) => editableRow(item.row)).length === 0,
+                      title: tr("entries.groupToggleTitle"),
+                      onClick: (event) => {
+                        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+                        const enable = !groupAllOn(group);
+                        editDraft((copy) => {
+                          for (const item of group.rows) {
+                            if (!editableRow(item.row)) continue;
+                            setEnabled(copy, item.row.channel, item.row.name, enable);
+                          }
+                        });
+                      },
+                    }, groupAllOn(group) ? tr("entries.groupDisableAll") : tr("entries.groupEnableAll"))
                   ),
                   collapsed[group.key] ? null : group.rows.map((item) => h("div", { key: item.row.channel + ":" + item.row.name + (item.row.step == null ? "" : ":" + item.row.step), className: "cp-row cp-row-" + item.status },
+                    h(Toggle, {
+                      on: item.toggleOn,
+                      disabled: !draft || busy,
+                      label: item.row.name,
+                      onChange: () => editDraft((copy) => { setEnabled(copy, item.row.channel, item.row.name, !item.toggleOn); }),
+                    }),
                     h("span", { className: "cp-status " + item.status }, statusLabel(item.status)),
                     h("span", { className: "cp-name" }, item.row.name),
                     channel === "all" ? h("span", { className: "cp-badge" }, tr("channel." + item.row.channel)) : null,
                     h("span", { className: "cp-badge" }, originText(item.row)),
                     item.row.overridden ? h("span", { className: "cp-badge accent" }, tr("entries.badge.overridden")) : null,
-                    item.row.channel === "contexts" && item.row.risk === true && item.status !== "on"
+                    item.row.channel === "contexts" && item.row.risk === true && (item.status !== "on" || item.row.overridden === true)
                       ? h("span", { className: "cp-badge warn", title: tr("entries.badge.riskTitle") }, tr("entries.badge.risk"))
                       : null,
                     item.row.sdk === true || (item.row.sdk === undefined && item.row.sent === false)
@@ -2526,12 +2526,17 @@ window.__ModuleLoader__.load({
                     item.row.step ? h("span", { className: "cp-badge" }, tr("entries.step", { step: item.row.step })) : null,
                     h("span", { className: "cp-grow" }),
                     h("span", { className: "cp-size" }, charsOf(item.row.chars)),
-                    h("button", { className: "cp-link", onClick: () => openRow(item) }, tr("entries.action.view"))
+                    h("button", { className: "cp-link", onClick: () => openRow(item) },
+                      item.row.channel === "sections" || item.row.channel === "contexts" ? tr("entries.action.edit") : tr("entries.action.view"))
                   ))
                 ))
               )
           ),
-        drawer ? h(Drawer, { target: drawer, onClose: () => setDrawer(null) }) : null
+        drawer ? h(Drawer, {
+          target: drawer,
+          onClose: () => setDrawer(null),
+          onStage: drawer.profileId === undefined || !draft ? undefined : (value) => stageDrawer(drawer, value),
+        }) : null
       );
     }
 
@@ -2551,6 +2556,7 @@ window.__ModuleLoader__.load({
       const [snapshot, setSnapshot] = useState(null);
       const [open, setOpen] = useState(false);
       const [busy, setBusy] = useState(false);
+      const [error, setError] = useState(null);
       const [anchor, setAnchor] = useState(null);
       const chipRef = useRef(null);
       const popRef = useRef(null);
@@ -2569,24 +2575,52 @@ window.__ModuleLoader__.load({
         // (the blank-home composer) and there is more room underneath.
         const useBelow = rect.top < 340 && (window.innerHeight - rect.bottom) > rect.top;
         setAnchor(useBelow
-          ? { left, top: rect.bottom + 6 }
-          : { left, bottom: Math.max(8, window.innerHeight - rect.top + 6) });
+          ? { left, top: rect.bottom + 6, maxHeight: window.innerHeight - rect.bottom - 14 }
+          : { left, bottom: Math.max(8, window.innerHeight - rect.top + 6), maxHeight: rect.top - 14 });
+      };
+      const focusChip = () => {
+        if (chipRef.current !== null && typeof chipRef.current.focus === "function") chipRef.current.focus();
+      };
+      const closeMenuAndFocus = () => {
+        setOpen(false);
+        focusChip();
+      };
+      const onMenuKeyDown = (event) => {
+        if (!event || typeof event.key !== "string") return;
+        const root = popRef.current;
+        if (root === null || typeof root.querySelectorAll !== "function") return;
+        if (event.key === "Escape") {
+          if (typeof event.preventDefault === "function") event.preventDefault();
+          closeMenuAndFocus();
+          return;
+        }
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
+        const items = Array.from(root.querySelectorAll('[role="menuitemradio"]')).filter((node) => node.disabled !== true);
+        if (items.length === 0) return;
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        const active = typeof document === "undefined" ? null : document.activeElement;
+        const at = items.indexOf(active);
+        let next = at;
+        if (event.key === "Home") next = 0;
+        else if (event.key === "End") next = items.length - 1;
+        else if (event.key === "ArrowDown") next = at < 0 ? 0 : Math.min(items.length - 1, at + 1);
+        else next = at < 0 ? items.length - 1 : Math.max(0, at - 1);
+        if (items[next] && typeof items[next].focus === "function") items[next].focus();
       };
 
       useEffect(() => {
         if (!open) return undefined;
         place();
-        const first = popRef.current === null ? null : popRef.current.querySelector('[role="menuitemradio"]');
+        const first = popRef.current === null ? null : popRef.current.querySelector('[role="menuitemradio"]:not([disabled])');
         if (first !== null && typeof first.focus === "function") first.focus();
         const onPointerDown = (event) => {
           if (chipRef.current !== null && chipRef.current.contains(event.target)) return;
           if (popRef.current !== null && popRef.current.contains(event.target)) return;
-          setOpen(false);
+          closeMenuAndFocus();
         };
         const onKey = (event) => {
           if (event.key !== "Escape") return;
-          setOpen(false);
-          if (chipRef.current !== null) chipRef.current.focus();
+          closeMenuAndFocus();
         };
         const onMove = () => place();
         document.addEventListener("pointerdown", onPointerDown);
@@ -2601,23 +2635,92 @@ window.__ModuleLoader__.load({
         };
       }, [open]);
 
-      const syncRef = useRef({ session: null, key: "" });
-      const refresh = useCallback(() => {
-        if (!sessionId) return;
+      // Serialize this chip's requests, coalescing model updates to the newest
+      // selection. A late read must not replace a manual choice, and a late
+      // write must not repin the session after its successor has landed.
+      const syncRef = useRef(null);
+      const refresh = useCallback(async (profile = null) => {
+        const flow = syncRef.current;
+        if (!sessionId || !flow || flow.session !== sessionId) return;
+        if (profile !== null) {
+          if (flow.profile !== null) return;
+          flow.profile = profile;
+          setBusy(true);
+          setError(null);
+        }
         const selection = readModelSelection(sessionId);
-        const key = selection ? (selection.provider || "") + "|" + selection.model : "";
-        // Reads stay pure; a selection is applied through the explicit sync
-        // endpoint only when it actually changed. A steady poll must not keep
-        // calling the write path (0.1.x called it every 5 s).
-        const last = syncRef.current;
-        const changed = key.length > 0 && (last.session !== sessionId || last.key !== key);
+        const key = selection ? JSON.stringify([selection.provider, selection.model]) : "";
+        flow.latest = key;
+        if (flow.active) return;
+        flow.active = true;
+        const manual = flow.profile !== null;
+        // Retry once on an independent refresh, never in a failure loop. Beyond
+        // that, only a new selection or explicit menu choice can write again.
+        if (key && key !== flow.attempted) flow.failures = 0;
+        const sync = !manual && key && key !== flow.confirmed && flow.failures < 2;
         const payload = { session: sessionId, view: "chip" };
         if (selection) payload.selection = selection;
-        if (changed) syncRef.current = { session: sessionId, key };
-        (changed ? rpc("sync-selection", payload) : rpc("state", payload)).then(setSnapshot).catch(() => undefined);
+        if (manual) payload.profile = flow.profile === "__auto__" ? null : flow.profile;
+        if (sync) {
+          flow.attempted = key;
+          flow.confirmed = "";
+        }
+        const superseded = () => flow.latest !== key || (!manual && flow.profile !== null);
+        const display = (next) => {
+          if (syncRef.current !== flow || superseded()) return;
+          flow.hasSnapshot = true;
+          setSnapshot(next);
+        };
+        try {
+          const next = await rpc(manual ? "set-session" : sync ? "sync-selection" : "state", payload);
+          if (syncRef.current !== flow) return;
+          if (manual || sync) {
+            flow.confirmed = key;
+            flow.failures = 0;
+            setError((previous) => previous === "chip.syncFailed" ? null : previous);
+          }
+          display(next);
+          if (manual) {
+            if (popRef.current && typeof popRef.current.contains === "function"
+              && typeof document !== "undefined" && popRef.current.contains(document.activeElement)) focusChip();
+            setOpen(false);
+          }
+        } catch (reason) {
+          if (syncRef.current !== flow) return;
+          if (manual) setError("chip.switchFailed");
+          if (sync) {
+            flow.failures += 1;
+            if (!superseded()) {
+              setError("chip.syncFailed");
+              // A failed first write leaves no choices to retry with. Read the
+              // saved profiles once, without confirming the model selection.
+              if (!flow.hasSnapshot && flow.failures === 1) {
+                try { display(await rpc("state", { session: sessionId, view: "chip" })); }
+                catch (error) { /* keep the sync warning until recovery */ }
+              }
+            }
+          }
+        } finally {
+          if (syncRef.current === flow) {
+            flow.active = false;
+            if (manual) {
+              flow.profile = null;
+              setBusy(false);
+            }
+            if (superseded()) void refresh();
+          }
+        }
       }, [sessionId]);
 
-      useEffect(() => { void refresh(); }, [refresh]);
+      useEffect(() => {
+        syncRef.current = { session: sessionId, profile: null, confirmed: "", attempted: "", failures: 0 };
+        setSnapshot(null);
+        setOpen(false);
+        setBusy(false);
+        setError(null);
+        void refresh();
+        return () => { syncRef.current = null; };
+      }, [refresh, sessionId]);
       useEffect(() => {
         if (!sessionId || !modelDirectories) return undefined;
         let directory = null;
@@ -2661,19 +2764,7 @@ window.__ModuleLoader__.load({
         ? (snapshot.sessionMode === "manual" ? t("chip.footer.manual") : followsWorkspace ? t("chip.footer.autoWorkspace") : t("chip.footer.autoPinned"))
         : t("chip.footer.autoUnpinned");
 
-      const choose = (id) => {
-        if (!sessionId) return;
-        setBusy(true);
-        const payload = { session: sessionId, profile: id, view: "chip" };
-        const selection = readModelSelection(sessionId);
-        if (selection) payload.selection = selection;
-        rpc("set-session", payload).then((next) => {
-          setSnapshot(next);
-          setOpen(false);
-          if (chipRef.current !== null) chipRef.current.focus();
-        }).catch(() => undefined).finally(() => setBusy(false));
-      };
-
+      const chipTitle = error ? t("chip.aria") + ": " + t(error) : t("chip.aria");
       return h(react.Fragment, null, h(Styles), h("span", { style: { position: "relative", display: "inline-flex" } },
         h("button", {
           ref: chipRef,
@@ -2682,12 +2773,13 @@ window.__ModuleLoader__.load({
           "aria-haspopup": "menu",
           "aria-expanded": open,
           "aria-controls": open ? menuId : undefined,
-          "aria-label": t("chip.aria"),
-          title: t("chip.aria"),
+          "aria-label": chipTitle,
+          title: chipTitle,
           onClick: () => { if (!open) place(); setOpen((value) => !value); },
         },
-          h("span", null, sessionId ? t("chip.label", { label }) : t("chip.label.plain")),
-          sessionId && !pinned ? h("span", { style: { opacity: .6 } }, t("chip.pendingSend")) : null
+          error ? h("span", { "aria-hidden": true, style: { color: "var(--dsw-alias-state-error-primary)" } }, "!") : null,
+          h("span", null, sessionId && snapshot ? t("chip.label", { label }) : t("chip.label.plain")),
+          sessionId && snapshot && !pinned ? h("span", { style: { opacity: .6 } }, t("chip.pendingSend")) : null
         ),
         open ? createPortal(h("div", {
           ref: popRef,
@@ -2695,11 +2787,13 @@ window.__ModuleLoader__.load({
           className: "cp-pop",
           role: "menu",
           "aria-label": t("chip.aria"),
-          style: anchor === null ? { visibility: "hidden" } : anchor.top === undefined ? { left: anchor.left, bottom: anchor.bottom } : { left: anchor.left, top: anchor.top },
+          onKeyDown: onMenuKeyDown,
+          style: anchor === null ? { visibility: "hidden" } : { ...anchor, boxSizing: "border-box", overflowY: "auto" },
         },
           !sessionId
             ? h("div", { style: { padding: "4px 8px", fontSize: 12, opacity: .8 } }, t("chip.notConnected"))
             : h("div", { style: { padding: "2px 8px", fontSize: 11, opacity: .7 } }, t("chip.session", { id: shortId(sessionId), status: statusText })),
+          error ? h("div", { className: "cp-error", role: "alert", style: { position: "sticky", top: 0 } }, t(error)) : null,
           sessionId && snapshot && snapshot.sessionMode === "auto" && workspaceProfile && (!snapshot.sessionPinned || followsWorkspace)
             ? h("div", { style: { padding: "2px 8px", fontSize: 11, opacity: .7 } }, t("chip.workspaceBinding", { label: uniqueProfileLabel(workspaceProfile, snapshot.profiles) }))
             : null,
@@ -2708,10 +2802,12 @@ window.__ModuleLoader__.load({
             role: "menuitemradio",
             "aria-checked": snapshot ? snapshot.sessionMode === "auto" : false,
             className: "cp-pop-item",
-            onClick: () => choose("auto"),
+            "aria-disabled": busy,
+            disabled: busy,
+            onClick: () => { if (!busy) void refresh("__auto__"); },
           },
             h("span", { style: { width: 14 } }, snapshot && snapshot.sessionMode === "auto" ? "●" : ""),
-            h("span", { style: { flex: 1 } }, autoText)
+            h("span", { style: { flex: 1 } }, snapshot ? autoText : t("chip.auto"))
           ) : null,
           ...(snapshot ? snapshot.profiles.map((entry) => h("button", {
             key: entry.id,
@@ -2719,13 +2815,15 @@ window.__ModuleLoader__.load({
             role: "menuitemradio",
             "aria-checked": snapshot.sessionMode === "manual" && snapshot.sessionProfile === entry.id,
             className: "cp-pop-item",
-            onClick: () => choose(entry.id),
+            "aria-disabled": busy,
+            disabled: busy,
+            onClick: () => { if (!busy) void refresh(entry.id); },
           },
             h("span", { style: { width: 14 } }, snapshot.sessionMode === "manual" && snapshot.sessionProfile === entry.id ? "●" : ""),
             h("span", { style: { flex: 1 } }, uniqueProfileLabel(entry, snapshot.profiles)),
             entry.id === snapshot.defaultProfile ? h("span", { style: { fontSize: 11, opacity: .6 } }, t("chip.default")) : null
           )) : []),
-          h("div", { style: { padding: "4px 8px", fontSize: 11, opacity: .65 } }, footerText),
+          snapshot ? h("div", { style: { padding: "4px 8px", fontSize: 11, opacity: .65 } }, footerText) : null,
           busy ? h("div", { style: { padding: "2px 8px", fontSize: 11, opacity: .7 } }, t("chip.switching")) : null
         ), document.body) : null
       ));

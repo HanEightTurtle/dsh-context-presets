@@ -2,96 +2,69 @@
 
 ## 项目定位
 
-`dsh-context-presets` 是 DeepSeek Harness（DSH）的插件，提供按会话、工作区、模型解析的上下文预设，以及常驻的「上下文目录」面板：
-
-- 统一列出系统提示段落、运行时上下文、工具、技能和会话中注入，逐条启用/禁用，段落与上下文可逐条改写（工具只开关）。
-- 工作区与模型共用一张从上到下匹配的绑定表；预设以显式父子树组织，分支继承父级配置并只保存自己的增量。
-- 会话只持久化预设 id，步骤执行时再解析实际内容；捕获按需生成并落盘，用于面板和只读会话视图。
-
-插件在 Host 侧接管 system-prompt/上下文/工具/注入的组装过滤，并在 Client 侧注册左侧栏面板、会话页签“上下文”和输入框预设徽标。
+`dsh-context-presets` 是 DeepSeek Harness（DSH）的上下文预设插件。用户在左侧面板管理预设树、工作区与模型绑定、条目开关和改写，在输入框徽标切换预设，在会话「上下文」页查看最近准入步骤。
 
 ## 当前状态与宿主基线
 
-- 插件版本：`0.8.0`（`package.json` 与 `index.js` 的 `export const version` 必须一致）。
-- 宿主基线：`@deepseek-ai/dsh` `>=0.3.0-rc.3 <0.4.0-0`（optional peer，以当前 DSH 0.3.0-rc.3 为起点，不再兼容 0.2.x）；`react` / `react-dom` `^19.3.1` 为 optional peer；`dsh.client.immediately = true`，注入 connection、locale、ui-conversation、ui-model-selection。Host 侧只使用 DSH 0.3 API：tools 的 `getAll`/layer 直接 `ToolDefinition`（含 `AgentToolRegistry` 等 included registry）、systemPrompt 的分组 `Map<string, SectionRegistration[]>` 与 complete section、步骤准入的 `toolStep.declarations`、`sessionProjections.getProjections`、按 agent scope 派发的 `session/event`；Host 导出 `inject` 只用 `tools`/`systemPrompt`，面板 RPC 通过 `ctx.inject(['connection', 'webServer'])` 走 `connection.rpc.handle` 并只接受 owner peer。
-- 包形态：标准 DSH bundle（`dsh.bundle.patch` 指向 `./cordis.patch.yml`），包含 `locale/*.json`、`icon.svg`、`icon-180.png`；`scripts/check-manifest.mjs` 校验版本/文件/元数据/图标/locale 对齐。
-- 持久化：state 格式 v6、catalog 格式 v1、预设导出 `kind: dsh-context-presets/profile` 格式 v1（单预设）/ v2（预设及其分支树）；state 版本高于当前插件时拒绝加载与写回；写入在独立候选状态上执行，持久化成功后替换内存并更新 revision；文件锁竞争/权限/IO 失败拒绝写入并校验释放归属，不按年龄自动抢占锁（崩溃遗留锁人工确认后移除）。
+- 插件 `0.8.0`，标准 DSH bundle。宿主 optional peer `@deepseek-ai/dsh >=0.3.0-rc.3 <0.4.0-0`，不兼容 0.2.x；`react` / `react-dom` optional peer `^19.3.1`。
+- 存储格式与兼容性见 [state 与 catalog](modules/capture-and-state.md#state-与-catalog)，分享格式见 [预设与草稿](modules/presets-and-bindings.md#预设与草稿)。
 
 ## 范围与约束
 
 ### 功能边界
 
-- 条目只有「启用/排除」两种状态，没有 `only` 模式；技能按名禁用通过注册同名不可调用影子技能实现（带 `source: 'runtime'`），工具 schema 只能开关不能改写；工具禁用通过 `tools.restrict({ deny })` 实现，预设的完整 deny 列表（含 apply 后才出现的 included registry/MCP 工具）直接传入，保留的 PTC 程序入口 `run_code` 不传给 restrict；当前 agent 自身 scope 注册/include 的工具不受 restrict 影响，以 agent scope `tools.guard` 拦截执行并在捕获标「开关未生效」。
-- 模型切换与宿主 `agent-preset/selected` 切换在事件同步阶段通过 agent scope 直接服务应用工具限制/guard、complete 与上下文影子、技能影子及快照，保证切换后的第一步即使用新预设；手动固定预设切换模型时保持预设 id 不变，但仍同步重建依赖当前模型变量的 complete 与上下文影子；complete/上下文影子按 scope 识别，单个会话影子不影响全局清单原文。
-- 系统提示段落禁用/改写通过 waterfall 的「空文本撤回」生效；宿主 preset 使用 `complete: true` 提示时，改动通过 agent scope 的同名 section 影子生效，会话捕获只列实际生效的 complete 段落并保留影子改写前的原文与「已改写」标记。
-- 会话中注入通过 `agent/pre-step` 决策过滤可抑制的注入，直接写入会话的 `tool-registry`、`compaction checkpoint`、由装配重建的 `runtime-context` 及段落/上下文派生的 `system/message` 不在禁用覆盖范围内（`runtime-context` 由运行时上下文条目的开关/改写控制）。
-- 不估算 token：行大小、分组总量、概览都是字符数；真实 token 只来自宿主实测。
-- 全局清单扫描启动 1.5s 后自动执行，面板请求时清单超过 30s 重扫；只保留进程能看到的 live agent/session/workspace 与已落盘捕获。
-- 分支只保存自己的 `own` 增量；父级已启用/改写的条目由父级控制并同步，分支只能启用或改写父级未启用的条目；persona 前后缀属于分支自身。
-- 绑定表上限 400 行（加载外来文档硬上限 1000 行），配置/会话/预设均有显式数量与文本上限；`apply`/`save-profile` 对用户提交严格校验、超限整体拒绝，加载旧数据仍按容错规则归一化；绑定表提交携带基线摘要，过期整表提交拒绝。
-- 所有用户改写文本（普通段落、运行时上下文、complete section、persona）都先按当前 scope 解析已知变量、未知/非法占位符保留字面量，并关闭宿主二次插值；捕获只记录本步骤实际准入的内容，拒绝/空组装/失败步骤不覆盖上次准入捕获。
+- [条目](modules/entries-and-injections.md)支持启用与排除，不提供 `only` 模式。系统提示段落和运行时上下文可改写，工具 schema 不可改写；所有捕获到的会话注入都可开关，直接写入会话日志的消息不能从历史撤回，但可过滤后续 pre-step 决策中的同类注入。
+- [预设](architecture.md#预设解析与生效流程)修改影响后续步骤，可能使 prompt cache 前缀失效。不修改宿主 Session 日志。全局清单只覆盖当前进程可发现的资源，不能代替会话捕获。
+- 大小和概览用字符数，不估算 token；实测数据只来自宿主。配置和绑定不设自定义容量上限，写入保留完整提交内容；历史数据读取允许容错归一化。
 
 ### 数据与安全
 
-- 不提交真实 state/catalog、会话内容、DSH profile 或凭据；测试使用隔离目录，不触碰真实 `$DSH_HOME` 状态。
-- state/catalog 原子写 + `.bak`、写入前加文件锁并重新读盘；文件权限为私有（目录 700、文件 600）由写入路径创建，不通过公开接口暴露会话正文。
-- 全局清单只保存 kind 和大小，不保存各会话正文；捕获按需生成，超 900k 字节时按 caps → 丢最老会话 → 清空文本降级。
-- 不修改宿主 Session 日志内容；会话预设引用和绑定更新通过 RPC/落盘完成，未知或未来版本的 state 拒绝写回。
-- 读取捕获和 RPC snapshot 不各自带版本字段；只有真正落盘的 state/catalog 带格式版本。
+- 只有 owner 可使用面板 RPC。state 是权威状态，catalog 是可重建的私有缓存；二者的[写入保障不同](architecture.md#数据归属与边界)。创建目录和文件时分别使用 `0700`、`0600`。profile/session 映射使用安全映射，任意字符串 id 都可保存。
+- 不提交真实 state/catalog、会话内容、DSH profile 或凭据，不将真实捕获复制到仓库。测试使用项目内隔离目录，不接触真实状态。
 
 ### 仓库与文档约定
 
-- `docs/` 只记录已落地的项目现状和知识点；入口与层级见 [docs/README.md](README.md)。低层文档引用高层约束，不重复抄写。
-- 临时脚本、草稿和检查放在不入 Git 的 `temp/<会话 ID 或标题>/`；正式构建、测试和运行不依赖 `temp/`。
-- 本机 DSH profile、宿主路径和跨项目维护说明放在 `AGENTS.md` 与 `.local/`，均不入 Git。
-- 修改代码、配置、数据格式或宿主 peer 范围时同步更新对应层级文档与回归测试。
+- `docs/` 只记录已落地的现状和知识点；按[四层索引](README.md)确定唯一约束来源。修改代码、协议或宿主范围时同步更新对应文档与回归用例。
+- 临时脚本、文档放 `temp/<会话 ID 或标题>/`，本地部署与跨项目维护放 `AGENTS.md` 和 `.local/`。三者均不进 Git，正式检查、测试和运行不依赖它们。
 
-## 流程与问题复核
+## 流程与日志排查
 
-项目流程分为通用流程（主干）、特殊场景（枝干）和问题桶。通用流程覆盖绝大多数场景；特殊场景只写触发条件、相对通用流程增删或替换的步骤、回到通用流程的位置和验证方法；通用流程和已知特殊场景都解释不了的现象进入问题桶，由维护 agent 定期复核。
+**主干和枝干都是通用流程。** 运行时主干是读取当前状态 → 按操作进入正常业务枝干 → 交付结果。解析、准入、查看和编辑是不同入口，不要求每次操作都经过所有枝干。特殊场景只改变所依附流程的局部步骤，写明回归点或停止条件。无法解释的现象走[未知场景](#未知场景)。
+
+每条流程都问：**没有发生例外，普通用户多付了什么？等出现迹象再做，还来得及吗？** 答不清时不提前增加步骤或分支。下表把答案放在流程旁，避免另维护一份规则。
 
 ### 通用流程
 
-1. **修改与验证。** 改动前确认约束所属层级和受影响的 DSH 协议/组装 seam；同步更新文档与测试。本地运行 `npm run check`（语法 + manifest/版本/locale/图标检查）和 `npm test`（离线 selftest，使用仓库根 `.test-home/` 隔离目录，不触碰真实 state）。
-2. **版本与发布。** 版本变化时同步 `package.json`、`index.js` 的 `export const version`、README 当前版本/发布说明、`CHANGELOG.md`；`preversion`/`prepublishOnly` 会重跑检查与测试。发布经 tag 触发的 `.github/workflows/publish.yml` 走 npm trusted publishing（OIDC，带 provenance）。
-3. **问题处理。** 现有流程可解释的现象按模块规则处理；无法解释时保留状态文件和面板日志，记录脱敏现象与证据到问题桶，不猜测性改写 state。修复后补 selftest、更新文档，并在原记录写明验证与关闭依据。
+| 主干 / 枝干 | 正常步骤 | 没有例外时的额外成本 | 能否延迟与取舍 |
+| --- | --- | --- | --- |
+| 读取状态 | 定位文件 → 解析兼容格式 → 提供当前状态 | state 刷新检查文件元数据并在读取后复核修订；读入时判版本 | 不能等到写完再发现版本或并发变化；仅主文件缺失才回退旧目录 |
+| 解析与生效 | [解析会话预设 → 计算有效配置 → 应用到 agent](architecture.md#预设解析与生效流程) | 检查选择和作用域签名，徽标记住已确认的选择 | 工具和完整提示词必须赶在宿主取快照前生效；未变的影子不重装，稳定的徽标刷新只读 |
+| 步骤准入 | [组装候选 → 处理注入 → 准入确认](architecture.md#扫描捕获与持久化流程) | 每步维护候选、观察窗口及必要的工具快照 | 等到面板打开会丢失当步事实；生成展示行和计量可以等 |
+| 查看目录与捕获 | 取清单或最近准入步骤 → 生成视图 → 合并缓存写入 | 清单有启动扫描和过期检查；写前测 UTF-8 字节数 | 清单可复用；预算必须写前确认，降级可等超限再做 |
+| 编辑与保存 | 修改草稿 → 归一化 → [提交候选状态](architecture.md#数据归属与边界) → 刷新 | 核对写锁和候选；提交按完整草稿 upsert；展示删除范围时计算子树大小 | 写锁和候选必须在提交时检查；与提交无关的提示按需算 |
+| 修改与验证 | 定位约束与受影响协议 → 同步实现、文档和用例 → `npm run check` → `npm test`；运行时变更还须在 DSH 验证效果与日志 | 检查由维护者承担，运行时重启会中断会话 | 交付前验证；纯文档不需要重启，重启前先确认时机 |
+| 版本与发布 | 同步 `package.json`、`index.js` 的 `version`、README、CHANGELOG → 检查 → `vX.Y.Z` 标签触发 [发布工作流](../.github/workflows/publish.yml) | push/PR 由 [CI](../.github/workflows/ci.yml) 跑检查与测试；`preversion`、`prepublishOnly` 在发布环节再跑一次 | 日常不预改版本；已发布版本不能覆盖，校验必须在发布前完成 |
+| 问题处理 | 对照当前流程 → 定位并复现 → 补用例、修复 → 验证 | 无独立监控任务 | 可等出现现象再查；易失现场不能等到重启后才保留 |
 
 ### 特殊场景
 
-| 触发条件 | 相对通用流程的步骤差异 | 回到主流程与验证 |
-| --- | --- | --- |
-| 旧版本 state（v1–v5）或旧存储目录 | 加载时迁移到 v6：丢弃 v1 会话快照、合并 v2/v3 绑定并排序、v4 推导 `own`、v5 补 `messages`、显式 `parentId` 保留旧根；旧的 `$DSH_HOME/context-presets/` 只读迁移一次并改名为 `*.migrated` | 回到通用流程；用 `selftest.mjs` 的迁移、旧根 id、显式 `parentId`、旧存储目录用例验证 |
-| state 版本高于当前插件或读取/解析失败 | 拒绝加载与写回，只保持只读默认状态；不自动降级覆盖、不写默认值；catalog 版本不匹配按无缓存重扫 | 保留原文件，升级到匹配插件版本或人工修复后回到通用流程；用 `selftest.mjs` 未来版本拒绝写回、坏数据用例验证 |
-| 预设树删除父节点或新增分支 | 删除父预设连同整棵子树；指向被删预设的绑定回落默认预设、会话引用清理；若删除会清空全部预设则拒绝；新增分支带草稿祖先链 | 回到通用流程；用 `selftest.mjs` 预设树同级/分支/整棵子树复制与删除用例验证 |
-| 绑定表超限或存在被更宽行覆盖的行 | 普通编辑超限报错不截断；手写/外来文档加载最多 1000 行便于导出；被上面更宽或相同行覆盖的行标「优先级无效」但仍按行顺序参与匹配 | 回到通用流程；用 `selftest.mjs` 绑定上限、优先级无效、重解析用例验证 |
-| 会话注入捕获发生在 pre-step 等待期间 | 暂存直接写入消息，待 `next()` 决策落定后合并，不被捕获覆盖；未知第三方 pre-step 注入按可开关处理 | 回到通用流程；用 `selftest.mjs` 会话捕获合并与未知注入用例验证 |
-| 捕获落盘预算不足或 catalog 损坏 | 先一档 caps 截断文本，仍超则丢最老会话，最后清空文本；截断副本标「已截断」；损坏 catalog 归一化处理，重启读回标「重启前保存」 | 回到通用流程；用 `selftest.mjs` catalog 坏数据归一化、截止落盘预算用例验证 |
+| 所属流程与触发条件 | 增删或替换的步骤 → 回归点 / 停止条件 | 平时多付什么；能否等 | 验证入口（`selftest.mjs`） |
+| --- | --- | --- | --- |
+| 读取：旧格式或旧目录 | 增加[迁移](modules/capture-and-state.md#state-与-catalog) → 回到当前格式读取；旧源有变化则保留 | 只作正常版本和缺失判断；转换等命中旧数据，清理等新文件写成 | `STATE MIGRATION`、`LEGACY STORAGE MIGRATION` |
+| 读取：state 损坏或版本过高 | 停止写入，保留上次可用状态或只读默认值 → 文件修复或版本匹配后再读取（文件删除后解除未来版本保护） | 正常解析和版本检查；不能等覆盖后再保护 | `CORRUPT STATE GUARD`、`STATE VERSION GUARD`、`FUTURE VERSION DELETE RECOVERY` |
+| 解析：手动固定、派生会话或宿主切换 | [替换选择来源](modules/presets-and-bindings.md#会话与徽标)或刷新作用域 → 回到应用配置 | 平时检查模式与事件类型；继承等创建，切换不能晚于第一步 | `FRESH SUBAGENT INHERITANCE`、`DIRECT MANUAL MODEL SWITCH` |
+| 生效：影子注册失败 | 保留成功项 → 下次应用只补失败项；同层已注册不重试 | 正常只查签名与待补标记；出错才记录，不能等到丢失条目标识 | `CONTEXT SHADOW FAILURE + RETRY` |
+| 徽标：切换或同步失败 | 手动保留菜单，自动同步[限次恢复](modules/presets-and-bindings.md#会话与徽标) → 写成功后恢复只读刷新 | 平时记录请求状态；报错后才补读或重试，不增加轮询 | `CHIP WRITE FEEDBACK + SYNC RETRY` |
+| 准入：等待决策时有直接写入，或步骤未准入 | 增加暂存 → 准入时合并；拒绝、取消或结束则丢弃候选，不覆盖上一步 | 等待前需标记观察窗口；只在有消息时合并，事后无法补回顺序 | `DIRECT INJECTION DURING PRE-STEP`、`REJECTED STEP CAPTURE` |
+| 编辑：新增分支或删除父节点 | 复制当前草稿为独立预设或清理子树 → 同次提交 | 平时只有展示计数；分支复制等操作发生，但不能晚于提交 | `BRANCH WITH DRAFT`、`PROFILE DELETE SUBTREE` |
+| 编辑：绑定遮蔽或非法行 | 遮蔽只加提示 → 继续编辑；非法行归一化或跳过 → 不中断整表 | 仅绑定页需要遮蔽检查，可由当前表重算；归一化在提交时做 | `TOLERANT BINDING WRITE`、客户端绑定交互 |
+| 保存：写锁忙、权限或 I/O 失败 | 拒绝写入，不降级成无锁写；已退出进程留下的锁自动回收；会话挂接可用只读配置继续 → 后续操作重新取状态 | 正常写入校验锁归属；故障后才回退，不能牺牲写前保护 | `LOCK BUSY ATTACH`、`WRITE ROLLBACK + LOCK` |
+| 缓存：损坏 | [按无缓存重扫](modules/capture-and-state.md#state-与-catalog)；写缓存完整保存全部已生成会话，不裁剪正文 | 读到坏数据才回退；写前不再截断 | `CATALOG OK`、`CATALOG NORMALIZE` |
 
-### 问题桶与复核
+### 未知场景
 
-问题桶记录通用流程和特殊场景以外的未知场景，以及证据不足待裁决的事项。本机问题桶为 `.local/issues.md`，不纳入 Git。
-
-1. 合并同类记录，写明首次/最近日期、可确认次数、影响、脱敏证据、状态、下次复核日期和结论；无法确认次数时标注未知，同一事件不重复累计。
-2. 每次可写的维护任务开始前按 `AGENTS.md` 检查复核日期；距上次满 7 天后的首次维护复核全部开放项，同类复发或明显影响可用性时提前复核。只读任务只报告发现，不改记录；复核不扩大操作授权。
-3. 每条开放项逐条回答下方两问并写入取舍依据；可复现的通用缺陷修正通用流程，有明确触发条件的补特殊场景并加回归测试，证据不足的保留观察并写明下次要核实什么，已解决或不再适用的写明关闭依据。
-4. 更新后记录复核日期与结论；未复核条目不得标为已处理。没有后台定时任务。
-
-### 两问评估
-
-维护每条通用流程、特殊场景和问题桶条目时，都问同样两个问题：
-
-1. 如果这次没有发生例外，普通用户为那个例外多付了什么？
-2. 这项工作等到出现迹象再做，还来得及吗？
-
-答不清多付的成本和时效取舍时，不增加步骤或分支，先保留观察或记入问题桶。
+先保留必要现场，在 DSH 现有日志中按 `[context-presets]`、操作阶段和相关 id 串起触发顺序，对照相应枝干定位最后成功步骤。不能复现时补最小的[脱敏诊断](code/implementation.md#运行时日志)，不要猜测性改写 state。只在异常发生时采集技术上下文，不记录会话正文、捕获、凭据或私有配置，不增设日志文件、轮转或后台任务。复现后以用例固化触发条件，再决定是否需要特殊步骤。
 
 ## 仓库结构
 
-| 路径 | 内容 |
-| --- | --- |
-| `index.js` | Host 半部：RPC、状态读写、预设解析、组装过滤、会话捕获与扫描 |
-| `client.js` | Client 半部：左侧栏目录面板、预设树/绑定表 UI、会话上下文页与徽标 |
-| `scripts/check-manifest.mjs`、`selftest.mjs` | 发布检查与离线自测套件 |
-| `locale/`、`icon.svg`、`icon-180.png`、`cordis.patch.yml` | 插件元数据、图标与 bundle patch |
-| `docs/` | 当前状态与知识文档，入口见 [docs/README.md](README.md) |
-| `temp/`、`AGENTS.md`、`.local/` | 不入 Git 的临时资料、本机维护与问题桶 |
+Host `index.js`、Client `client.js`、离线自测 `selftest.mjs`、清单检查 `scripts/check-manifest.mjs`；`cordis.patch.yml`、`locale/`、`icon.svg`、`icon-180.png` 是 bundle 资源。具体入口见[源码地图](code/implementation.md#源码地图)。

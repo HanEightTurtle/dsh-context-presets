@@ -1,31 +1,28 @@
 # 捕获、状态与 RPC
 
-## 职责
-
-本模块维护 state/catalog 数据格式与迁移、落盘预算与并发、Host RPC 协议、安装/发布元数据；预设/绑定语义见 [预设与绑定](presets-and-bindings.md)，条目与注入语义见 [条目与注入](entries-and-injections.md)。
-
 ## state 与 catalog
 
-- `$DSH_HOME/storages/context-presets/state.json`：profiles / bindings / 会话覆盖（会话只存 profile id + mode/provider/model/workspace/at，不复制预设正文）；v6 为当前格式，v1–v5 加载时迁移（v1 丢弃整份快照，v2/v3 合并旧绑定并按“两项都填在前、只填一项在后”排序，v4 推导 `own`，v5 补 `messages` 排除通道，v1–v3 旧根即使 id 形如 `codex-2` 也保持为根）。
-- `$DSH_HOME/storages/context-presets/catalog.json`：上次真正被面板看过的捕获 + 全局清单（格式 v1，保留最近 4 个会话；从盘读回的捕获标「重启前保存」）；2 空格缩进 + 结尾换行。
-- 旧 `$DSH_HOME/context-presets/` 只在升级时读取一次；读到后写入新位置并改名 `*.migrated`（不删除）。
-- 原子写 + `.bak`；写入前加文件锁并重新读盘，web 与桌面端共享同一份时不会互相覆盖；mutate 在独立候选状态上执行，写盘成功后替换内存并 bump revision，失败保留原内存/磁盘状态；锁竞争、锁权限和锁 IO 错误都拒绝写入（不降级为无锁写盘），锁文件不按年龄自动抢占（慢写入者可能超过任意阈值，多个抢锁者也存在删除新锁的竞态；崩溃遗留锁需确认无 DSH 实例写入后手动移除），释放时校验本次写入的 owner token；每次读取 stat 以看到另一实例改动；state 解析失败保持只读、不自动迁移或写回默认值；state 版本高于当前插件拒绝加载与写回。会话 attach/pin 的持久化失败不阻止安装 pre-step/session 监听和用只读有效预设继续过滤/应用（例如锁暂时忙时的继承子会话按父级只读预设运行）。
-- 捕获按需生成：瀑布只暂存候选对象（不测量、不序列化、不写盘），PTC 会话优先通过宿主 `selectBaseRoot(scope).declaredBy`/`bindings(scope, toolStep)` 读取当步固定 bindings，保存名称与工具定义快照（无该接口时退回 `visibleServiceToolNames`/layer 定义）；宿主进入 `agent/pre-step` 准入后的 `step/start` 才确认候选，拒绝/取消/空决策/组装失败/`turn/end` 或 agent 释放时丢弃候选与步骤消息缓冲并保留上次准入捕获；没有对应候选的 pre-step 不会把消息混入旧捕获，并从 `step/start` 到 `step/end`/`turn/end` 抑制该步骤的会话事件观察；面板请求时才生成行并读取宿主实测计数（上下文/窗口字节来自 `sessionProjections.getProjections` 与 `tokenMeter.contextPressure`）；异步生成期间若已完成更新的已准入步骤则丢弃旧结果并改为生成当前步骤，绝不把旧捕获写回 `built`/catalog；只有打开过面板的捕获才落盘，写入经 debounce（`DSH_CONTEXT_PRESETS_PERSIST_MS`，默认 5000ms）；超过 900k 字节先一档 caps 截断行文本，仍超则丢最老会话，最后清空文本；截断副本标「已截断」。
-- 全局清单：启动 1.5s 后自动构建一次；面板请求时若清单超过 30s 重扫，也可手动“重新扫描”；扫描只占全局槽，不覆盖会话捕获；全局清单优先保留真实技能、忽略禁用技能影子，但会话捕获仍可能看到影子。
+两份文件位于 `$DSH_HOME/storages/context-presets/`。各自的写入保障、可见内容与数据归属见[架构级说明](../architecture.md#数据归属与边界)。只有持久化文档带存储格式版本，RPC snapshot 和单次捕获不单独编号。
+
+- `state.json` v6：`profiles`、`bindings`、`sessions`。会话记录 `profile`、`mode`、`provider`、`model`、`workspace`、`at` 等。分支是独立副本，保存完整通道配置；`parentId` 只表达树形层级。加载时以映射 key 为权威强制 `profile.id`；profile/session 映射使用安全映射，任意字符串 id（含 `auto` 和原型方法名）都可保存；label 不截断；成环的 `parentId` 边断开为根并记录告警。读取前后复核同一文件修订（路径、dev/ino、大小、mtime/ctime），并发替换时丢弃旧读取结果，不覆盖已提交状态；`state.json` 被删除后清除新的版本只读标记。
+- 迁移：v1 丢弃会话预设快照，v2/v3 合并旧绑定并按现行顺序排列，v1–v3 的根不因 id 前缀被重挂；v4 由 id 约定补缺失的 `parentId`；v5 补 `messages`。未来版本和损坏文件的处理见[读取例外](../project.md#特殊场景)。
+- `catalog.json` v1：`global` 和 `sessions`，完整保存当前进程已生成的全部会话捕获。两空格缩进，末尾换行；从盘读回标「重启前保存」。兼容的残缺条目归一化，格式损坏或版本不匹配视为无缓存。读取共享同一 in-flight Promise，完成前不标记 loaded；读取期间若新扫描已发布，旧磁盘内容不会覆盖新捕获。`sourcesReady` 建立前捕获按无预设来源归因，避免把宿主条目误标为当前 Agent 预设。
+- 写缓存默认防抖 5000 ms（`DSH_CONTEXT_PRESETS_PERSIST_MS`，调用时读取）。写入完整捕获，不限制大小、不截短正文、不按会话数量裁剪；顶层 `truncated` 恒为 `false`。写失败路径清理 `.tmp-*` 临时文件并告警。`rescan` 共享同一扫描 Promise，并发调用等待本次结果而不是返回旧清单。
+- 旧目录 `$DSH_HOME/context-presets/`：仅主文件不存在才尝试读取对应旧文件。确实从旧文件迁入、成功写成新副本且复核旧源未变（元数据与加载时文本一致），才将旧源改名为 `*.migrated`。主文件已存在时不清理并存的旧副本。
+
+## 捕获细节
+
+- [候选与准入](../architecture.md#扫描捕获与持久化流程)之间没有对应候选的步骤不更新旧捕获；抑制该步骤从 `step/start` 到 `step/end`、`turn/end` 或下一次成功准入。
+- PTC 先取宿主 `selectBaseRoot(scope).declaredBy` / `bindings(scope, toolStep)` 的名称与定义快照；不可用时回退 `visibleServiceToolNames` / layer。会话计量使用 `sessionProjections.getProjections` 与 `tokenMeter.contextPressure`。捕获按会话保留候选/已准入步骤，不设 LRU 会话数上限。
+- 会话 attach/pin 写入失败不阻止安装监听；有可用配置时继续只读应用。待继承子会话后续仅在仍未固定时重试，不覆盖其他实例已写入的手动选择。
 
 ## Host RPC 与权限
 
-- RPC 前缀 `/context-presets-rpc`；只走 Host 公开的 `connection.rpc.handle` 通道，由宿主统一鉴权、解析 envelope 和挂载 WebServer 路由；handler 只接受 owner peer，其他 principal 返回 `context-presets/forbidden`；没有该入口时禁用面板并告警；`connection`/`webServer` 不进入 Host 顶层 inject，只在 `ctx.inject(['connection', 'webServer'])` 中注册，避免 connection 先于 webServer 就绪时路由注册失败。
-- 方法：`state` 纯读（可带 selection 预览，可带 `knownRev` 返回仅含 `rev` 的 `unchanged` 小包；snapshot 带 `bindingsRev` 绑定表基线摘要），先完成工作区解析，再获取与捕获版本配对的捕获（若延迟期间已准入更新步骤则重建/返回新捕获），最后同步读取同一份 state 并计算 revision、默认预设与绑定解析，避免 await 期间其他写入使旧 state/旧捕获配新 revision；`sync-selection` 按工作区/模型重新解析并改写当前会话预设 id；`apply` 一次写入多个预设草稿与绑定表（一次锁 + 一次落盘），绑定变化后在同一候选状态内立即重解析自动会话，并在响应里返回本次接受的 `bindingsAcceptedRev`；带绑定的提交必须携带 `bindingsBaseRev`，与当前表摘要不一致时整次拒绝，避免多面板整表覆盖；`apply`/`save-profile` 严格校验提交的预设数量与文本上限并在合并分支前后校验最终通道上限，超限整体拒绝（加载旧数据仍由 `normalizeProfile` 容错归一化）。
-- 浏览器只通过 RPC 读写 state/catalog；导入导出在客户端完成 JSON 序列化/解析，由 `apply` 统一落盘。
-
-## 安装、版本与发布
-
-- 版本：`package.json` 的 `version` 与 `index.js` 的 `export const version` 一致；`check-manifest` 校验版本、exports/files 目标、bundle patch、`@deepseek-ai/*` 仅 peer、locale 对齐与 `t()` 键、SVG/PNG 图标、可选 `screenshots.json`、文档 detail 路径。
-- 安装：`dsh plugin --profile web add file:<本目录>` 或按版本 `dsh plugin --profile web add dsh-context-presets@<version>`；也可在 Plugins 页选择本地目录，或覆盖 profile 下包文件后重启。插件通过 profile 的 `link:` 依赖加载时改完需重启 DSH。
-- 发布：`npm run check`/`npm test` → 版本与文档同步 → 推送 `main` → tag `vX.Y.Z` 触发 `.github/workflows/publish.yml`（校验 tag 与版本一致、版本未发布，npm trusted publishing OIDC + provenance）；`preversion`/`prepublishOnly` 重跑检查。
+- `/context-presets-rpc` 经宿主 `connection.rpc.handle` 路由，遵守[项目权限边界](../project.md#数据与安全)。非 owner 返回 `context-presets/forbidden`；缺少路由时禁用面板并告警。
+- `state` 不写会话选择，允许携带 `selection` 预览，无预览且 `knownRev` 命中可返回 `unchanged` 小包。`view: 'chip'` 不取捕获；完整快照带预设和绑定表。`rescan` 手动刷新清单；`entry-text` 取条目正文与来源。
+- `sync-selection` 同步自动会话的模型选择；`set-session` 显式选择预设或恢复自动（`profile: null` 或空串表示自动）。锁忙、锁权限、锁 I/O、主写失败分别返回 `context-presets/lock-busy`、`lock-permission`、`lock-io`、`write-io`（均带 `context-presets/` 前缀）。展示与恢复见[会话与徽标](presets-and-bindings.md#会话与徽标)。
+- `apply` 批量提交预设草稿与绑定表并重解析自动会话，均在同一候选中完成。`apply` 按 id upsert 每个提交的预设（旧客户端的 `createIds`/`updateIds`/`updateBases`/`bindingsBaseRev` 字段被忽略，不再整次拒绝），绑定表按最新提交生效。`apply`/`save-profile` 不再设数量、文本或 label 上限，profile id 接受任意非空字符串（含被占用的 `auto` 语义由 `profile: null` 区分）；`set-session`/`sync-selection`/`inherit-session` 的 session id 也只要求非空，并接受任意键名。绑定写入容错归一化：跳过非对象/空行/未知 profile，超长 workspace/model 原样保留，重复 workspace+model 保留，重复/非法/原型样式 id 自动补唯一 id。`inherit-session` 只在子会话尚无记录时复制父级，不覆盖已有选择。导入导出在 Client 处理 JSON，提交走 `apply`。
 
 ## 验证
 
-- `selftest.mjs` 覆盖 state 纯读与 `sync-selection`、`knownRev` unchanged、`apply` 批量写入与 `bindingsBaseRev` 冲突拒绝、超限严格拒绝、写盘失败回滚、锁占用/权限失败拒绝与锁归属、多实例共享 state、坏数据归一化、v3/v4/v5→v6 迁移、未来版本拒绝写回、旧存储目录迁移、catalog 预算与 on-demand 捕获、候选/准入捕获与 reject 丢弃、owner-only RPC、client smoke。
-- `scripts/check-manifest.mjs` 覆盖版本/元数据/图标/locale；修改格式或发布流程时同步本文、[README.md](../../README.md) 与测试。
+`selftest.mjs` 的 `STATE SNAPSHOT RACE`、`CAPTURE REVISION RACE`、`MATERIALIZE RACE`、`RESCAN SHARED PROMISE`、`CONCURRENT CATALOG LOAD`、`UNSCANNED SOURCE ATTRIBUTION`、`CATALOG TEMP CLEANUP + TRUNCATION FLAG` 验证异步读取、扫描共享与缓存落盘；`MULTI INSTANCE` 验证 state 跨进程写入语义，不能据此推断 catalog 也合并。`TOLERANT BINDING WRITE`、`APPLY UPSERT OK`、`PROTOTYPE KEY SUPPORT OK`、`LONG LABEL + SESSION ID OK`、`APPLY PARENT ORDER + CYCLE`、`INHERIT SESSION NO OVERWRITE`、`STATE FREE KEYS + IDENTITY OK`、`STATE CYCLE LOAD GUARD`、`REFRESH STAMP INODE/CTIME OK`、`REFRESH COMMIT RACE`、`FUTURE VERSION DELETE RECOVERY` 覆盖本轮状态与 RPC 写入契约。其他场景见[流程与日志排查](../project.md#流程与日志排查)。

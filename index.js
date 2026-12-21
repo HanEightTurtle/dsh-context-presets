@@ -12,7 +12,6 @@
 // when a client asks for the panel. A step nobody looks at therefore costs no
 // schema stringify, no per-character scan and no disk write.
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 
@@ -27,28 +26,13 @@ const RPC_PATH = '/context-presets-rpc'
 // so they are the only two that carry a format version.
 const STATE_VERSION = 6
 const CATALOG_VERSION = 1
-const MAX_TEXT = 200000
-const MAX_DESCRIPTION = 4000
-const MAX_NAMES = 200
-const MAX_REPLACE = 200
-const MAX_PROFILES = 100
-// v3 kept up to MAX_BINDINGS workspace rows and MAX_BINDINGS model rows in two
-// arrays, so the merged table must accept their sum instead of silently
-// dropping the second array during migration.
-const MAX_BINDINGS = 400
-// A hard safety cap for reading a hand-edited or foreign document. It is not a
-// user-facing limit: a normal edit above MAX_BINDINGS is rejected explicitly.
-const MAX_BINDINGS_LOAD = 1000
-const MAX_WORKSPACE_PATH = 2000
-const MAX_SESSION_ENTRIES = 60
-const MAX_SESSION_ID = 200
-const MAX_STAGED = 8
-const MAX_CAPTURE_BYTES = 900000
-const PERSIST_SESSIONS = 4
 // How long the catalog write is debounced after a capture is materialized.
 // Only a materialized (opened panel) capture is ever written, so this bounds
 // disk traffic to roughly one write per visible polling window.
-const PERSIST_DEBOUNCE_MS = Number(process.env.DSH_CONTEXT_PRESETS_PERSIST_MS) || 5000
+const persistDebounceMs = () => {
+  const configured = Number(process.env.DSH_CONTEXT_PRESETS_PERSIST_MS)
+  return Number.isFinite(configured) && configured >= 0 ? configured : 5000
+}
 const SKILLS_TTL_MS = 30000
 // Global inventory staleness: the panel may be opened long after startup, and
 // live agents/tools/skills change. Refresh on demand instead of trusting a
@@ -63,6 +47,105 @@ const SHADOW_MARK = '__contextPresetsShadow'
 const SHADOW_SOURCE = Symbol('contextPresetsShadowSource')
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+const hasOwn = (object, key) => object !== null
+  && (typeof object === 'object' || typeof object === 'function')
+  && Object.prototype.hasOwnProperty.call(object, key)
+// Profile and session maps use null-prototype objects, so every id can be a
+// plain key; lookups only ever consult own properties.
+const safeMap = () => Object.create(null)
+const ownProfile = (profiles, id) => typeof id === 'string'
+  && hasOwn(profiles, id) && isObject(profiles[id])
+  ? profiles[id]
+  : null
+const ownSession = (sessions, id) => typeof id === 'string'
+  && hasOwn(sessions, id) && isObject(sessions[id])
+  ? sessions[id]
+  : null
+const cloneState = (state) => {
+  const copy = JSON.parse(JSON.stringify(state))
+  copy.profiles = Object.assign(safeMap(), copy.profiles)
+  copy.sessions = Object.assign(safeMap(), copy.sessions)
+  return copy
+}
+function sessionIdOf(value, label = 'session id') {
+  if (typeof value !== 'string' || value.length === 0) throw new Error(label + ' is required')
+  return value
+}
+const isUsableSessionId = (value) => typeof value === 'string'
+  && value.length > 0
+
+// Runtime warnings are the breadcrumb for a scenario that falls outside the
+// documented flows. Keep them to identifiers plus truncated error details:
+// never conversation text, captures, credentials or profile settings.
+const LOG_VALUE_MAX = 120
+const LOG_ERROR_MAX = 320
+const LOG_LINE_MAX = 700
+
+function logValue(value, limit = LOG_VALUE_MAX) {
+  if (value === null || value === undefined) return ''
+  const text = String(value).replace(/\s+/g, ' ').trim()
+  return text.length > limit ? text.slice(0, limit) + '…' : text
+}
+
+function logErrorDetails(error) {
+  if (error === null || error === undefined) return ''
+  if (typeof error !== 'object') return logValue(error, LOG_ERROR_MAX)
+  const parts = []
+  if (typeof error.code === 'string' && error.code.length > 0) parts.push('code=' + logValue(error.code, 80))
+  if (typeof error.message === 'string' && error.message.length > 0) parts.push('message=' + logValue(error.message, LOG_ERROR_MAX))
+  if (typeof error.path === 'string' && error.path.length > 0) parts.push('path=' + logValue(error.path, 160))
+  if (typeof error.stack === 'string' && error.stack.length > 0) {
+    const frames = error.stack.split('\n').slice(1, 3).map((line) => line.trim()).filter((line) => line.length > 0).join(' | ')
+    if (frames.length > 0) parts.push('stack=' + logValue(frames, LOG_ERROR_MAX))
+  }
+  if (parts.length === 0) parts.push('message=' + logValue(String(error), LOG_ERROR_MAX))
+  return parts.join(' ')
+}
+
+function logErrorSummary(error) {
+  if (error === null || error === undefined) return ''
+  if (typeof error !== 'object') return 'type=' + typeof error
+  const parts = []
+  if (typeof error.code === 'string' && error.code.length > 0) parts.push('code=' + logValue(error.code, 80))
+  if (typeof error.name === 'string' && error.name.length > 0) parts.push('name=' + logValue(error.name, 80))
+  if (typeof error.message === 'string') parts.push('messageLength=' + error.message.length)
+  if (parts.length === 0) parts.push('type=object')
+  return parts.join(' ')
+}
+
+function logFailure(scene, context, error, options) {
+  const fields = []
+  if (isObject(context)) {
+    for (const [key, value] of Object.entries(context)) {
+      if (value === null || value === undefined || value === '') continue
+      const rendered = logValue(value)
+      if (rendered.length > 0) fields.push(key + '=' + rendered)
+    }
+  }
+  let line = '[context-presets] ' + logValue(scene, 160)
+  if (fields.length > 0) line += ' (' + fields.join(' ') + ')'
+  if (error !== undefined) {
+    // Host service errors may quote provider names or prompt text; callers that
+    // forward an error from the host pass { redact: true } so only its stable
+    // code/type and length reach the log, never the raw message or stack.
+    const detail = options && options.redact === true ? logErrorSummary(error) : logErrorDetails(error)
+    if (detail.length > 0) line += ': ' + detail
+  }
+  if (line.length > LOG_LINE_MAX) line = line.slice(0, LOG_LINE_MAX) + '…'
+  console.warn(line)
+}
+
+function sessionLogContext(sessionId, profile, selection, presetId) {
+  const context = {}
+  if (typeof sessionId === 'string' && sessionId.length > 0) context.session = sessionId
+  if (isObject(profile) && typeof profile.id === 'string' && profile.id.length > 0) context.profile = profile.id
+  if (typeof presetId === 'string' && presetId.length > 0) context.preset = presetId
+  if (isObject(selection)) {
+    if (typeof selection.model === 'string' && selection.model.length > 0) context.model = selection.model
+    if (typeof selection.provider === 'string' && selection.provider.length > 0) context.provider = selection.provider
+  }
+  return context
+}
 
 /** Read an optional service through ctx.get() so Cordis inject rules are respected. */
 function optionalService(ctx, name) {
@@ -429,6 +512,21 @@ function promptVariablesFor(ctx, agent) {
  * host preset uses a complete prompt section (which the host restores after
  * the waterfall and therefore cannot be changed there).
  */
+const joinPromptParts = (...parts) => parts
+  .filter((part) => typeof part === 'string' && part.length > 0)
+  .join('\n\n')
+
+function wantsCompleteShadow(profile) {
+  if (!isObject(profile)) return false
+  const channel = isObject(profile.sections) ? profile.sections : null
+  const prompt = isObject(profile.prompt) ? profile.prompt : null
+  if (channel !== null && ((channel.mode === 'except' && Array.isArray(channel.names) && channel.names.length > 0)
+    || (isObject(channel.replace) && Object.keys(channel.replace).length > 0))) return true
+  if (prompt !== null && ((typeof prompt.prefix === 'string' && prompt.prefix.trim().length > 0)
+    || (typeof prompt.suffix === 'string' && prompt.suffix.trim().length > 0))) return true
+  return false
+}
+
 function completeShadowPlan(ctx, agent, profile) {
   const sections = effectivePromptSections(ctx && ctx.systemPrompt ? ctx.systemPrompt : null, agent)
   if (sections.size === 0) return []
@@ -439,8 +537,10 @@ function completeShadowPlan(ctx, agent, profile) {
   if (completeDefinitions.length === 0) return []
   const channel = isObject(profile.sections) ? profile.sections : emptyChannel()
   const rawPrefix = isObject(profile.prompt) && typeof profile.prompt.prefix === 'string' ? profile.prompt.prefix.trim() : ''
+  const rawSuffix = isObject(profile.prompt) && typeof profile.prompt.suffix === 'string' ? profile.prompt.suffix.trim() : ''
   const variables = promptVariablesFor(ctx, agent)
   const prefix = rawPrefix.length > 0 ? interpolate(rawPrefix, variables) : null
+  const suffix = rawSuffix.length > 0 ? interpolate(rawSuffix, variables) : null
   const replacements = isObject(channel.replace) ? channel.replace : {}
   const context = { scope: agent, agent, session: agent && agent.session, modelSelection: usableSelection(readSelection(agent)) || undefined }
   const plan = []
@@ -448,8 +548,11 @@ function completeShadowPlan(ctx, agent, profile) {
     const name = definition.name
     const allowed = channelAllows(channel, name)
     const replacement = Object.prototype.hasOwnProperty.call(replacements, name) ? replacements[name] : undefined
-    const personaText = name === 'deployment:persona-prefix' && prefix !== null ? prefix : null
-    if (allowed && typeof replacement !== 'string' && personaText === null) continue
+    const isPersonaDefinition = name === 'deployment:persona-prefix' || name === 'deployment:persona-suffix'
+    const personaCombined = joinPromptParts(prefix, suffix)
+    const personaText = isPersonaDefinition && personaCombined.length > 0 ? personaCombined : null
+    const wrappedPersona = !isPersonaDefinition && (prefix !== null || suffix !== null)
+    if (allowed && typeof replacement !== 'string' && personaText === null && !wrappedPersona) continue
     const shadow = { ...definition, [SHADOW_MARK]: true }
     let original = ''
     if (typeof definition.text === 'string') original = definition.text
@@ -464,12 +567,21 @@ function completeShadowPlan(ctx, agent, profile) {
       shadow.text = personaText
       shadow.interpolate = false
       shadow.complete = allowed ? definition.complete === true : false
-    } else if (allowed && typeof replacement === 'string') {
+    } else if (!allowed) {
+      // Release the complete role but keep the source text so the waterfall
+      // can withdraw it while the capture still shows the original text.
+      shadow.complete = false
+    } else if (wrappedPersona) {
+      // A complete prompt is restored as the whole prompt, so a non-persona
+      // complete definition still has to carry the profile's persona
+      // prefix/suffix instead of dropping them.
+      const base = typeof replacement === 'string' ? interpolate(replacement, variables) : original
+      shadow.text = joinPromptParts(prefix, base, suffix)
+      shadow.interpolate = false
+    } else if (typeof replacement === 'string') {
       shadow.text = interpolate(replacement, variables)
       shadow.interpolate = false
     } else {
-      // Release the complete role but keep the source text so the waterfall
-      // can withdraw it while the capture still shows the original text.
       shadow.complete = false
     }
     plan.push(shadow)
@@ -496,8 +608,7 @@ function admittedToolNames(context) {
 }
 
 const clampText = (value) => {
-  const text = typeof value === 'string' ? value : ''
-  return text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text
+  return typeof value === 'string' ? value : ''
 }
 
 /**
@@ -509,7 +620,7 @@ const clampText = (value) => {
 function normalizeWorkspacePath(value) {
   if (typeof value !== 'string') return ''
   let path = value.trim()
-  if (path.length === 0 || path.length > MAX_WORKSPACE_PATH) return ''
+  if (path.length === 0) return ''
   const unc = path.startsWith('//') || path.startsWith('\\\\')
   path = path.replace(/\\/g, '/')
   if (!unc) path = path.replace(/\/{2,}/g, '/')
@@ -729,13 +840,10 @@ const HOST_MESSAGE_KINDS = [
   'cordis-host-runner', 'webhook',
 ]
 
-// Messages whose producer appends them directly to the session (or that the
-// loop rebuilds from the assembly) cannot be removed from a pre-step decision.
-// Everything else present in the decision — including host-plane notices,
-// queued context and unknown third-party pre-step injections — is toggleable.
-const IMMUTABLE_MESSAGE_KINDS = new Set([
-  'runtime-context', 'tool-registry', 'compact-checkpoint', 'system-prompt',
-])
+// Every captured injection kind is presented as toggleable. Direct session
+// appends still cannot be retracted from history, but their future pre-step
+// copies and every other decision injection can be filtered.
+const IMMUTABLE_MESSAGE_KINDS = new Set()
 const NON_INJECTION_MESSAGE_KINDS = new Set([
   'user', 'assistant', 'model', 'tool', 'retry', 'system-prompt',
 ])
@@ -844,7 +952,7 @@ function messageRows(decision, step, owner, channel) {
 
 // ---------------------------------------------------------------- data model
 function emptyChannel() {
-  return { mode: 'all', names: [], replace: {} }
+  return { mode: 'all', names: [], replace: safeMap() }
 }
 
 function emptyProfile(id, label) {
@@ -871,23 +979,18 @@ function normalizeChannel(raw) {
   if (Array.isArray(raw.names)) {
     const names = []
     for (const name of raw.names) {
-      if (names.length >= MAX_NAMES) break
       if (typeof name !== 'string') continue
       const trimmed = name.trim()
       if (trimmed.length === 0 || names.indexOf(trimmed) >= 0) continue
-      if (trimmed.length > 200) continue
       names.push(trimmed)
     }
     channel.names = names
   }
   if (isObject(raw.replace)) {
-    let count = 0
     for (const [key, value] of Object.entries(raw.replace)) {
-      if (count >= MAX_REPLACE) break
-      if (typeof key !== 'string' || key.trim().length === 0 || key.length > 200) continue
+      if (typeof key !== 'string' || key.trim().length === 0) continue
       if (typeof value !== 'string') continue
       channel.replace[key.trim()] = clampText(value)
-      count += 1
     }
   }
   // An empty exclusion list excludes nothing, so it is just "all".
@@ -897,10 +1000,17 @@ function normalizeChannel(raw) {
 }
 
 function normalizeProfile(raw, fallbackId) {
-  const id = isObject(raw) && typeof raw.id === 'string' && raw.id.trim().length > 0 ? raw.id.trim() : fallbackId
-  const profile = emptyProfile(id, isObject(raw) && typeof raw.label === 'string' ? raw.label.trim() : id)
+  // The caller owns the identity: a persisted profile map key or a validated
+  // RPC id must win over whatever `raw.id` says, otherwise a mismatched field
+  // makes snapshot() look the profile up under an id that does not exist.
+  const rawId = isObject(raw) && typeof raw.id === 'string' && raw.id.trim().length > 0 ? raw.id.trim() : fallbackId
+  const id = typeof fallbackId === 'string' && fallbackId.trim().length > 0 ? fallbackId.trim() : rawId
+  const label = isObject(raw) && typeof raw.label === 'string'
+    ? raw.label.trim()
+    : id
+  const profile = emptyProfile(id, label)
   if (!isObject(raw)) return profile
-  if (typeof raw.description === 'string') profile.description = raw.description.slice(0, MAX_DESCRIPTION)
+  if (typeof raw.description === 'string') profile.description = raw.description
   profile.sections = normalizeChannel(raw.sections)
   profile.contexts = normalizeChannel(raw.contexts)
   profile.skills = normalizeChannel(raw.skills)
@@ -910,95 +1020,24 @@ function normalizeProfile(raw, fallbackId) {
     if (typeof raw.prompt.prefix === 'string') profile.prompt.prefix = clampText(raw.prompt.prefix)
     if (typeof raw.prompt.suffix === 'string') profile.prompt.suffix = clampText(raw.prompt.suffix)
   }
-  const own = normalizeOwn(raw.own)
-  if (own !== null) profile.own = own
   // v5+ records the tree edge explicitly so a legacy root whose id merely looks
   // like "codex-2" cannot be mistaken for a branch of "codex" on a later load.
   if (Object.prototype.hasOwnProperty.call(raw, 'parentId')) {
     const parentId = typeof raw.parentId === 'string' ? raw.parentId.trim() : ''
-    profile.parentId = parentId.length > 0 && parentId !== id && parentId.length <= 200 ? parentId : null
+    profile.parentId = parentId.length > 0 && parentId !== id ? parentId : null
   }
   return profile
 }
 
 /**
- * Strict validation for user-submitted profiles (RPC apply / save-profile).
- * Loading persisted or foreign documents stays tolerant through normalizeProfile;
- * an interactive submission must never be silently truncated into a weaker
- * preset (for example dropping the 201st disabled tool).
+ * Structural check for user-submitted profiles. Values stay tolerant and are
+ * normalized without dropping entries or truncating text.
  */
 function validateSubmittedProfile(raw) {
   if (!isObject(raw)) throw new Error('profile is required')
-  if (raw.label !== undefined && typeof raw.label !== 'string') throw new Error('profile label must be a string')
-  if (raw.description !== undefined) {
-    if (typeof raw.description !== 'string') throw new Error('profile description must be a string')
-    if (raw.description.length > MAX_DESCRIPTION) throw new Error('profile description exceeds max length (max ' + MAX_DESCRIPTION + ' characters)')
-  }
-  if (raw.prompt !== undefined) {
-    if (!isObject(raw.prompt)) throw new Error('profile prompt must be an object')
-    for (const field of ['prefix', 'suffix']) {
-      const value = raw.prompt[field]
-      if (value === undefined) continue
-      if (typeof value !== 'string') throw new Error('profile prompt.' + field + ' must be a string')
-      if (value.length > MAX_TEXT) throw new Error('profile prompt.' + field + ' exceeds max text length (max ' + MAX_TEXT + ' characters)')
-    }
-  }
-  const validateNames = (names, label) => {
-    if (names === undefined) return
-    if (!Array.isArray(names)) throw new Error(label + ' names must be an array')
-    if (names.length > MAX_NAMES) throw new Error('too many ' + label + ' entries (max ' + MAX_NAMES + ')')
-    for (const name of names) {
-      if (typeof name !== 'string') throw new Error(label + ' entry names must be strings')
-      const trimmed = name.trim()
-      if (trimmed.length === 0 || trimmed.length > 200) throw new Error(label + ' entry name must be 1-200 characters')
-    }
-  }
   for (const channel of PROFILE_CHANNELS) {
-    const rawChannel = raw[channel]
-    if (rawChannel === undefined) continue
-    if (!isObject(rawChannel)) throw new Error('profile ' + channel + ' must be an object')
-    validateNames(rawChannel.names, channel)
-    if (rawChannel.replace !== undefined) {
-      if (!isObject(rawChannel.replace)) throw new Error('profile ' + channel + '.replace must be an object')
-      const entries = Object.entries(rawChannel.replace)
-      if (entries.length > MAX_REPLACE) throw new Error('too many ' + channel + ' replacements (max ' + MAX_REPLACE + ')')
-      for (const [key, value] of entries) {
-        const trimmed = key.trim()
-        if (trimmed.length === 0 || key.length > 200) throw new Error(channel + ' replacement key must be 1-200 characters')
-        if (typeof value !== 'string') throw new Error(channel + ' replacement for "' + trimmed + '" must be a string')
-        if (value.length > MAX_TEXT) throw new Error(channel + ' replacement for "' + trimmed + '" exceeds max text length (max ' + MAX_TEXT + ' characters)')
-      }
-    }
+    if (raw[channel] !== undefined && !isObject(raw[channel])) throw new Error('profile ' + channel + ' must be an object')
   }
-  if (raw.own !== undefined && raw.own !== null) {
-    if (!isObject(raw.own)) throw new Error('profile own must be an object')
-    for (const channel of PROFILE_CHANNELS) validateNames(raw.own[channel], 'own ' + channel)
-  }
-}
-
-/** Empty branch-owned entry set. Only parent-disabled entries can appear here. */
-function emptyOwn() {
-  const own = {}
-  for (const channel of PROFILE_CHANNELS) own[channel] = []
-  return own
-}
-
-function normalizeOwn(raw) {
-  if (!isObject(raw)) return null
-  const own = emptyOwn()
-  for (const channel of PROFILE_CHANNELS) {
-    const names = Array.isArray(raw[channel]) ? raw[channel] : []
-    const seen = new Set()
-    for (const name of names) {
-      if (typeof name !== 'string') continue
-      const trimmed = name.trim()
-      if (trimmed.length === 0 || trimmed.length > 200 || seen.has(trimmed)) continue
-      seen.add(trimmed)
-      own[channel].push(trimmed)
-      if (own[channel].length >= MAX_NAMES) break
-    }
-  }
-  return own
 }
 
 /** Parent is the longest existing profile id followed by one numeric segment. */
@@ -1021,11 +1060,11 @@ function profileParentId(id, ids) {
  * dangling.
  */
 function profileParentOf(profiles, id) {
-  const profile = isObject(profiles) ? profiles[id] : null
+  const profile = ownProfile(profiles, id)
   if (!isObject(profile)) return null
   if (Object.prototype.hasOwnProperty.call(profile, 'parentId')) {
     return typeof profile.parentId === 'string' && profile.parentId.length > 0
-      && profile.parentId !== id && isObject(profiles[profile.parentId])
+      && profile.parentId !== id && ownProfile(profiles, profile.parentId) !== null
       ? profile.parentId
       : null
   }
@@ -1052,14 +1091,6 @@ function profileSubtreeIds(profiles, rootId) {
   return result
 }
 
-function profileDepth(id, ids, seen = new Set()) {
-  if (seen.has(id)) return 0
-  const parent = profileParentId(id, ids)
-  if (parent === null) return 0
-  seen.add(id)
-  return 1 + profileDepth(parent, ids, seen)
-}
-
 /** Depth through the persisted edge, not the id convention. */
 function profileTreeDepth(profiles, id, seen = new Set()) {
   if (seen.has(id)) return 0
@@ -1070,177 +1101,44 @@ function profileTreeDepth(profiles, id, seen = new Set()) {
 }
 
 /**
- * Re-apply the inheritance contract to every descendant after an ancestor was
- * written. effectiveProfile() only filters stale ownership at read time; without
- * this pass the stored `own` and replacement come back the next time an
- * ancestor disables that entry (or when no reload happens between edits).
+ * Profiles are independent: a branch starts as a copy of its source and can
+ * then be edited freely. `parentId` only drives the tree display and deletion
+ * cascade, so no ownership or merge pass is needed.
  */
-function renormalizeDescendants(state, rootId, strict = false) {
-  if (!isObject(state.profiles[rootId])) return
+function renormalizeDescendants(state, rootId) {
+  if (ownProfile(state.profiles, rootId) === null) return
   const descendants = profileSubtreeIds(state.profiles, rootId)
     .filter((id) => id !== rootId)
     .sort((left, right) => profileTreeDepth(state.profiles, left) - profileTreeDepth(state.profiles, right))
   for (const id of descendants) {
     const profile = state.profiles[id]
     if (!isObject(profile)) continue
-    const parentId = profileParentOf(state.profiles, id)
-    if (parentId === null) {
-      delete profile.own
-      profile.parentId = null
-      continue
-    }
-    if (!isObject(profile.own)) profile.own = deriveOwn(effectiveProfile(state, parentId), profile)
-    state.profiles[id] = normalizeBranchProfile(state, profile, parentId, strict)
+    delete profile.own
+    profile.parentId = profileParentOf(state.profiles, id)
   }
 }
 
-/**
- * Reject a write whose merged/stored descendant channels exceed the explicit
- * limits. A parent edit can combine its own replacements with a branch's owned
- * entries and push the branch past MAX_REPLACE even though each submitted
- * profile was individually within bounds; validating only raw input would
- * persist an over-cap branch that effectiveProfile() later silently truncates.
- */
-function validateMergedProfiles(state) {
-  if (!isObject(state) || !isObject(state.profiles)) return
-  for (const [id, profile] of Object.entries(state.profiles)) {
-    if (!isObject(profile)) continue
-    for (const channel of PROFILE_CHANNELS) {
-      validateMergedChannel(profile[channel], id, channel)
-    }
-  }
-}
-
-function validateMergedChannel(config, id, channel) {
-  if (!isObject(config)) return
-  if (Array.isArray(config.names) && config.names.length > MAX_NAMES) {
-    throw new Error('merged profile "' + id + '" ' + channel + ' exceeds max ' + MAX_NAMES + ' entries')
-  }
-  if (isObject(config.replace) && Object.keys(config.replace).length > MAX_REPLACE) {
-    throw new Error('merged profile "' + id + '" ' + channel + ' exceeds max ' + MAX_REPLACE + ' replacements')
-  }
-}
-
-/**
- * Effective branch channel: the parent controls every entry it enables or
- * rewrites; a branch can only enable or rewrite entries the parent disables.
- */
-function mergeBranchChannel(parentChannel, branchChannel, ownNames) {
-  const parent = normalizeChannel(parentChannel)
-  const branch = normalizeChannel(branchChannel)
-  const parentNames = parent.mode === 'except' ? parent.names : []
-  const own = new Set(Array.isArray(ownNames) ? ownNames : [])
-  const names = []
-  const replace = {}
-  for (const [name, text] of Object.entries(parent.replace)) {
-    if (!parentNames.includes(name)) replace[name] = text
-  }
-  for (const name of parentNames) {
-    if (!own.has(name)) {
-      names.push(name)
-      continue
-    }
-    const ownText = branch.replace[name]
-    if (typeof ownText === 'string') replace[name] = ownText
-  }
-  return { mode: names.length > 0 ? 'except' : 'all', names, replace }
-}
-
-function filterOwn(parent, rawOwn) {
-  const own = emptyOwn()
-  const candidate = normalizeOwn(rawOwn) || emptyOwn()
-  for (const channel of PROFILE_CHANNELS) {
-    const parentNames = isObject(parent[channel]) && parent[channel].mode === 'except' ? parent[channel].names : []
-    for (const name of candidate[channel]) {
-      if (parentNames.includes(name)) own[channel].push(name)
-    }
-  }
-  return own
-}
-
-function effectiveProfile(state, id, seen = new Set()) {
-  const stored = state && state.profiles ? state.profiles[id] : null
-  if (!stored) return null
-  if (seen.has(id)) {
-    const root = { ...stored, parentId: null }
-    delete root.own
-    return root
-  }
-  const parentId = profileParentOf(state.profiles, id)
-  if (parentId === null) {
-    const root = { ...stored, parentId: null }
-    delete root.own
-    return root
-  }
-  const parent = effectiveProfile(state, parentId, new Set([...seen, id]))
-  if (!parent) {
-    const root = { ...stored, parentId: null }
-    delete root.own
-    return root
-  }
-  const own = filterOwn(parent, stored.own)
-  return {
-    ...stored,
-    parentId,
-    own,
-    sections: mergeBranchChannel(parent.sections, stored.sections, own.sections),
-    contexts: mergeBranchChannel(parent.contexts, stored.contexts, own.contexts),
-    skills: mergeBranchChannel(parent.skills, stored.skills, own.skills),
-    tools: mergeBranchChannel(parent.tools, stored.tools, own.tools),
-    messages: mergeBranchChannel(parent.messages, stored.messages, own.messages),
-  }
-}
-
-function deriveOwn(parent, stored) {
-  const own = emptyOwn()
-  for (const channel of PROFILE_CHANNELS) {
-    const parentChannel = parent ? parent[channel] : null
-    const parentNames = isObject(parentChannel) && parentChannel.mode === 'except' ? parentChannel.names : []
-    const branchChannel = stored[channel]
-    const branchNames = isObject(branchChannel) && branchChannel.mode === 'except' ? branchChannel.names : []
-    const branchReplace = isObject(branchChannel) && isObject(branchChannel.replace) ? branchChannel.replace : {}
-    for (const name of parentNames) {
-      const enabled = !isObject(branchChannel) || branchChannel.mode !== 'except' || !branchNames.includes(name)
-      const replaced = typeof branchReplace[name] === 'string'
-      if (enabled || replaced) own[channel].push(name)
-      if (own[channel].length >= MAX_NAMES) break
-    }
-  }
-  return own
-}
-
-/** Store a branch as its effective config plus the entries it owns. */
-function normalizeBranchProfile(state, submitted, parentId, strict = false) {
-  const parent = effectiveProfile(state, parentId)
-  if (!parent) return submitted
-  // Strict writes must reject an already-over-cap input before
-  // mergeBranchChannel() re-normalizes and silently caps it.
-  if (strict) {
-    for (const channel of PROFILE_CHANNELS) validateMergedChannel(submitted[channel], submitted.id, channel)
-  }
-  const own = filterOwn(parent, submitted.own)
-  const result = { ...submitted, parentId, own }
-  for (const channel of PROFILE_CHANNELS) {
-    result[channel] = mergeBranchChannel(parent[channel], submitted[channel], own[channel])
-  }
-  if (strict) {
-    for (const channel of PROFILE_CHANNELS) validateMergedChannel(result[channel], result.id, channel)
-  }
+function effectiveProfile(state, id) {
+  const stored = isObject(state) ? ownProfile(state.profiles, id) : null
+  if (stored === null) return null
+  const result = { ...stored, parentId: profileParentOf(state.profiles, id) }
+  delete result.own
   return result
 }
 
-/**
- * The parent a submitted profile should get. Existing profiles keep their
- * stored edge; a new profile becomes a branch only when it carries `own`. That
- * marker keeps a 0.3 client (or an imported root) from turning a root id such
- * as "codex-2" into a branch of "codex".
- */
-function parentForSubmission(state, profile, ids) {
-  const existing = state.profiles[profile.id]
-  if (isObject(existing)) return profileParentOf(state.profiles, profile.id)
-  if (!isObject(profile.own)) return null
+function parentForSubmission(state, profile, ids, raw = null) {
+  const existing = ownProfile(state.profiles, profile.id)
+  if (existing !== null) return profileParentOf(state.profiles, profile.id)
+  const known = (id) => ownProfile(state.profiles, id) !== null || (Array.isArray(ids) && ids.includes(id))
+  if (Object.prototype.hasOwnProperty.call(profile, 'parentId')) {
+    const explicit = typeof profile.parentId === 'string' ? profile.parentId.trim() : ''
+    return explicit.length > 0 && explicit !== profile.id && known(explicit) ? explicit : null
+  }
+  // A 0.3 client creates branches with `own` but no explicit edge; keep the
+  // id convention fallback for that shape only.
+  if (!isObject(profile.own) && !(isObject(raw) && isObject(raw.own))) return null
   const parentId = profileParentId(profile.id, ids)
-  return parentId !== null && isObject(state.profiles[parentId]) ? parentId : null
+  return parentId !== null && known(parentId) ? parentId : null
 }
 
 const EMPTY_TOTALS = { sections: 0, contexts: 0, tools: 0, skills: 0, messages: 0, all: 0 }
@@ -1270,8 +1168,7 @@ function normalizeCapture(raw) {
 
 function normalizeBindingModel(value) {
   if (typeof value !== 'string') return ''
-  const model = value.trim()
-  return model.length > 0 ? model.slice(0, 500) : ''
+  return value.trim()
 }
 
 /** Rows touching both workspace and model are the specific ones. */
@@ -1287,51 +1184,34 @@ function orderBindings(bindings) {
   return bindings.slice().sort((left, right) => bindingRank(right) - bindingRank(left))
 }
 
-/** Opaque optimistic-concurrency token for one normalized binding table. */
-function bindingsDigest(bindings) {
-  const rows = Array.isArray(bindings) ? bindings : []
-  return createHash('sha256').update(JSON.stringify(rows)).digest('hex')
-}
-
 function normalizeBinding(raw, profiles, usedIds) {
   if (!isObject(raw)) return null
-  const workspace = normalizeWorkspacePath(
-    typeof raw.workspace === 'string' ? raw.workspace : (typeof raw.path === 'string' ? raw.path : ''),
-  )
+  const rawWorkspace = typeof raw.workspace === 'string'
+    ? raw.workspace
+    : (typeof raw.path === 'string' ? raw.path : '')
+  const workspace = normalizeWorkspacePath(rawWorkspace)
   const model = normalizeBindingModel(raw.model)
   if (workspace.length === 0 && model.length === 0) return null
   const profile = typeof raw.profile === 'string' ? raw.profile.trim() : ''
-  if (profile.length === 0 || !profiles[profile]) return null
-  let id = typeof raw.id === 'string' && raw.id.length > 0 ? raw.id : 'b' + Math.random().toString(36).slice(2, 10)
-  if (usedIds.has(id)) id = 'b' + Math.random().toString(36).slice(2, 10)
+  if (profile.length === 0 || ownProfile(profiles, profile) === null) return null
+  let id = typeof raw.id === 'string' && raw.id.trim().length > 0 ? raw.id.trim() : 'b' + Math.random().toString(36).slice(2, 10)
+  if (usedIds.has(id)) {
+    id = 'b' + Math.random().toString(36).slice(2, 10)
+  }
   usedIds.add(id)
   return { id, workspace, model, profile }
 }
 
-function normalizeBindings(raw, profiles, limit = MAX_BINDINGS) {
+function normalizeBindings(raw, profiles) {
   const bindings = []
-  // `dropped` counts valid rows that did not fit. User edits turn that into an
-  // error; loading a document only warns, so a foreign file is never rewritten
-  // with rows the user never chose to delete.
-  let dropped = 0
-  if (!Array.isArray(raw)) return { bindings, dropped }
+  if (!Array.isArray(raw)) return { bindings, dropped: 0 }
   const usedIds = new Set()
-  const seen = new Set()
   for (const row of raw) {
     const binding = normalizeBinding(row, profiles, usedIds)
     if (binding === null) continue
-    // A duplicate workspace/model pair can never be reached because the first
-    // one matches; the old workspace table deduped by path, so keep that shape.
-    const key = workspacePathKey(binding.workspace) + '\u0000' + binding.model
-    if (seen.has(key)) continue
-    seen.add(key)
-    if (bindings.length >= limit) {
-      dropped += 1
-      continue
-    }
     bindings.push(binding)
   }
-  return { bindings: orderBindings(bindings), dropped }
+  return { bindings: orderBindings(bindings), dropped: 0 }
 }
 
 /** v3 and older kept workspace and model bindings in two arrays. */
@@ -1363,38 +1243,6 @@ function rawBindingsOf(raw) {
   return list
 }
 
-function modelCovers(earlier, later) {
-  if (!earlier) return true
-  if (!later) return earlier === '*'
-  if (earlier === '*' || earlier === later) return true
-  if (earlier.endsWith('*')) return later.startsWith(earlier.slice(0, -1))
-  return false
-}
-
-function workspaceCovers(earlier, later) {
-  if (!earlier) return true
-  if (!later) return false
-  return workspacePathKey(earlier) === workspacePathKey(later)
-}
-
-/**
- * A row is unreachable when an earlier row matches every session this row
- * matches. The panel dims these rows so a shadowed fallback is visible instead
- * of silently doing nothing.
- */
-function bindingShadowed(bindings, index) {
-  const later = bindings[index]
-  if (!isObject(later)) return false
-  for (let at = 0; at < index; at += 1) {
-    const earlier = bindings[at]
-    if (!isObject(earlier)) continue
-    if (!workspaceCovers(earlier.workspace, later.workspace)) continue
-    if (!modelCovers(earlier.model, later.model)) continue
-    return true
-  }
-  return false
-}
-
 function modelMatches(pattern, model) {
   if (typeof pattern !== 'string' || pattern.length === 0 || pattern === '*') return true
   if (typeof model !== 'string' || model.length === 0) return false
@@ -1414,28 +1262,21 @@ function bindingMatches(binding, selection, workspacePath) {
   return model.length === 0 || modelMatches(model, isObject(selection) ? selection.model : '')
 }
 
-/** One retention policy for the pinned-session map. */
-function trimSessions(state) {
-  const entries = Object.entries(state.sessions)
-  if (entries.length <= MAX_SESSION_ENTRIES) return
-  entries.sort((left, right) => (Number(right[1].at) || 0) - (Number(left[1].at) || 0))
-  for (const [id] of entries.slice(MAX_SESSION_ENTRIES)) delete state.sessions[id]
-}
-
 function normalizeState(raw) {
-  const state = { version: STATE_VERSION, defaultProfile: 'default', profiles: {}, bindings: [], sessions: {} }
+  const state = { version: STATE_VERSION, defaultProfile: 'default', profiles: safeMap(), bindings: [], sessions: safeMap() }
   // Refuse a state document from a newer plugin instead of silently coercing it
   // back to this format on the next write.
   const version = isObject(raw) ? Number(raw.version) : NaN
   if (Number.isFinite(version) && version > STATE_VERSION) {
-    console.warn('[context-presets] state.json version ' + version + ' is newer than ' + STATE_VERSION + '; starting from defaults')
+    logFailure('state normalize: state.json version is newer than supported; starting from defaults', { version, supported: STATE_VERSION })
     raw = null
   }
   if (isObject(raw) && isObject(raw.profiles)) {
     for (const [id, value] of Object.entries(raw.profiles)) {
-      if (typeof id !== 'string' || id.length === 0 || id.length > 80) continue
-      if (Object.keys(state.profiles).length >= MAX_PROFILES) break
-      state.profiles[id] = normalizeProfile(value, id)
+      if (typeof id !== 'string' || id.length === 0) continue
+      // The map key is the identity. A mismatched raw.id must never produce a
+      // profile that snapshot() cannot find back under its own key.
+      state.profiles[id] = normalizeProfile(isObject(value) ? { ...value, id } : value, id)
     }
   }
   if (Object.keys(state.profiles).length === 0) {
@@ -1454,7 +1295,7 @@ function normalizeState(raw) {
     let parentId = null
     if (Object.prototype.hasOwnProperty.call(profile, 'parentId')) {
       parentId = typeof profile.parentId === 'string' && profile.parentId.length > 0
-        && profile.parentId !== id && isObject(state.profiles[profile.parentId])
+        && profile.parentId !== id && ownProfile(state.profiles, profile.parentId) !== null
         ? profile.parentId
         : null
     } else if (inferBranches || isObject(profile.own)) {
@@ -1463,6 +1304,28 @@ function normalizeState(raw) {
       parentId = profileParentId(id, profileIds)
     }
     parentById.set(id, parentId)
+  }
+  // Break cyclic persisted edges instead of carrying a loop into the client
+  // and the runtime. One edge per detected cycle is dropped to make it a root.
+  for (let pass = 0; pass < profileIds.length; pass += 1) {
+    let broke = false
+    for (const start of profileIds) {
+      const path = []
+      const index = new Map()
+      let cursor = start
+      while (cursor !== null && parentById.get(cursor) !== null && parentById.get(cursor) !== undefined && !index.has(cursor)) {
+        index.set(cursor, path.length)
+        path.push(cursor)
+        cursor = parentById.get(cursor) || null
+      }
+      if (cursor !== null && index.has(cursor)) {
+        const victim = path[path.length - 1]
+        parentById.set(victim, null)
+        broke = true
+        logFailure('state normalize: cyclic profile parentId cleared', { profile: victim })
+      }
+    }
+    if (!broke) break
   }
   const depthById = new Map()
   const depthOf = (id, seen = new Set()) => {
@@ -1482,44 +1345,33 @@ function normalizeState(raw) {
   for (const id of orderedProfiles) {
     const profile = state.profiles[id]
     const parentId = parentById.get(id) || null
-    if (parentId === null) {
-      delete profile.own
-      continue
-    }
-    if (!isObject(profile.own)) profile.own = deriveOwn(effectiveProfile(state, parentId), profile)
-    state.profiles[id] = normalizeBranchProfile(state, profile, parentId)
+    delete profile.own
+    profile.parentId = parentId
   }
   if (isObject(raw) && (Array.isArray(raw.bindings) || Array.isArray(raw.workspaceBindings))) {
-    // Load beyond the user-facing cap so a valid v3 document (200 workspace +
-    // 200 model rows) is not truncated. A later edit above the cap is rejected
-    // explicitly instead of being persisted short.
-    const normalized = normalizeBindings(rawBindingsOf(raw), state.profiles, MAX_BINDINGS_LOAD)
+    const normalized = normalizeBindings(rawBindingsOf(raw), state.profiles)
     state.bindings = normalized.bindings
-    if (normalized.dropped > 0) {
-      console.warn('[context-presets] state has ' + normalized.dropped + ' binding rows beyond the load limit; keeping the first ' + MAX_BINDINGS_LOAD)
-    }
   }
   if (isObject(raw) && isObject(raw.sessions)) {
     for (const [sessionId, value] of Object.entries(raw.sessions)) {
-      if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > MAX_SESSION_ID) continue
+      if (typeof sessionId !== 'string' || sessionId.length === 0) continue
       if (!isObject(value) || typeof value.profile !== 'string') continue
       // Sessions follow the live profile by name. v1 documents also carried a
       // frozen copy of the profile; it is intentionally dropped on load so a
       // frequently edited preset does not multiply through every session.
       const entry = { profile: value.profile, mode: value.mode === 'manual' ? 'manual' : 'auto', at: Number.isFinite(value.at) ? value.at : Date.now() }
-      if (typeof value.provider === 'string' && value.provider.length > 0) entry.provider = value.provider.slice(0, 200)
-      if (typeof value.model === 'string' && value.model.length > 0) entry.model = value.model.slice(0, 500)
+      if (typeof value.provider === 'string' && value.provider.length > 0) entry.provider = value.provider
+      if (typeof value.model === 'string' && value.model.length > 0) entry.model = value.model
       if (typeof value.workspace === 'string' && value.workspace.length > 0) entry.workspace = normalizeWorkspacePath(value.workspace)
       state.sessions[sessionId] = entry
     }
   }
-  if (typeof raw?.defaultProfile === 'string' && state.profiles[raw.defaultProfile]) state.defaultProfile = raw.defaultProfile
+  if (typeof raw?.defaultProfile === 'string' && ownProfile(state.profiles, raw.defaultProfile) !== null) state.defaultProfile = raw.defaultProfile
   else state.defaultProfile = Object.keys(state.profiles)[0]
-  for (const binding of state.bindings) if (!state.profiles[binding.profile]) binding.profile = state.defaultProfile
+  for (const binding of state.bindings) if (ownProfile(state.profiles, binding.profile) === null) binding.profile = state.defaultProfile
   for (const [sessionId, value] of Object.entries(state.sessions)) {
-    if (value.profile !== 'auto' && !state.profiles[value.profile]) delete state.sessions[sessionId]
+    if (value.profile !== 'auto' && ownProfile(state.profiles, value.profile) === null) delete state.sessions[sessionId]
   }
-  trimSessions(state)
   return state
 }
 
@@ -1636,7 +1488,8 @@ async function readStorageFileInfo(primary, legacy) {
   } catch (error) {
     if (!error || error.code !== 'ENOENT' || typeof legacy !== 'string') throw error
     try {
-      return { text: await readFile(legacy, 'utf8'), path: legacy }
+      const info = await stat(legacy)
+      return { text: await readFile(legacy, 'utf8'), path: legacy, info }
     } catch (fallback) {
       if (fallback && fallback.code === 'ENOENT') return null
       throw fallback
@@ -1653,53 +1506,61 @@ async function statStorageFile(paths) {
       // legacy path. Every other failure (EACCES, EIO) must be reported: the
       // caller then refuses to replace an unreadable state with defaults.
       if (!error || error.code === 'ENOENT') continue
-      console.warn('[context-presets] state stat failed', error)
+      logFailure('state stat failed', { path }, error)
       return { error }
     }
   }
   return null
 }
 
-/**
- * Keep the migrated copy under a different name instead of deleting it. This
- * avoids leaving a stale one-line catalog.json that looks like the live file.
- */
-async function retireLegacyFile(path) {
+const fileStamp = (path, info) => [
+  path, info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs,
+].join(':')
+
+// Only retire the exact source of a completed migration. A primary file that
+// already existed tells us nothing about the provenance of a legacy sibling.
+async function retireLegacyFile({ path, info, text }) {
   try {
+    const current = await stat(path)
+    if (['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].some((key) => current[key] !== info[key])) {
+      logFailure('legacy file changed during migration; leaving it in place', { path })
+      return
+    }
+    if (typeof text === 'string') {
+      // Metadata granularity can collapse two same-size writes into one
+      // timestamp; compare the loaded text as the authoritative guard.
+      let currentText = null
+      try {
+        currentText = await readFile(path, 'utf8')
+      } catch (error) {
+        if (error && error.code === 'ENOENT') {
+          logFailure('legacy file changed during migration; leaving it in place', { path })
+          return
+        }
+        throw error
+      }
+      if (currentText !== text) {
+        logFailure('legacy file changed during migration; leaving it in place', { path })
+        return
+      }
+    }
     await rename(path, path + '.migrated')
   } catch (error) {
-    if (error && error.code !== 'ENOENT') console.warn('[context-presets] legacy file cleanup failed', error)
+    if (error && error.code !== 'ENOENT') logFailure('legacy file cleanup failed', { path }, error)
   }
 }
 
-/**
- * Once the storage copies exist, the old $DSH_HOME/context-presets files are
- * stale. State is only retired after the primary parsed successfully: an
- * unreadable primary must not make the last readable copy disappear.
- */
-async function retireLegacyStorage(store) {
-  if (store && store.primaryValid === true) {
-    try {
-      const [primary, legacy] = await Promise.all([stat(statePath()), stat(legacyStatePath())])
-      // A newer legacy file means a downgrade wrote there; keep it recoverable
-      // instead of deleting the newer copy just because the storage path exists.
-      if (legacy.mtimeMs <= primary.mtimeMs) {
-        await retireLegacyFile(legacyStatePath())
-        await retireLegacyFile(legacyStatePath() + '.bak')
-      } else {
-        console.warn('[context-presets] legacy state.json is newer than storages; leaving it in place')
-      }
-    } catch (error) { /* no authoritative state yet */ }
-  }
-  try {
-    const [primary, legacy] = await Promise.all([stat(catalogPath()), stat(legacyCatalogPath())])
-    if (legacy.mtimeMs <= primary.mtimeMs) await retireLegacyFile(legacyCatalogPath())
-    else console.warn('[context-presets] legacy catalog.json is newer than storages; leaving it in place')
-  } catch (error) { /* no authoritative catalog yet */ }
-}
 const LOCK_ATTEMPTS = 12
+const processAlive = (pid) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code !== 'ESRCH'
+  }
+}
 
-class Store {
+export class Store {
   constructor(ctx) {
     this.ctx = ctx
     this.state = null
@@ -1707,14 +1568,11 @@ class Store {
     this.chain = Promise.resolve()
     this.stamp = null
     this.futureVersion = false
-    this.fromLegacy = false
+    this.legacySource = null
     // Set when state.json exists but could not be stat'ed, read or parsed.
     // Every write is refused until a later refresh succeeds, so a transient
     // read failure can never be replaced by an in-memory default state.
     this.loadFailed = false
-    // True only when the authoritative storage copy (not the legacy path) was
-    // parsed this session. retireLegacyStorage() depends on it.
-    this.primaryValid = false
     this.rev = 0
     // A session's workspace never changes, and resolving it through the
     // workspace registry costs a realpath; keep the successful answer.
@@ -1727,6 +1585,11 @@ class Store {
 
   bump() {
     this.rev += 1
+  }
+
+  /** Read the state document; separated so tests can pause a stale read. */
+  async readStateFile(path) {
+    return readFile(path, 'utf8')
   }
 
   async ready() {
@@ -1749,112 +1612,141 @@ class Store {
    * keeps one instance from replacing the other's edits with stale memory.
    */
   async refresh() {
-    const found = await statStorageFile([statePath(), legacyStatePath()])
-    if (found === null) {
-      this.stamp = null
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const found = await statStorageFile([statePath(), legacyStatePath()])
+      if (found === null) {
+        this.stamp = null
+        this.loadFailed = false
+        this.futureVersion = false
+        this.legacySource = null
+        if (this.state === null) {
+          this.state = normalizeState(null)
+          this.bump()
+        }
+        return
+      }
+      if (found.error) {
+        // The file may exist but cannot be inspected. Keep the last good state
+        // (or a read-only default) and refuse to write until it is readable.
+        this.loadFailed = true
+        this.legacySource = null
+        this.stamp = null
+        if (this.state === null) {
+          this.state = normalizeState(null)
+          this.bump()
+        }
+        return
+      }
+      const stamp = fileStamp(found.path, found.info)
+      if (this.state !== null && !this.loadFailed && this.stamp === stamp) return
+      this.legacySource = null
+      let raw
+      try {
+        // Read the exact path that was stat'ed. readStorageFileInfo's legacy
+        // fallback would hide which file produced the document, and a stale
+        // legacy copy must never silently replace the authoritative one.
+        raw = JSON.parse(await this.readStateFile(found.path))
+      } catch (error) {
+        if (error && error.code === 'ENOENT') continue
+        if (error instanceof SyntaxError) {
+          // JSON.parse can quote private input in both the message and the stack.
+          // Only accept a numeric offset from the parser's location suffix.
+          const position = /\bat position (\d{1,10})(?: \(line \d+ column \d+\))?$/.exec(error.message)?.[1]
+          logFailure('state JSON parse failed', { path: found.path, type: 'SyntaxError', position })
+        } else {
+          logFailure('state read failed', { path: found.path }, error)
+        }
+        this.loadFailed = true
+        this.stamp = null
+        if (this.state === null) {
+          this.state = normalizeState(null)
+          this.bump()
+        }
+        return
+      }
+      // A concurrent commit or another DSH instance can replace the file
+      // between the stat above and readFile. Re-stat after reading and only
+      // publish the parsed document when it is still the same file revision:
+      // otherwise the stale text would overwrite a newer in-memory state.
+      let current
+      try {
+        current = await stat(found.path)
+      } catch (error) {
+        if (error && error.code === 'ENOENT') continue
+        logFailure('state stat after read failed', { path: found.path }, error)
+        this.loadFailed = true
+        this.stamp = null
+        if (this.state === null) {
+          this.state = normalizeState(null)
+          this.bump()
+        }
+        return
+      }
+      if (fileStamp(found.path, current) !== stamp) continue
+      if (!isObject(raw)) {
+        // A readable file that is not a state document is corruption, not an
+        // empty state. Treat it like a parse failure and never migrate it.
+        logFailure('state.json is not an object; refusing to overwrite it', { path: found.path })
+        this.loadFailed = true
+        this.stamp = null
+        if (this.state === null) {
+          this.state = normalizeState(null)
+          this.bump()
+        }
+        return
+      }
+      const version = Number(raw.version)
+      if (Number.isFinite(version) && version > STATE_VERSION) {
+        // Never coerce a newer document back to this format on the next write.
+        this.futureVersion = true
+        this.stamp = stamp
+        this.loadFailed = false
+        logFailure('state.json version is newer than supported; refusing to overwrite it', { path: found.path, version, supported: STATE_VERSION })
+        if (this.state === null) {
+          this.state = normalizeState(null)
+          this.bump()
+        }
+        return
+      }
+      this.futureVersion = false
       this.loadFailed = false
-      this.primaryValid = false
-      if (this.state === null) {
-        this.state = normalizeState(null)
-        this.bump()
-      }
-      return
-    }
-    if (found.error) {
-      // The file may exist but cannot be inspected. Keep the last good state
-      // (or a read-only default) and refuse to write until it is readable.
-      this.loadFailed = true
-      this.primaryValid = false
-      this.stamp = null
-      if (this.state === null) {
-        this.state = normalizeState(null)
-        this.bump()
-      }
-      return
-    }
-    const stamp = found.path + ':' + found.info.mtimeMs + ':' + found.info.size
-    if (this.state !== null && !this.loadFailed && this.stamp === stamp) return
-    let raw
-    try {
-      // Read the exact path that was stat'ed. readStorageFileInfo's legacy
-      // fallback would hide which file produced the document, and a stale
-      // legacy copy must never silently replace the authoritative one.
-      raw = JSON.parse(await readFile(found.path, 'utf8'))
-    } catch (error) {
-      console.warn('[context-presets] state read failed', error)
-      this.loadFailed = true
-      this.primaryValid = false
-      this.stamp = null
-      if (this.state === null) {
-        this.state = normalizeState(null)
-        this.bump()
-      }
-      return
-    }
-    if (!isObject(raw)) {
-      // A readable file that is not a state document is corruption, not an
-      // empty state. Treat it like a parse failure and never migrate it.
-      console.warn('[context-presets] state.json is not an object; refusing to overwrite it')
-      this.loadFailed = true
-      this.primaryValid = false
-      this.stamp = null
-      if (this.state === null) {
-        this.state = normalizeState(null)
-        this.bump()
-      }
-      return
-    }
-    const version = Number(raw.version)
-    if (Number.isFinite(version) && version > STATE_VERSION) {
-      // Never coerce a newer document back to this format on the next write.
-      this.futureVersion = true
+      const fromLegacy = found.path !== statePath()
+      this.legacySource = fromLegacy ? found : null
+      const needsMigration = fromLegacy || (Number(raw.version) < STATE_VERSION
+        || Object.values(isObject(raw.sessions) ? raw.sessions : {}).some((value) => isObject(value) && isObject(value.snapshot)))
+      this.state = normalizeState(raw)
       this.stamp = stamp
-      this.primaryValid = found.path === statePath()
-      this.loadFailed = false
-      console.warn('[context-presets] state.json version ' + version + ' is newer than ' + STATE_VERSION + '; refusing to overwrite it')
-      if (this.state === null) {
-        this.state = normalizeState(null)
-        this.bump()
+      this.bump()
+      if (needsMigration) {
+        // Rewrite an older document (frozen v1 snapshots, v2 without workspace
+        // bindings, v3 with two binding arrays, v5 without the messages channel) as the
+        // current version without waiting for the next
+        // panel edit. The lock/refresh in mutate() keeps this safe when two DSH
+        // instances share the file. Only a successfully parsed document reaches
+        // this point, so a corrupt legacy file is never replaced by defaults.
+        setTimeout(() => { this.mutate(() => {}).catch((error) => logFailure('state migration failed', { path: found.path }, error)) }, 0)
       }
       return
     }
-    this.futureVersion = false
-    this.loadFailed = false
-    const fromLegacy = found.path !== statePath()
-    this.fromLegacy = fromLegacy
-    this.primaryValid = !fromLegacy
-    const needsMigration = fromLegacy || (Number(raw.version) < STATE_VERSION
-      || Object.values(isObject(raw.sessions) ? raw.sessions : {}).some((value) => isObject(value) && isObject(value.snapshot)))
-    this.state = normalizeState(raw)
-    this.stamp = stamp
-    this.bump()
-    if (needsMigration) {
-      // Rewrite an older document (frozen v1 snapshots, v2 without workspace
-      // bindings, v3 with two binding arrays, v5 without the messages channel) as the
-      // current version without waiting for the next
-      // panel edit. The lock/refresh in mutate() keeps this safe when two DSH
-      // instances share the file. Only a successfully parsed document reaches
-      // this point, so a corrupt legacy file is never replaced by defaults.
-      setTimeout(() => { this.mutate(() => {}).catch((error) => console.warn('[context-presets] state migration failed', error)) }, 0)
-    }
+    // The file kept changing underneath every read. Keep the last good state;
+    // clearing the stamp makes the next refresh try again.
+    this.stamp = null
   }
 
   /**
    * Cross-process exclusive write lock. Lock contention, permission errors and
    * I/O failures are errors: a mutation must never fall back to an unlocked
-   * write while another writer may still own the file. A lock file is never
-   * removed automatically: a live writer can pause longer than any age
-   * threshold, and two observers racing to steal an "old" lock could delete a
-   * fresh successor. A leftover lock after a crash is recovered manually after
-   * checking that no DSH instance is writing. Release verifies our own token so
-   * a lock that was manually replaced by another writer is not deleted.
+   * write while another writer may still own the file. A lock whose recorded
+   * pid no longer exists is reclaimed; locks held by a live process are never
+   * stolen by age. Release verifies our own token so a replaced lock is not
+   * deleted.
    */
   async acquireLock() {
     const path = statePath() + '.lock'
     try {
       await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     } catch (error) {
-      const wrapped = new Error('state lock directory unavailable: ' + String(error && error.message ? error.message : error))
+      const wrapped = new Error('state lock directory unavailable')
       wrapped.code = error && (error.code === 'EACCES' || error.code === 'EPERM')
         ? 'context-presets/lock-permission'
         : 'context-presets/lock-io'
@@ -1868,7 +1760,7 @@ class Store {
         handle = await open(path, 'wx', 0o600)
       } catch (error) {
         if (error && error.code !== 'EEXIST') {
-          const wrapped = new Error('state lock cannot be created: ' + String(error && error.message ? error.message : error))
+          const wrapped = new Error('state lock cannot be created')
           wrapped.code = error && (error.code === 'EACCES' || error.code === 'EPERM')
             ? 'context-presets/lock-permission'
             : 'context-presets/lock-io'
@@ -1876,13 +1768,26 @@ class Store {
           throw wrapped
         }
       }
+      if (handle === null) {
+        // A lock left by a process that no longer exists (for example after a
+        // crash) is safe to reclaim. Verify the file text did not change
+        // between read and unlink so a fresh successor lock is never removed.
+        try {
+          const owner = await readFile(path, 'utf8')
+          const pid = Number(owner.split(':')[0])
+          if (Number.isInteger(pid) && pid > 0 && !processAlive(pid)) {
+            const current = await readFile(path, 'utf8')
+            if (current === owner) await unlink(path)
+          }
+        } catch (error) { /* another writer may have released or replaced it */ }
+      }
       if (handle !== null) {
         try {
           await handle.writeFile(token)
         } catch (error) {
           try { await handle.close() } catch (closeError) { /* best effort */ }
           try { await unlink(path) } catch (unlinkError) { /* best effort */ }
-          const wrapped = new Error('state lock ownership write failed: ' + String(error && error.message ? error.message : error))
+          const wrapped = new Error('state lock ownership write failed')
           wrapped.code = 'context-presets/lock-io'
           wrapped.cause = error
           throw wrapped
@@ -1892,12 +1797,12 @@ class Store {
           try {
             const owner = await readFile(path, 'utf8')
             if (owner !== token) {
-              console.warn('[context-presets] state lock ownership changed; not removing another writer lock')
+              logFailure('state lock ownership changed; not removing another writer lock', { path })
               return
             }
             await unlink(path)
           } catch (error) {
-            if (!error || error.code !== 'ENOENT') console.warn('[context-presets] state lock release failed', error)
+            if (!error || error.code !== 'ENOENT') logFailure('state lock release failed', { path }, error)
           }
         }
       }
@@ -1918,9 +1823,18 @@ class Store {
         if (this.loadFailed) throw new Error('state.json could not be read; refusing to overwrite it')
         // Mutate a detached candidate first: a failed write must leave both the
         // in-memory state and its revision exactly as they were before the call.
-        const candidate = JSON.parse(JSON.stringify(this.state))
+        const candidate = cloneState(this.state)
         const result = await fn(candidate)
-        await this.persist(candidate)
+        try {
+          await this.persist(candidate)
+        } catch (error) {
+          // The caller knows the session/operation. Report once there, never
+          // forward the original serialization or file-system message to RPC.
+          const wrapped = new Error('state persist failed')
+          wrapped.code = 'context-presets/write-io'
+          wrapped.cause = error
+          throw wrapped
+        }
         this.state = candidate
         this.bump()
         return result
@@ -1937,13 +1851,15 @@ class Store {
     if (this.futureVersion) throw new Error('state.json was written by a newer dsh-context-presets; refusing to overwrite it')
     if (this.loadFailed) throw new Error('state.json could not be read; refusing to overwrite it')
     const path = statePath()
+    const legacy = this.legacySource
     await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     const text = JSON.stringify(state, null, 2) + '\n'
     const temporary = path + '.tmp-' + process.pid + '-' + Date.now()
     try {
       await writeFile(path + '.bak', await readFile(path, 'utf8'), { encoding: 'utf8', mode: 0o600 })
     } catch (error) {
-      // first write: nothing to keep
+      // first write: nothing to keep; any other backup error is worth a log.
+      if (error && error.code !== 'ENOENT') logFailure('state backup write failed', { path: path + '.bak' }, error)
     }
     try {
       await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 })
@@ -1952,15 +1868,13 @@ class Store {
       try { await unlink(temporary) } catch (cleanupError) { /* temporary may not exist */ }
       throw error
     }
-    this.primaryValid = true
-    if (this.fromLegacy) {
-      this.fromLegacy = false
-      await retireLegacyFile(legacyStatePath())
-      await retireLegacyFile(legacyStatePath() + '.bak')
+    if (legacy !== null) {
+      this.legacySource = null
+      await retireLegacyFile(legacy)
     }
     try {
       const info = await stat(path)
-      this.stamp = path + ':' + info.mtimeMs + ':' + info.size
+      this.stamp = fileStamp(path, info)
     } catch (error) {
       this.stamp = null
     }
@@ -2097,14 +2011,13 @@ class Store {
   cacheWorkspacePath(key, path) {
     if (typeof key !== 'string' || key.length === 0) return
     this.workspacePaths.set(key, path)
-    if (this.workspacePaths.size > MAX_SESSION_ENTRIES * 4) this.workspacePaths.delete(this.workspacePaths.keys().next().value)
   }
 
   /** The first binding row matching this session, in table order. */
   bindingFor(selection, workspacePath, state = this.state) {
     const bindings = state && Array.isArray(state.bindings) ? state.bindings : []
     for (const binding of bindings) {
-      if (bindingMatches(binding, selection, workspacePath) && state.profiles[binding.profile]) return binding
+      if (bindingMatches(binding, selection, workspacePath) && ownProfile(state.profiles, binding.profile) !== null) return binding
     }
     return null
   }
@@ -2115,7 +2028,7 @@ class Store {
    */
   resolveFor(selection, workspacePath, state = this.state) {
     const binding = this.bindingFor(selection, workspacePath, state)
-    if (binding && state.profiles[binding.profile]) return binding.profile
+    if (binding && ownProfile(state.profiles, binding.profile) !== null) return binding.profile
     return state.defaultProfile
   }
 
@@ -2154,7 +2067,7 @@ class Store {
         ? { model: entry.model, provider: entry.provider }
         : selectionForSession(this.ctx, sessionId)
       const profileId = this.resolveFor(selection, path, state)
-      if (!state.profiles[profileId]) continue
+      if (ownProfile(state.profiles, profileId) === null) continue
       entry.profile = profileId
       entry.workspace = path
     }
@@ -2166,12 +2079,13 @@ class Store {
     if (paths.size === 0) return
     let changed = false
     for (const [sessionId, path] of paths) {
-      const entry = this.state.sessions[sessionId]
+      const entry = ownSession(this.state.sessions, sessionId)
+      if (entry === null) continue
       const selection = typeof entry.model === 'string' && entry.model.length > 0
         ? { model: entry.model, provider: entry.provider }
         : selectionForSession(this.ctx, sessionId)
       const profileId = this.resolveFor(selection, path)
-      if (this.state.profiles[profileId] && (entry.profile !== profileId || entry.workspace !== path)) {
+      if (ownProfile(this.state.profiles, profileId) !== null && (entry.profile !== profileId || entry.workspace !== path)) {
         changed = true
         break
       }
@@ -2186,9 +2100,9 @@ class Store {
   async profileFor(sessionId, selection, workspacePath) {
     await this.ready()
     const state = this.state
-    const session = typeof sessionId === 'string' && sessionId.length > 0 ? state.sessions[sessionId] : undefined
-    if (isObject(session) && typeof session.profile === 'string' && state.profiles[session.profile]) {
-      return effectiveProfile(state, session.profile) || state.profiles[session.profile]
+    const session = typeof sessionId === 'string' && sessionId.length > 0 ? ownSession(state.sessions, sessionId) : null
+    if (session !== null && typeof session.profile === 'string' && ownProfile(state.profiles, session.profile) !== null) {
+      return effectiveProfile(state, session.profile) || ownProfile(state.profiles, session.profile)
     }
     const currentSelection = usableSelection(selection) || storedSelection(session)
     const path = workspacePath === undefined
@@ -2197,7 +2111,7 @@ class Store {
     const id = this.resolveFor(currentSelection, path)
     return effectiveProfile(state, id)
       || effectiveProfile(state, state.defaultProfile)
-      || state.profiles[state.defaultProfile]
+      || ownProfile(state.profiles, state.defaultProfile)
   }
 
   /**
@@ -2209,9 +2123,9 @@ class Store {
   profileForSync(sessionId, selection, session) {
     const state = this.state
     if (!isObject(state)) return null
-    const entry = typeof sessionId === 'string' && sessionId.length > 0 ? state.sessions[sessionId] : undefined
+    const entry = typeof sessionId === 'string' && sessionId.length > 0 ? ownSession(state.sessions, sessionId) : null
     const currentSelection = usableSelection(selection) || storedSelection(entry)
-    if (isObject(entry) && entry.mode === 'auto' && currentSelection) {
+    if (entry !== null && entry.mode === 'auto' && currentSelection) {
       const livePath = this.workspacePathForSync(sessionId, session)
       const savedPath = typeof entry.workspace === 'string' && entry.workspace.length > 0 ? entry.workspace : null
       const path = livePath || savedPath
@@ -2220,31 +2134,31 @@ class Store {
       if (path !== null) {
         const target = this.resolveFor(currentSelection, path)
         if (target !== entry.profile || modelChanged || entry.workspace !== path) {
-          const chosen = state.profiles[target] || state.profiles[state.defaultProfile]
+          const chosen = ownProfile(state.profiles, target) || ownProfile(state.profiles, state.defaultProfile)
           return chosen ? (effectiveProfile(state, chosen.id) || chosen) : null
         }
       } else if (modelChanged) {
         const target = this.resolveFor(currentSelection, null)
-        const chosen = state.profiles[target] || state.profiles[state.defaultProfile]
+        const chosen = ownProfile(state.profiles, target) || ownProfile(state.profiles, state.defaultProfile)
         return chosen ? (effectiveProfile(state, chosen.id) || chosen) : null
       }
     }
-    if (isObject(entry) && typeof entry.profile === 'string' && state.profiles[entry.profile]) {
-      return effectiveProfile(state, entry.profile) || state.profiles[entry.profile]
+    if (entry !== null && typeof entry.profile === 'string' && ownProfile(state.profiles, entry.profile) !== null) {
+      return effectiveProfile(state, entry.profile) || ownProfile(state.profiles, entry.profile)
     }
     const livePath = this.workspacePathForSync(sessionId, session)
     const savedPath = isObject(entry) && typeof entry.workspace === 'string' && entry.workspace.length > 0 ? entry.workspace : null
     const id = this.resolveFor(currentSelection, livePath || savedPath)
     return effectiveProfile(state, id)
       || effectiveProfile(state, state.defaultProfile)
-      || state.profiles[state.defaultProfile]
+      || ownProfile(state.profiles, state.defaultProfile)
   }
 
   /** Read-only effective profile lookup by id for persistence-failure fallbacks. */
   profileForIdSync(profileId) {
     const state = this.state
     if (!isObject(state) || typeof profileId !== 'string') return null
-    return effectiveProfile(state, profileId) || state.profiles[profileId] || null
+    return effectiveProfile(state, profileId) || ownProfile(state.profiles, profileId)
   }
 
   /**
@@ -2256,9 +2170,9 @@ class Store {
   profileForSessionReadonly(sessionId, selection) {
     const state = this.state
     if (!isObject(state) || typeof sessionId !== 'string' || sessionId.length === 0) return null
-    const entry = state.sessions[sessionId]
-    if (isObject(entry) && typeof entry.profile === 'string' && state.profiles[entry.profile]) {
-      return effectiveProfile(state, entry.profile) || state.profiles[entry.profile]
+    const entry = ownSession(state.sessions, sessionId)
+    if (entry !== null && typeof entry.profile === 'string' && ownProfile(state.profiles, entry.profile) !== null) {
+      return effectiveProfile(state, entry.profile) || ownProfile(state.profiles, entry.profile)
     }
     try {
       return this.profileForSync(sessionId, selection)
@@ -2316,55 +2230,51 @@ class Store {
    * the parent was never pinned, resolve its effective preset and store that.
    */
   async inheritSession(childSessionId, parentSessionId) {
-    if (typeof childSessionId !== 'string' || childSessionId.length === 0) return null
-    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0 || parentSessionId === childSessionId) return null
+    if (!isUsableSessionId(childSessionId) || !isUsableSessionId(parentSessionId) || parentSessionId === childSessionId) return null
     await this.ready()
     const selection = usableSelection(selectionForSession(this.ctx, parentSessionId))
     const livePath = await this.workspacePathFor(parentSessionId)
     return this.mutate((state) => {
-      const parent = state.sessions[parentSessionId]
-      const parentProfile = isObject(parent) && typeof parent.profile === 'string' && state.profiles[parent.profile] ? parent.profile : null
+      const parent = ownSession(state.sessions, parentSessionId)
+      const parentProfile = parent !== null && typeof parent.profile === 'string' && ownProfile(state.profiles, parent.profile) !== null ? parent.profile : null
       const profileId = parentProfile || this.resolveFor(selection, livePath, state)
-      if (!state.profiles[profileId]) return null
+      if (ownProfile(state.profiles, profileId) === null) return null
       state.sessions[childSessionId] = {
         profile: profileId,
-        mode: isObject(parent) && parent.mode === 'manual' ? 'manual' : 'auto',
-        provider: isObject(parent) && typeof parent.provider === 'string' ? parent.provider : (selection && typeof selection.provider === 'string' ? selection.provider : null),
-        model: isObject(parent) && typeof parent.model === 'string' ? parent.model : (selection && typeof selection.model === 'string' ? selection.model : null),
-        workspace: isObject(parent) && typeof parent.workspace === 'string' && parent.workspace.length > 0 ? parent.workspace : (livePath || null),
+        mode: parent !== null && parent.mode === 'manual' ? 'manual' : 'auto',
+        provider: parent !== null && typeof parent.provider === 'string' ? parent.provider : (selection && typeof selection.provider === 'string' ? selection.provider : null),
+        model: parent !== null && typeof parent.model === 'string' ? parent.model : (selection && typeof selection.model === 'string' ? selection.model : null),
+        workspace: parent !== null && typeof parent.workspace === 'string' && parent.workspace.length > 0 ? parent.workspace : (livePath || null),
         at: Date.now(),
       }
-      trimSessions(state)
-      return effectiveProfile(state, profileId) || state.profiles[profileId]
+      return effectiveProfile(state, profileId) || ownProfile(state.profiles, profileId)
     })
   }
 
   /** Retry a pending fork/subagent inheritance only if nobody has recorded a pin yet. */
   async inheritSessionIfUnpinned(childSessionId, parentSessionId) {
-    if (typeof childSessionId !== 'string' || childSessionId.length === 0) return null
-    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0 || parentSessionId === childSessionId) return null
+    if (!isUsableSessionId(childSessionId) || !isUsableSessionId(parentSessionId) || parentSessionId === childSessionId) return null
     await this.ready()
     const selection = usableSelection(selectionForSession(this.ctx, parentSessionId))
     const livePath = await this.workspacePathFor(parentSessionId)
     return this.mutate((state) => {
-      const existing = state.sessions[childSessionId]
-      if (isObject(existing) && typeof existing.profile === 'string' && state.profiles[existing.profile]) {
-        return effectiveProfile(state, existing.profile) || state.profiles[existing.profile]
+      const existing = ownSession(state.sessions, childSessionId)
+      if (existing !== null && typeof existing.profile === 'string' && ownProfile(state.profiles, existing.profile) !== null) {
+        return effectiveProfile(state, existing.profile) || ownProfile(state.profiles, existing.profile)
       }
-      const parent = state.sessions[parentSessionId]
-      const parentProfile = isObject(parent) && typeof parent.profile === 'string' && state.profiles[parent.profile] ? parent.profile : null
+      const parent = ownSession(state.sessions, parentSessionId)
+      const parentProfile = parent !== null && typeof parent.profile === 'string' && ownProfile(state.profiles, parent.profile) !== null ? parent.profile : null
       const profileId = parentProfile || this.resolveFor(selection, livePath, state)
-      if (!state.profiles[profileId]) return null
+      if (ownProfile(state.profiles, profileId) === null) return null
       state.sessions[childSessionId] = {
         profile: profileId,
-        mode: isObject(parent) && parent.mode === 'manual' ? 'manual' : 'auto',
-        provider: isObject(parent) && typeof parent.provider === 'string' ? parent.provider : (selection && typeof selection.provider === 'string' ? selection.provider : null),
-        model: isObject(parent) && typeof parent.model === 'string' ? parent.model : (selection && typeof selection.model === 'string' ? selection.model : null),
-        workspace: isObject(parent) && typeof parent.workspace === 'string' && parent.workspace.length > 0 ? parent.workspace : (livePath || null),
+        mode: parent !== null && parent.mode === 'manual' ? 'manual' : 'auto',
+        provider: parent !== null && typeof parent.provider === 'string' ? parent.provider : (selection && typeof selection.provider === 'string' ? selection.provider : null),
+        model: parent !== null && typeof parent.model === 'string' ? parent.model : (selection && typeof selection.model === 'string' ? selection.model : null),
+        workspace: parent !== null && typeof parent.workspace === 'string' && parent.workspace.length > 0 ? parent.workspace : (livePath || null),
         at: Date.now(),
       }
-      trimSessions(state)
-      return effectiveProfile(state, profileId) || state.profiles[profileId]
+      return effectiveProfile(state, profileId) || ownProfile(state.profiles, profileId)
     })
   }
 
@@ -2375,7 +2285,7 @@ class Store {
    */
   async profileForStep(sessionId, selection, session) {
     await this.ready()
-    const entry = typeof sessionId === 'string' && sessionId.length > 0 ? this.state.sessions[sessionId] : undefined
+    const entry = typeof sessionId === 'string' && sessionId.length > 0 ? ownSession(this.state.sessions, sessionId) : null
     const currentSelection = usableSelection(selection) || storedSelection(entry)
     const modelChanged = isObject(entry) && entry.mode === 'auto'
       && usableSelection(selection)
@@ -2396,16 +2306,17 @@ class Store {
   /** Re-resolve an auto session after an explicit model switch; manual stays fixed. */
   async repin(sessionId, selection, workspacePath) {
     await this.ready()
-    const existing = this.state.sessions[sessionId]
+    if (!isUsableSessionId(sessionId)) return this.profileFor(sessionId, selection)
+    const existing = ownSession(this.state.sessions, sessionId)
     if (!isObject(existing) || typeof existing.profile !== 'string') return this.profileFor(sessionId, selection)
     if (existing.mode === 'manual') return this.profileFor(sessionId, selection)
     const livePath = workspacePath === undefined ? await this.workspacePathFor(sessionId) : workspacePath
     const initialSelection = usableSelection(selection) || storedSelection(existing)
     return this.mutate((state) => {
-      const current = state.sessions[sessionId]
+      const current = ownSession(state.sessions, sessionId)
       if (!isObject(current) || typeof current.profile !== 'string' || current.mode === 'manual') {
-        if (isObject(current) && state.profiles[current.profile]) return effectiveProfile(state, current.profile) || state.profiles[current.profile]
-        return effectiveProfile(state, state.defaultProfile) || state.profiles[state.defaultProfile]
+        if (isObject(current) && ownProfile(state.profiles, current.profile) !== null) return effectiveProfile(state, current.profile) || ownProfile(state.profiles, current.profile)
+        return effectiveProfile(state, state.defaultProfile) || ownProfile(state.profiles, state.defaultProfile)
       }
       // Offline sessions have no live agent and no workspace registry. Falling
       // back to the saved workspace keeps a model switch from silently moving
@@ -2413,7 +2324,7 @@ class Store {
       const path = livePath || (typeof current.workspace === 'string' && current.workspace.length > 0 ? current.workspace : null)
       const currentSelection = usableSelection(selection) || storedSelection(current) || initialSelection
       const profileId = this.resolveFor(currentSelection, path, state)
-      const chosen = state.profiles[profileId] || state.profiles[state.defaultProfile]
+      const chosen = ownProfile(state.profiles, profileId) || ownProfile(state.profiles, state.defaultProfile)
       state.sessions[sessionId] = {
         profile: chosen.id,
         mode: 'auto',
@@ -2422,7 +2333,6 @@ class Store {
         workspace: path || null,
         at: Date.now(),
       }
-      trimSessions(state)
       return effectiveProfile(state, chosen.id) || chosen
     })
   }
@@ -2430,20 +2340,21 @@ class Store {
   /** Lock one session to a profile name; edits to that profile apply on the next step. */
   async pin(sessionId, selection, session) {
     await this.ready()
-    const existing = this.state.sessions[sessionId]
-    if (isObject(existing) && typeof existing.profile === 'string' && this.state.profiles[existing.profile]) {
-      return effectiveProfile(this.state, existing.profile) || this.state.profiles[existing.profile]
+    if (!isUsableSessionId(sessionId)) return this.profileFor(sessionId, selection)
+    const existing = ownSession(this.state.sessions, sessionId)
+    if (existing !== null && typeof existing.profile === 'string' && ownProfile(this.state.profiles, existing.profile) !== null) {
+      return effectiveProfile(this.state, existing.profile) || ownProfile(this.state.profiles, existing.profile)
     }
     const pathHint = await this.workspacePathFor(sessionId, session)
     const initialSelection = usableSelection(selection) || storedSelection(existing)
     return this.mutate((state) => {
-      const current = state.sessions[sessionId]
+      const current = ownSession(state.sessions, sessionId)
       const path = pathHint || (isObject(current) && typeof current.workspace === 'string' && current.workspace.length > 0 ? current.workspace : null)
       const currentSelection = usableSelection(selection) || storedSelection(current) || initialSelection
-      const profileId = isObject(current) && typeof current.profile === 'string' && current.profile !== 'auto' && state.profiles[current.profile]
+      const profileId = isObject(current) && typeof current.profile === 'string' && current.profile !== 'auto' && ownProfile(state.profiles, current.profile) !== null
         ? current.profile
         : this.resolveFor(currentSelection, path, state)
-      const chosen = state.profiles[profileId] || state.profiles[state.defaultProfile]
+      const chosen = ownProfile(state.profiles, profileId) || ownProfile(state.profiles, state.defaultProfile)
       state.sessions[sessionId] = {
         profile: chosen.id,
         mode: isObject(current) && current.mode === 'manual' ? 'manual' : 'auto',
@@ -2452,7 +2363,6 @@ class Store {
         workspace: path || null,
         at: Date.now(),
       }
-      trimSessions(state)
       return effectiveProfile(state, chosen.id) || chosen
     })
   }
@@ -2482,13 +2392,20 @@ function createCaptureStore(ctx) {
   // previous step's rows.
   const observedDuringStep = new Map()
   const skillsBySession = new Map()
+  const skillsInflight = new Map()
   const diskCaptures = new WeakSet()
   let globalCapture = null
+  let legacySource = null
   let loaded = false
+  let loadPromise = null
   let scanning = false
+  let scanPromise = null
+  let scanGeneration = 0
+  let sourcesReady = false
   let timer = null
   let inventoryTimer = null
   let rev = 0
+  let stageSeq = 0
   let presetCatalog = []
   const presetRowsById = new Map()
   let presetSources = new Map()
@@ -2568,7 +2485,9 @@ function createCaptureStore(ctx) {
       if (local && local.has(key)) return local.get(key)
       const global = globalMap.get(key)
       if (global !== undefined) return global
-      return originOf(channel, name, ownerId)
+      // Before the first scan publishes the source index every map is empty;
+      // defaulting host builtins/tools to the agent preset would mislabel them.
+      return sourcesReady ? originOf(channel, name, ownerId) : originOf(channel, name)
     }
     // A preset layer shadows same-named host entries (for example a preset
     // persona over deployment:persona-prefix), so the catalog names the first
@@ -2600,39 +2519,78 @@ function createCaptureStore(ctx) {
   }
 
   const trimBuilt = () => {
-    while (built.size > MAX_STAGED) {
-      const oldest = built.keys().next().value
-      built.delete(oldest)
-      skillsBySession.delete(oldest)
+    // Captures are kept for every session this process has seen; nothing is
+    // evicted just to satisfy a fixed cache size.
+  }
+
+  const skillsKey = (agent, sessionId, token) => {
+    const cwd = agent && agent.session && agent.session.header ? agent.session.header.cwd : null
+    return [sessionId, presetForAgent(agent) || '', typeof cwd === 'string' ? cwd : '', token === undefined ? '' : String(token)].join('\u0000')
+  }
+
+  const forgetSkills = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return
+    const prefix = sessionId + '\u0000'
+    for (const key of [...skillsBySession.keys()]) {
+      if (key === sessionId || key.startsWith(prefix)) skillsBySession.delete(key)
+    }
+    for (const key of [...skillsInflight.keys()]) {
+      if (key === sessionId || key.startsWith(prefix)) skillsInflight.delete(key)
     }
   }
 
   const load = async () => {
     if (loaded) return
-    loaded = true
-    try {
-      const found = await readStorageFileInfo(catalogPath(), legacyCatalogPath())
-      if (found === null) return
-      const raw = JSON.parse(found.text)
-      if (!isObject(raw) || raw.version !== CATALOG_VERSION || !isObject(raw.sessions)) return
-      for (const [sessionId, capture] of Object.entries(raw.sessions)) {
-        if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > MAX_SESSION_ID) continue
-        const normalized = normalizeCapture(capture)
-        if (normalized === null) continue
-        diskCaptures.add(normalized)
-        built.delete(sessionId)
-        built.set(sessionId, normalized)
-        trimBuilt()
+    if (loadPromise !== null) return loadPromise
+    loadPromise = (async () => {
+      try {
+        const generation = scanGeneration
+        const found = await readStorageFileInfo(catalogPath(), legacyCatalogPath())
+        if (found === null) return
+        const raw = JSON.parse(found.text)
+        if (!isObject(raw) || raw.version !== CATALOG_VERSION || !isObject(raw.sessions)) return
+        // A rescan that completed while the disk read was pending is newer than
+        // this document; never overwrite its published captures with old disk
+        // data. For the same generation keep any capture materialized meanwhile.
+        if (scanGeneration !== generation) return
+        for (const [sessionId, capture] of Object.entries(raw.sessions)) {
+          if (typeof sessionId !== 'string' || sessionId.length === 0) continue
+          const normalized = normalizeCapture(capture)
+          if (normalized === null) continue
+          if (built.has(sessionId)) continue
+          diskCaptures.add(normalized)
+          built.set(sessionId, normalized)
+          trimBuilt()
+        }
+        if (globalCapture === null) {
+          globalCapture = normalizeCapture(raw.global)
+          if (globalCapture !== null) diskCaptures.add(globalCapture)
+        }
+        bump()
+        // Rewrite only once: an older compact document, or one still living under
+        // the legacy path, needs the current location/format. A pretty catalog
+        // already at the primary path must not be rewritten on every startup.
+        const pretty = found.text.startsWith('{\n  "version": 1,\n') && found.text.endsWith('\n')
+        if (built.size > 0 || globalCapture !== null) {
+          if (found.info) legacySource = { path: found.path, info: found.info, text: found.text }
+          if (!pretty || legacySource !== null) schedulePersist()
+        }
+      } catch (error) {
+        // A missing file, malformed JSON or a version mismatch is the documented
+        // "start without persisted captures" fallback; other I/O failures are not.
+        if (error instanceof SyntaxError) return // Never forward JSON excerpts to the I/O logger.
+        if (error && typeof error.code === 'string' && error.code !== 'ENOENT') {
+          logFailure('catalog read failed; starting without persisted captures', { path: catalogPath(), legacy: legacyCatalogPath() }, error)
+        }
+      } finally {
+        loaded = true
       }
-      globalCapture = normalizeCapture(raw.global)
-      if (globalCapture !== null) diskCaptures.add(globalCapture)
-      bump()
-      // Rewrite only once: an older compact document, or one still living under
-      // the legacy path, needs the current location/format. A pretty catalog
-      // already at the primary path must not be rewritten on every startup.
-      const pretty = found.text.startsWith('{\n  "version": 1,\n') && found.text.endsWith('\n')
-      if ((!pretty || found.path === legacyCatalogPath()) && (built.size > 0 || globalCapture !== null)) schedulePersist()
-    } catch (error) { /* no persisted catalog */ }
+    })()
+    const pending = loadPromise
+    // Clear the in-flight handle only after completion so a later retry is
+    // possible if the read failed; successful loads short-circuit on `loaded`.
+    pending.then(() => { if (loadPromise === pending) loadPromise = null }, () => { if (loadPromise === pending) loadPromise = null })
+    return pending
   }
 
   const hostInfo = (session) => {
@@ -2667,19 +2625,28 @@ function createCaptureStore(ctx) {
 
   /** Deduplicated skill summaries; the host caches collection, and this TTL
    * keeps a 30 s panel poll from re-entering it on every materialize. */
-  const skillSummaries = async (agent, sessionId) => {
-    const cached = skillsBySession.get(sessionId)
+  const skillSummaries = async (agent, sessionId, token) => {
+    const key = skillsKey(agent, sessionId, token)
+    const cached = skillsBySession.get(key)
     if (cached && Date.now() - cached.at < SKILLS_TTL_MS) return cached.list
-    const service = ctx.get('skills')
-    const options = { scope: agent }
-    const cwd = agent && agent.session && agent.session.header ? agent.session.header.cwd : null
-    if (typeof cwd === 'string' && cwd.length > 0) options.cwd = cwd
-    let list = []
-    if (service && typeof service.list === 'function') {
-      try { list = (await service.list(options)) || [] } catch (error) { list = [] }
-    }
-    skillsBySession.set(sessionId, { at: Date.now(), list })
-    return list
+    const inflight = skillsInflight.get(key)
+    if (inflight !== undefined) return inflight
+    const request = (async () => {
+      const service = ctx.get('skills')
+      const options = { scope: agent }
+      const cwd = agent && agent.session && agent.session.header ? agent.session.header.cwd : null
+      if (typeof cwd === 'string' && cwd.length > 0) options.cwd = cwd
+      let list = []
+      if (service && typeof service.list === 'function') {
+        try { list = (await service.list(options)) || [] } catch (error) { list = [] }
+      }
+      skillsBySession.set(key, { at: Date.now(), list })
+      return list
+    })()
+    skillsInflight.set(key, request)
+    const done = () => { if (skillsInflight.get(key) === request) skillsInflight.delete(key) }
+    request.then(done, done)
+    return request
   }
 
   const rowOf = (source, channel, appliedByName, variables, ownerId, channelConfig) => {
@@ -2713,7 +2680,11 @@ function createCaptureStore(ctx) {
   const build = (entry, skillList) => {
     const { profile, pristine, applied, session } = entry
     const variables = isObject(applied.variables) ? applied.variables : {}
-    const ownerId = presetForAgent(entry.agent) || (typeof entry.presetId === 'string' && entry.presetId.length > 0 ? entry.presetId : null)
+    // Prefer the preset recorded with the step. A later agent-preset switch
+    // must not re-attribute an already assembled step to the new preset.
+    const ownerId = (typeof entry.presetId === 'string' && entry.presetId.length > 0)
+      ? entry.presetId
+      : presetForAgent(entry.agent)
     // The executor, not the preset, decides whether tool schemas are sent: read
     // the pristine assembly so disabling tools:sdk no longer reclassifies a PTC
     // session as native and re-counts every tool schema it does not send.
@@ -2907,26 +2878,35 @@ function createCaptureStore(ctx) {
     if (!entry) return built.get(sessionId) || null
     if (entry.capture !== null) return entry.capture
     if (entry.building !== null) return entry.building
-    const attempt = (async () => {
+    let resolveDeferred
+    let rejectDeferred
+    const deferred = new Promise((resolve, reject) => {
+      resolveDeferred = resolve
+      rejectDeferred = reject
+    })
+    entry.building = deferred
+    const run = async () => {
       let current = entry
-      let skillList = await skillSummaries(current.agent, sessionId)
+      let skillList = await skillSummaries(current.agent, sessionId, current.seq)
       // A newer admitted step may land while skills.list() is awaited. Never
       // publish this stale capture over the newer stage; rebuild against the
       // current staged entry instead.
       while (true) {
         const latest = staged.get(sessionId)
         if (latest !== current) {
-          current.building = null
+          if (current.building === deferred) current.building = null
           if (!latest) return built.get(sessionId) || null
           if (latest.capture !== null) return latest.capture
-          if (latest.building !== null) return latest.building
+          if (latest.building !== null && latest.building !== deferred) return latest.building
           current = latest
-          skillList = await skillSummaries(current.agent, sessionId)
+          current.building = deferred
+          skillList = await skillSummaries(current.agent, sessionId, current.seq)
           continue
         }
+        if (current.capture !== null) return current.capture
         const capture = build(current, skillList)
         current.capture = capture
-        current.building = null
+        if (current.building === deferred) current.building = null
         built.delete(sessionId)
         built.set(sessionId, capture)
         trimBuilt()
@@ -2934,12 +2914,14 @@ function createCaptureStore(ctx) {
         schedulePersist()
         return capture
       }
-    })()
-    entry.building = attempt
-    return attempt.catch((error) => {
-      entry.building = null
-      throw error
+    }
+    run().then(resolveDeferred, (error) => {
+      for (const candidate of [entry, staged.get(sessionId)]) {
+        if (candidate && candidate.building === deferred) candidate.building = null
+      }
+      rejectDeferred(error)
     })
+    return deferred
   }
 
   const readSessionCapture = async (sessionId) => {
@@ -2950,100 +2932,57 @@ function createCaptureStore(ctx) {
     return newest || null
   }
 
-  const truncate = (capture, caps) => {
-    let cut = false
-    const clip = (value, limit) => {
-      if (typeof value !== 'string' || value.length <= limit) return value
-      cut = true
-      return value.slice(0, limit)
-    }
-    const row = (entry) => {
-      if (!isObject(entry)) return entry
-      const limit = entry.channel === 'tools' ? caps.tool : caps.text
-      return { ...entry, source: clip(entry.source, caps.source), text: clip(entry.text, limit) }
-    }
-    const next = { ...capture }
-    for (const key of ['sections', 'contexts', 'tools', 'skills', 'messages']) {
-      if (Array.isArray(capture[key])) next[key] = capture[key].map(row)
-    }
-    if (cut) next.truncated = true
-    return next
-  }
-
-  const CAPS = { source: 2000, text: 12000, tool: 6000 }
-  const ZERO_CAPS = { source: 0, text: 0, tool: 0 }
-
-  const catalogDocument = (ids, caps) => {
-    const document = { version: CATALOG_VERSION, at: Date.now(), sessions: Object.create(null), global: null, truncated: false }
-    let cut = false
+  const catalogText = (ids) => {
+    const sessions = Object.create(null)
     for (const id of ids) {
       const capture = built.get(id)
       if (!capture) continue
-      if (caps === null) {
-        document.sessions[id] = capture
-      } else {
-        const bounded = truncate(capture, caps)
-        if (bounded.truncated === true) cut = true
-        document.sessions[id] = bounded
-      }
+      sessions[id] = capture
     }
-    if (globalCapture !== null) document.global = caps === null ? globalCapture : truncate(globalCapture, caps)
-    document.truncated = cut
-    return document
+    return JSON.stringify({ version: CATALOG_VERSION, at: Date.now(), sessions, global: globalCapture, truncated: false }, null, 2) + '\n'
   }
 
-  const catalogText = (document) => JSON.stringify(document, null, 2) + '\n'
-  const bytes = (document) => Buffer.byteLength(catalogText(document), 'utf8')
-
   const boundedCatalog = () => {
-    let ids = Array.from(built.keys()).slice(-PERSIST_SESSIONS)
-    let document = catalogDocument(ids, null)
-    if (bytes(document) <= MAX_CAPTURE_BYTES) return document
-    // Over budget: one capped pass, then drop the oldest sessions, then empty
-    // the text. Two fallbacks instead of the four progressive passes 0.1.x used.
-    document = catalogDocument(ids, CAPS)
-    document.truncated = true
-    while (ids.length > 1 && bytes(document) > MAX_CAPTURE_BYTES) {
-      ids = ids.slice(1)
-      document = catalogDocument(ids, CAPS)
-      document.truncated = true
-    }
-    if (bytes(document) > MAX_CAPTURE_BYTES) {
-      document = catalogDocument(ids, ZERO_CAPS)
-      document.truncated = true
-    }
-    return document
+    return catalogText(Array.from(built.keys()))
   }
 
   const persistNow = async () => {
     if (built.size === 0 && globalCapture === null) return
+    let temporary = null
     try {
       const path = catalogPath()
+      const legacy = legacySource
+      const text = boundedCatalog()
+      if (text === null) return
       await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-      const document = boundedCatalog()
-      if (Object.keys(document.sessions).length === 0 && document.global === null) return
-      const temporary = path + '.tmp-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
-      await writeFile(temporary, catalogText(document), { encoding: 'utf8', mode: 0o600 })
+      temporary = path + '.tmp-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 })
       await rename(temporary, path)
-      // The legacy copy is compact JSON; rename it so a stale one-line
-      // catalog.json cannot be mistaken for the live file.
-      await retireLegacyFile(legacyCatalogPath())
+      temporary = null
+      if (legacy !== null && legacy === legacySource) {
+        legacySource = null
+        await retireLegacyFile(legacy)
+      }
     } catch (error) {
-      console.warn('[context-presets] catalog persist failed', error)
+      if (temporary !== null) {
+        try { await unlink(temporary) } catch (cleanupError) { /* already gone */ }
+      }
+      logFailure('catalog persist failed', { path: catalogPath() }, error)
     }
   }
 
   const schedulePersist = () => {
     if (timer !== null) return
-    timer = setTimeout(() => { timer = null; void persistNow() }, PERSIST_DEBOUNCE_MS)
+    timer = setTimeout(() => { timer = null; void persistNow() }, persistDebounceMs())
   }
 
   const rescan = async () => {
-    await load()
-    if (scanning) return globalCapture
+    if (scanPromise !== null) return scanPromise
     scanning = true
     let presetLeases = []
-    try {
+    const promise = (async () => {
+      try {
+        await load()
       // The entries page must show every entry DSH knows about, not only the
       // global diagnostic scope. Assemble the global layer and every live
       // agent scope, then union tools and skills across those scopes. This is
@@ -3464,26 +3403,33 @@ function createCaptureStore(ctx) {
       presetCatalog = presetInfo.catalog
       presetRowsById.clear()
       for (const [id, item] of presetInfo.rowsById) presetRowsById.set(id, item)
+      sourcesReady = true
+      scanGeneration += 1
       // A scan carries no session and no profile, so it must not replace a
       // session capture; it only feeds clients that have no session.
       globalCapture = capture
       bump()
       schedulePersist()
       return capture
-    } finally {
-      await releasePresetLeases(presetLeases)
-      scanning = false
-    }
+      } finally {
+        await releasePresetLeases(presetLeases)
+        scanning = false
+        if (scanPromise === promise) scanPromise = null
+      }
+    })()
+    scanPromise = promise
+    return promise
   }
 
   const scheduleInventoryFor = (rows) => {
     // A new injection kind should show up in the global entries page without
     // waiting for the panel's 30s TTL. Coalesce bursts into one scan.
+    if (inventoryTimer !== null || rows.length === 0) return
     const known = new Set((globalCapture && Array.isArray(globalCapture.messages) ? globalCapture.messages : []).map((row) => row && row.name))
-    if (inventoryTimer === null && rows.some((row) => isObject(row) && !known.has(row.name))) {
+    if (rows.some((row) => isObject(row) && !known.has(row.name))) {
       inventoryTimer = setTimeout(() => {
         inventoryTimer = null
-        void rescan().catch((error) => console.warn('[context-presets] inventory refresh failed', error))
+        void rescan().catch((error) => logFailure('inventory refresh failed', {}, error))
       }, 1200)
     }
   }
@@ -3504,11 +3450,19 @@ function createCaptureStore(ctx) {
       const liveSdkNames = liveSdkSchemas instanceof Map
         ? new Set(liveSdkSchemas.keys())
         : (ptc ? visibleServiceToolNames(ctx.tools, context.scope) : null)
-      const sdkNames = liveSdkNames instanceof Set ? new Set(liveSdkNames) : null
-      const sdkDefinitions = liveSdkSchemas instanceof Map ? Array.from(liveSdkSchemas.values()) : null
+      // An explicit empty declarations array admits no tool at all, including
+      // the PTC program entry, so no SDK binding is reachable for that step.
+      const emptyAdmission = ptc && admitted instanceof Set && admitted.size === 0
+      const sdkNames = emptyAdmission
+        ? new Set()
+        : (liveSdkNames instanceof Set ? new Set(liveSdkNames) : null)
+      const sdkDefinitions = emptyAdmission
+        ? []
+        : (liveSdkSchemas instanceof Map ? Array.from(liveSdkSchemas.values()) : null)
       const sdkSnapshotTaken = ptc
       pending.delete(sessionId)
       pending.set(sessionId, {
+        seq: ++stageSeq,
         sessionId,
         agent,
         session: agent && agent.session ? agent.session : null,
@@ -3531,7 +3485,6 @@ function createCaptureStore(ctx) {
         capture: null,
         building: null,
       })
-      while (pending.size > MAX_STAGED) pending.delete(pending.keys().next().value)
     },
     beginStep(sessionId) {
       observedDuringStep.set(sessionId, [])
@@ -3557,15 +3510,16 @@ function createCaptureStore(ctx) {
         ignoreObservation.add(sessionId)
         return false
       }
+      // A successful admission supersedes any earlier missing-candidate step;
+      // do not keep suppressing direct session observations for this session.
+      ignoreObservation.delete(sessionId)
       messagesBySession.delete(sessionId)
       messagesBySession.set(sessionId, merged)
-      while (messagesBySession.size > MAX_STAGED) messagesBySession.delete(messagesBySession.keys().next().value)
       candidate.messages = merged
       candidate.capture = null
       candidate.building = null
       staged.delete(sessionId)
       staged.set(sessionId, candidate)
-      while (staged.size > MAX_STAGED) staged.delete(staged.keys().next().value)
       bump()
       scheduleInventoryFor(merged)
       return true
@@ -3610,7 +3564,6 @@ function createCaptureStore(ctx) {
       const next = current.concat([row])
       messagesBySession.delete(sessionId)
       messagesBySession.set(sessionId, next)
-      while (messagesBySession.size > MAX_STAGED) messagesBySession.delete(messagesBySession.keys().next().value)
       const entry = staged.get(sessionId)
       if (entry) {
         entry.messages = next
@@ -3631,10 +3584,14 @@ function createCaptureStore(ctx) {
     },
     rescan,
     revision,
+    forgetSkills,
     ensure: async () => {
       await load()
       if (globalCapture !== null && Date.now() - Number(globalCapture.at) < INVENTORY_TTL_MS) return null
-      try { return await rescan() } catch (error) { return null }
+      try { return await rescan() } catch (error) {
+        logFailure('capture rescan failed', {}, error)
+        return null
+      }
     },
     scanning: () => scanning,
     isStale: (capture) => capture !== null && capture !== undefined && diskCaptures.has(capture),
@@ -3721,7 +3678,24 @@ function publicCapture(capture, stale) {
 }
 
 // ---------------------------------------------------------------- RPC helpers
-const foldError = (error) => ({ ok: false, error: { code: 'context-presets/error', message: String(error && error.message ? error.message : error), details: {} } })
+function foldError(error, endpoint, payload) {
+  const message = String(error && error.message ? error.message : error)
+  let code = 'context-presets/error'
+  // A competing writer is an expected refusal. Return its diagnostic without
+  // logging every failed attempt; permission and I/O errors need a breadcrumb.
+  if (error?.code === 'context-presets/lock-busy') {
+    code = error.code
+  } else if (['context-presets/lock-permission', 'context-presets/lock-io', 'context-presets/write-io'].includes(error?.code)) {
+    code = error.code
+    const writing = code === 'context-presets/write-io'
+    logFailure(writing ? 'state persist failed' : 'state lock failed', {
+      endpoint, session: typeof payload?.session === 'string' ? payload.session : '',
+      path: statePath() + (writing ? '' : '.lock'),
+      errno: Number.isInteger(error.cause?.errno) ? error.cause.errno : undefined,
+    }, { code, message })
+  }
+  return { ok: false, error: { code, message, details: {} } }
+}
 
 const revisionOf = (store, captureStore) => store.revision() + ':' + captureStore.revision()
 const readView = (body) => (isObject(body) && body.view === 'chip' ? 'chip' : 'panel')
@@ -3742,9 +3716,8 @@ function listWorkspaces(ctx) {
       rows.push({
         id: typeof workspace.id === 'string' && workspace.id.length > 0 ? workspace.id : path,
         path,
-        title: typeof workspace.title === 'string' ? workspace.title.slice(0, 400) : '',
+        title: typeof workspace.title === 'string' ? workspace.title : '',
       })
-      if (rows.length >= MAX_BINDINGS) break
     }
   } catch (error) { /* workspace registry is optional */ }
   return rows
@@ -3753,7 +3726,7 @@ function listWorkspaces(ctx) {
 function profileIdOf(incoming) {
   if (!isObject(incoming) || typeof incoming.id !== 'string') throw new Error('profile id is required')
   const id = incoming.id.trim()
-  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(id)) throw new Error('profile id must be 1-64 letters, digits, - or _')
+  if (id.length === 0) throw new Error('profile id is required')
   return id
 }
 
@@ -3770,8 +3743,8 @@ async function snapshot(store, captureStore, sessionId, ctx, clientSelection, vi
   const state = store.state
   const stateRev = store.revision()
   const captureRev = sessionWithRev.rev
-  const session = typeof sessionId === 'string' && state.sessions[sessionId] ? state.sessions[sessionId] : null
-  const pinned = isObject(session) && typeof session.profile === 'string' && isObject(state.profiles[session.profile])
+  const session = typeof sessionId === 'string' ? ownSession(state.sessions, sessionId) : null
+  const pinned = session !== null && typeof session.profile === 'string' && ownProfile(state.profiles, session.profile) !== null
   const liveSelection = usableSelection(clientSelection) || (typeof sessionId === 'string' ? selectionForSession(ctx, sessionId) : null)
   const captureSelection = sessionCapture && sessionCapture.sessionId === sessionId && typeof sessionCapture.model === 'string' ? { model: sessionCapture.model } : null
   const selection = liveSelection || captureSelection || storedSelection(session)
@@ -3779,8 +3752,8 @@ async function snapshot(store, captureStore, sessionId, ctx, clientSelection, vi
   const workspacePath = resolvedWorkspace || storedWorkspace
   const matched = store.bindingFor(selection, workspacePath, state)
   const matchedWorkspace = matched && typeof matched.workspace === 'string' ? matched.workspace : ''
-  const workspaceBinding = matched && matchedWorkspace.length > 0 && state.profiles[matched.profile] ? matched.profile : null
-  const manualProfile = isObject(session) && session.mode === 'manual' && state.profiles[session.profile] ? session.profile : null
+  const workspaceBinding = matched && matchedWorkspace.length > 0 && ownProfile(state.profiles, matched.profile) !== null ? matched.profile : null
+  const manualProfile = session !== null && session.mode === 'manual' && ownProfile(state.profiles, session.profile) !== null ? session.profile : null
   const base = {
     ok: true,
     rev: stateRev + ':' + captureRev,
@@ -3807,8 +3780,7 @@ async function snapshot(store, captureStore, sessionId, ctx, clientSelection, vi
   return {
     ...base,
     profiles: Object.values(state.profiles).map((profile) => effectiveProfile(state, profile.id)).filter(isObject),
-    bindings: state.bindings.map((binding, index) => ({ ...binding, invalid: bindingShadowed(state.bindings, index) })),
-    bindingsRev: bindingsDigest(state.bindings),
+    bindings: state.bindings.map((binding) => ({ ...binding })),
     workspaces: listWorkspaces(ctx),
     stale: captureStore.isStale(sessionCapture),
     scanning: captureStore.scanning(),
@@ -3824,7 +3796,7 @@ function findRow(capture, channel, name) {
 }
 
 async function syncAutoSelection(store, captureStore, ctx, sessionId, clientSelection) {
-  const session = store.state.sessions[sessionId]
+  const session = ownSession(store.state.sessions, sessionId)
   if (!isObject(session) || typeof session.profile !== 'string' || session.mode === 'manual') return
   const live = usableSelection(clientSelection) || selectionForSession(ctx, sessionId) || storedSelection(session)
   if (!live || typeof live.model !== 'string' || live.model.length === 0) return
@@ -3836,8 +3808,8 @@ async function syncAutoSelection(store, captureStore, ctx, sessionId, clientSele
   }
   if (previous === null) {
     await store.mutate((state) => {
-      const current = state.sessions[sessionId]
-      if (!isObject(current)) return
+      const current = ownSession(state.sessions, sessionId)
+      if (!isObject(current) || current.mode === 'manual' || current.model) return
       current.model = live.model
       if (typeof live.provider === 'string') current.provider = live.provider
     })
@@ -3865,6 +3837,7 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
       }
       case 'sync-selection': {
         if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('session is required')
+        sessionIdOf(sessionId)
         const clientSelection = rpcSelection(body)
         await syncAutoSelection(store, captureStore, ctx, sessionId, clientSelection)
         await refreshLive(sessionId, clientSelection)
@@ -3890,7 +3863,11 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
         const parent = typeof body.parent === 'string' ? body.parent : ''
         const child = typeof body.child === 'string' ? body.child : ''
         if (parent.length === 0 || child.length === 0) throw new Error('parent and child are required')
-        const profile = await store.inheritSession(child, parent)
+        sessionIdOf(parent, 'parent session id')
+        sessionIdOf(child, 'child session id')
+        // An explicit RPC must never overwrite a choice the child already
+        // recorded (a manual switch or an earlier inheritance retry).
+        const profile = await store.inheritSessionIfUnpinned(child, parent)
         await refreshLive(child)
         return { ok: true, profile: profile && typeof profile.id === 'string' ? profile.id : null }
       }
@@ -3908,17 +3885,12 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
         const hasBindingEdit = unifiedBindings
           ? bindings !== null
           : bindings !== null || legacyWorkspaceBindings !== null
-        // A new profile must not silently overwrite one another browser created
-        // from the same stale snapshot. The caller marks the ids it believes are
-        // new; the lock re-checks that belief before anything is written.
-        const createIds = Array.isArray(body.createIds)
-          ? body.createIds.filter((id) => typeof id === 'string' && id.length > 0)
-          : []
-        // Validate and normalize every profile before touching live state: a
-        // throw midway would otherwise leave unpersisted edits in memory.
+        // Normalize every profile before touching live state.
+        const rawById = new Map()
         const normalized = incoming.map((raw) => {
           const id = profileIdOf(raw)
           validateSubmittedProfile(raw)
+          rawById.set(id, raw)
           return normalizeProfile({ ...raw, id }, id)
         })
         // Resolve session workspaces before taking the write lock. Any session
@@ -3926,32 +3898,16 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
         // mutation, so the binding edit, profile edit, and auto-session repin
         // all land in the same candidate state and the same atomic write.
         const rebindPaths = hasBindingEdit ? await store.autoSessionPaths() : null
-        let acceptedBindingsRev = null
         await store.mutate((state) => {
           const ids = new Set(Object.keys(state.profiles))
           for (const profile of normalized) ids.add(profile.id)
-          if (ids.size > MAX_PROFILES) throw new Error('too many profiles')
           const idList = Array.from(ids)
-          for (const id of createIds) if (state.profiles[id]) throw new Error('profile already exists: ' + id)
-          // Binding submissions carry the revision of the table they were
-          // edited from. Two panels editing the same table cannot silently
-          // overwrite each other with whole-table replacements.
-          if (hasBindingEdit) {
-            const baseRev = typeof body.bindingsBaseRev === 'string' ? body.bindingsBaseRev : ''
-            if (baseRev.length === 0) throw new Error('bindings baseline is required; reload the panel before editing bindings')
-            if (baseRev !== bindingsDigest(state.bindings)) throw new Error('bindings changed on the server since they were loaded; discard the binding draft, then reapply your edits')
-          }
-          // Validate the binding table before mutating any profile: a throw
-          // after state.profiles was written would leave unpersisted edits in
-          // memory, and a later refresh with the same file stamp would keep
-          // them. Existence is all normalizeBinding needs from the profile map.
-          const provisional = { ...state.profiles }
+          // Build bindings before mutating profiles.
+          const provisional = Object.assign(safeMap(), state.profiles)
           for (const profile of normalized) provisional[profile.id] = profile
           let nextBindings = null
           const buildBindings = (rows) => {
-            const result = normalizeBindings(rows, provisional)
-            if (result.dropped > 0) throw new Error('too many bindings (max ' + MAX_BINDINGS + ')')
-            return result.bindings
+            return normalizeBindings(rows, provisional).bindings
           }
           if (unifiedBindings && bindings !== null) {
             nextBindings = buildBindings(bindings)
@@ -3970,67 +3926,59 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
               return hasWorkspace ? legacyWorkspaceBindings === null : bindings === null
             })
             const nextWorkspace = legacyWorkspaceBindings !== null
-              ? legacyWorkspaceBindings.map((row) => (isObject(row) ? { ...row, workspace: row.path } : row))
+              ? legacyWorkspaceBindings.map((row) => (isObject(row)
+                ? { ...row, workspace: row.path !== undefined ? row.path : row.workspace }
+                : row))
               : []
             nextBindings = buildBindings([...nextWorkspace, ...kept, ...(bindings || [])])
           }
-          const ordered = normalized.slice().sort((left, right) => profileDepth(left.id, idList) - profileDepth(right.id, idList))
-          for (const profile of ordered) {
-            const parentId = parentForSubmission(state, profile, idList)
-            if (parentId !== null) {
-              state.profiles[profile.id] = normalizeBranchProfile(state, profile, parentId, true)
-            } else {
-              delete profile.own
-              profile.parentId = null
-              state.profiles[profile.id] = profile
-            }
+          const submittedById = new Map(normalized.map((profile) => [profile.id, profile]))
+          const parentById = new Map()
+          for (const profile of normalized) parentById.set(profile.id, parentForSubmission(state, profile, idList, rawById.get(profile.id)))
+          const ordered = []
+          const marks = new Map()
+          const visit = (id) => {
+            const mark = marks.get(id)
+            if (mark === 2) return
+            if (mark === 1) throw new Error('profile tree contains a cycle')
+            marks.set(id, 1)
+            const parentId = parentById.get(id) || null
+            if (parentId !== null && submittedById.has(parentId)) visit(parentId)
+            marks.set(id, 2)
+            ordered.push(submittedById.get(id))
           }
-          // A parent edit changes every descendant's effective config. Rewrite
-          // the stored deltas now so a later parent toggle cannot resurrect an
-          // ownership the branch already lost.
-          for (const profile of ordered) renormalizeDescendants(state, profile.id, true)
-          validateMergedProfiles(state)
+          for (const profile of normalized) visit(profile.id)
+          for (const profile of ordered) {
+            const parentId = parentById.get(profile.id) || null
+            delete profile.own
+            profile.parentId = parentId
+            state.profiles[profile.id] = profile
+          }
+          for (const profile of ordered) renormalizeDescendants(state, profile.id)
           if (nextBindings !== null) {
             state.bindings = nextBindings
-            acceptedBindingsRev = bindingsDigest(state.bindings)
-            // A binding edit must reach sessions that were pinned under the old
-            // table; otherwise a newly added workspace binding only applies to
-            // future sessions and looks broken. Fold this into the same
-            // atomic write so a second mutation cannot fail after the first
-            // already committed.
             store.rebindSessionsInState(state, rebindPaths)
           }
-          trimSessions(state)
         })
         // Resolve every live agent now. agent/pre-step runs after tools.resolve,
         // so waiting for it would leave the next step's prompt and tool list on
         // different presets.
         await refreshLive()
-        const result = await snapshot(store, captureStore, sessionId, ctx, null, view)
-        if (acceptedBindingsRev !== null) result.bindingsAcceptedRev = acceptedBindingsRev
-        return result
+        return snapshot(store, captureStore, sessionId, ctx, null, view)
       }
       case 'save-profile': {
         const incoming = body.profile
         const id = profileIdOf(incoming)
         validateSubmittedProfile(incoming)
-        const createOnly = body.createOnly === true
         await store.mutate((state) => {
-          if (createOnly && state.profiles[id]) throw new Error('profile already exists: ' + id)
-          if (!state.profiles[id] && Object.keys(state.profiles).length >= MAX_PROFILES) throw new Error('too many profiles')
           const ids = new Set(Object.keys(state.profiles))
           ids.add(id)
           const profile = normalizeProfile({ ...incoming, id }, id)
-          const parentId = parentForSubmission(state, profile, Array.from(ids))
-          if (parentId !== null) {
-            state.profiles[id] = normalizeBranchProfile(state, profile, parentId, true)
-          } else {
-            delete profile.own
-            profile.parentId = null
-            state.profiles[id] = profile
-          }
-          renormalizeDescendants(state, id, true)
-          validateMergedProfiles(state)
+          const parentId = parentForSubmission(state, profile, Array.from(ids), incoming)
+          delete profile.own
+          profile.parentId = parentId
+          state.profiles[id] = profile
+          renormalizeDescendants(state, id)
         })
         await refreshLive()
         return snapshot(store, captureStore, sessionId, ctx, null, view)
@@ -4038,7 +3986,7 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
       case 'delete-profile': {
         const id = typeof body.id === 'string' ? body.id : ''
         await store.mutate((state) => {
-          if (!state.profiles[id]) throw new Error('profile not found')
+          if (ownProfile(state.profiles, id) === null) throw new Error('profile not found')
           // A branch has no meaning without its parent, so deleting a profile
           // deletes its whole subtree. Refuse a delete that would leave none.
           const doomed = profileSubtreeIds(state.profiles, id)
@@ -4048,7 +3996,7 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
           for (const profile of Object.values(state.profiles)) {
             if (profileParentOf(state.profiles, profile.id) === null) delete profile.own
           }
-          if (doomedIds.has(state.defaultProfile) || !state.profiles[state.defaultProfile]) {
+          if (doomedIds.has(state.defaultProfile) || ownProfile(state.profiles, state.defaultProfile) === null) {
             state.defaultProfile = Object.keys(state.profiles)[0]
           }
           for (const binding of state.bindings) if (doomedIds.has(binding.profile)) binding.profile = state.defaultProfile
@@ -4062,23 +4010,27 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
       case 'set-default': {
         const id = typeof body.id === 'string' ? body.id : ''
         await store.mutate((state) => {
-          if (!state.profiles[id]) throw new Error('profile not found')
+          if (ownProfile(state.profiles, id) === null) throw new Error('profile not found')
           state.defaultProfile = id
         })
         await refreshLive()
         return snapshot(store, captureStore, sessionId, ctx, null, view)
       }
       case 'set-session': {
-        const profile = typeof body.profile === 'string' ? body.profile : 'auto'
+        const explicitAuto = body.profile === null || body.profile === undefined || body.profile === ''
+        const requested = typeof body.profile === 'string' ? body.profile : 'auto'
+        const isAuto = explicitAuto || (requested === 'auto' && ownProfile(store.state.profiles, 'auto') === null)
+        const profile = isAuto ? 'auto' : requested
         if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('session id is required')
-        if (profile !== 'auto' && !store.state.profiles[profile]) throw new Error('profile not found')
+        sessionIdOf(sessionId, 'session id')
+        if (!isAuto && ownProfile(store.state.profiles, profile) === null) throw new Error('profile not found')
         const lastModel = captureStore.lastModel(sessionId)
         const clientSelection = rpcSelection(body)
         const liveSelection = selectionForSession(ctx, sessionId)
         const captureSelection = typeof lastModel === 'string' && lastModel.length > 0 ? { model: lastModel } : null
-        const existing = store.state.sessions[sessionId]
+        const existing = ownSession(store.state.sessions, sessionId)
         const selection = clientSelection || liveSelection || captureSelection || storedSelection(existing)
-        if (profile === 'auto' && (!isObject(existing) || typeof existing.profile !== 'string')) {
+        if (isAuto && (!isObject(existing) || typeof existing.profile !== 'string')) {
           if (isObject(existing)) await store.mutate((state) => { delete state.sessions[sessionId] })
           await refreshLive(sessionId, clientSelection)
           return snapshot(store, captureStore, sessionId, ctx, clientSelection, view)
@@ -4086,18 +4038,17 @@ function handleRpc(store, captureStore, ctx, refreshLive = async () => {}) {
         const workspacePath = await store.workspacePathFor(sessionId)
           || (isObject(existing) && typeof existing.workspace === 'string' ? existing.workspace : null)
         await store.mutate((state) => {
-          const autoId = profile === 'auto' ? store.resolveFor(selection, workspacePath, state) : null
-          const id = profile === 'auto' ? autoId : profile
-          const chosen = state.profiles[id] || state.profiles[state.defaultProfile]
+          const autoId = isAuto ? store.resolveFor(selection, workspacePath, state) : null
+          const id = isAuto ? autoId : profile
+          const chosen = ownProfile(state.profiles, id) || ownProfile(state.profiles, state.defaultProfile)
           state.sessions[sessionId] = {
             profile: chosen.id,
-            mode: profile === 'auto' ? 'auto' : 'manual',
+            mode: isAuto ? 'auto' : 'manual',
             provider: selection && typeof selection.provider === 'string' ? selection.provider : null,
             model: selection && typeof selection.model === 'string' ? selection.model : null,
             workspace: workspacePath || null,
             at: Date.now(),
           }
-          trimSessions(state)
         })
         await refreshLive(sessionId, selection)
         return snapshot(store, captureStore, sessionId, ctx, clientSelection, view)
@@ -4118,20 +4069,19 @@ export function apply(ctx) {
   let shuttingDown = false
 
   void store.ready()
-    .then(() => retireLegacyStorage(store))
     .then(() => store.rebindAutoSessions())
-    .catch((error) => console.warn('[context-presets] init failed', error))
+    .catch((error) => logFailure('init failed', {}, error))
   ctx.effect(() => {
-    const timer = setTimeout(() => { void captureStore.rescan().catch((error) => console.warn('[context-presets] catalog init failed', error)) }, 1500)
+    const timer = setTimeout(() => { void captureStore.rescan().catch((error) => logFailure('catalog init failed', {}, error)) }, 1500)
     return () => {
       clearTimeout(timer)
-      void captureStore.dispose().catch((error) => console.warn('[context-presets] catalog flush failed', error))
+      void captureStore.dispose().catch((error) => logFailure('catalog flush failed', {}, error))
     }
   })
 
   const isPinned = (sessionId) => {
-    const session = store.state ? store.state.sessions[sessionId] : null
-    return isObject(session) && typeof session.profile === 'string' && isObject(store.state.profiles[session.profile])
+    const session = store.state ? ownSession(store.state.sessions, sessionId) : null
+    return session !== null && typeof session.profile === 'string' && ownProfile(store.state.profiles, session.profile) !== null
   }
 
   // A cached pinned flag can outlive the persisted session entry when the
@@ -4180,7 +4130,11 @@ export function apply(ctx) {
       return applied
     } catch (error) {
       if (sessionId !== null) captureStore.discardStep(sessionId)
-      console.warn('[context-presets] apply failed', error)
+      const selection = isObject(context) && isObject(context.modelSelection) ? context.modelSelection : null
+      const fallbackSession = sessionId !== null
+        ? sessionId
+        : (isObject(context) && isObject(context.agent) && isObject(context.agent.session) && context.agent.session.id ? String(context.agent.session.id) : '')
+      logFailure('system-prompt apply failed', sessionLogContext(fallbackSession, null, selection, ''), error)
       return resolved
     }
   })
@@ -4201,10 +4155,19 @@ export function apply(ctx) {
       } catch (error) { /* already gone */ }
     }
     releaseHandles(entry.toolHandles)
+    releaseSkills(entry)
+  }
+
+  const releaseSkills = (entry) => {
     releaseHandles(entry.skillHandles)
+    const fiber = entry.skillFiber
+    entry.skillFiber = null
+    if (fiber === null || fiber === undefined) return
+    try { void fiber.dispose() } catch (error) { /* already gone */ }
   }
 
   const releaseContext = (entry) => {
+    entry.contextPlan = null
     releaseHandles(entry.contextHandles)
     const fiber = entry.contextFiber
     entry.contextFiber = null
@@ -4240,10 +4203,10 @@ export function apply(ctx) {
     return ''
   }
 
-  const shadowSkill = (entry, skillsService, name) => {
-    if (!isObject(entry) || typeof name !== 'string' || name.length === 0) return
+  const shadowSkill = (entry, skillsService, name, trackHandle = true) => {
+    if (!isObject(entry) || typeof name !== 'string' || name.length === 0) return false
     if (!(entry.skillShadowNames instanceof Set)) entry.skillShadowNames = new Set()
-    if (entry.skillShadowNames.has(name)) return
+    if (entry.skillShadowNames.has(name)) return true
     try {
       const dispose = skillsService.register({
         name,
@@ -4253,11 +4216,108 @@ export function apply(ctx) {
         provider: 'dsh-context-presets',
         invocation: { modelInvocable: false, userInvocable: false },
       })
-      if (typeof dispose === 'function') entry.skillHandles.push(dispose)
+      if (trackHandle && typeof dispose === 'function') entry.skillHandles.push(dispose)
       entry.skillShadowNames.add(name)
+      return true
     } catch (error) {
-      console.warn('[context-presets] skill restriction failed', error)
+      logFailure('skill restriction failed', { session: entry.sessionId, skill: name }, error, { redact: true })
+      return false
     }
+  }
+
+  const skillListOptions = (agent) => {
+    const options = { scope: agent }
+    const header = agent && agent.session && agent.session.header ? agent.session.header : null
+    if (header && typeof header.cwd === 'string' && header.cwd.length > 0) options.cwd = header.cwd
+    return options
+  }
+
+  const skillNamesOf = (list) => (Array.isArray(list) ? list : [])
+    .map((skill) => String(skill && skill.name ? skill.name : ''))
+    .filter((name) => name.length > 0)
+
+  const wantsSkillExclusion = (profile) => isObject(profile)
+    && isObject(profile.skills) && profile.skills.mode === 'except'
+    && Array.isArray(profile.skills.names) && profile.skills.names.length > 0
+
+  // The signature identifies the desired plan, not a successful registration.
+  // Keep the scope and successful effects alive across partial failures: only
+  // failed shadows are retried on the next ordinary apply, never on a timer.
+  const needsContext = (entry, signature) => entry.contextPlan?.signature !== signature || entry.contextPlan.retry !== null
+  const applyContexts = (agent, entry, profile, signature, resolved, direct = null) => {
+    if (entry.contextPlan?.signature === signature) return entry.contextPlan.retry?.()
+    const released = releaseContext(entry)
+    const plan = { signature, retry: null }
+    entry.contextPlan = plan
+    entry.contextOriginals = new Map()
+    const channel = profile.contexts
+    if (!isObject(channel) || (channel.mode === 'all' && !resolved)) return released
+
+    const warn = (stage, name) => logFailure('context shadow failed', {
+      session: entry.sessionId, profile: profile.id, scope: direct ? 'direct' : 'injected',
+      stage, context: name,
+    })
+    const register = (systemPrompt) => {
+      if (entry.contextPlan !== plan || entry.disposed) return
+      const pending = []
+      const install = (shadow, retry) => {
+        try {
+          const dispose = systemPrompt.context(shadow)
+          if (direct && typeof dispose === 'function') entry.contextHandles.push(dispose)
+        } catch (error) {
+          // DSH PromptLayer's exact same-scope collision is expected. Other
+          // messages can include provider text and must not reach the log.
+          if (error?.message === `prompt context "${shadow.name}" is already registered in this scope`) return
+          if (!retry) warn('register', shadow.name)
+          pending.push(shadow)
+        }
+      }
+      let providers
+      try {
+        providers = systemPrompt.layers.merge(agent, (layer) => layer.contexts)
+      } catch (error) {
+        if (!plan.retry) warn('merge')
+        plan.retry = () => register(systemPrompt)
+        return
+      }
+      for (const [name, provider] of providers) {
+        if (typeof name !== 'string' || !isObject(provider)) continue
+        const allowed = channelAllows(channel, name)
+        const replacement = resolved?.[name]
+        if (allowed && typeof replacement !== 'string') continue
+        try {
+          const original = typeof provider.text === 'string' ? provider.text
+            : typeof provider.text === 'function' ? String(provider.text({ agent, scope: agent }) || '') : ''
+          if (original.length > 0) entry.contextOriginals.set(name, clampText(original))
+        } catch (error) { /* dynamic provider unavailable */ }
+        install({
+          name, order: Number.isFinite(provider.order) ? provider.order : 0,
+          text: allowed ? replacement : '', required: provider.required === true,
+          interpolate: false, [SHADOW_MARK]: true,
+        }, false)
+      }
+      plan.retry = pending.length === 0 ? null : () => {
+        for (const shadow of pending.splice(0)) install(shadow, true)
+        if (pending.length === 0) plan.retry = null
+      }
+    }
+    if (direct) return register(direct)
+    const inject = async () => {
+      if (entry.contextPlan !== plan || entry.disposed) return
+      try {
+        // The injection fiber owns these registrations, including later retries.
+        entry.contextFiber = agent.ctx.inject(['systemPrompt'], (scoped) => register(scoped.systemPrompt))
+        await entry.contextFiber
+      } catch (error) {
+        if (entry.contextPlan !== plan) return
+        if (plan.retry !== inject) warn('inject')
+        plan.retry = inject
+        const failed = entry.contextFiber
+        entry.contextFiber = null
+        try { await failed?.dispose() } catch (disposeError) { /* already gone */ }
+      }
+    }
+    return Promise.resolve(released).then(inject)
   }
 
   /**
@@ -4273,30 +4333,34 @@ export function apply(ctx) {
     if (systemPrompt === null || toolsService === null) return null
     const skillsService = directService(agent, 'skills')
     const presetId = hostPresetIdOf(agent, presetOverride)
+    const logSessionId = entry.sessionId || (agent && agent.session && agent.session.id ? String(agent.session.id) : '')
+    const logContext = () => sessionLogContext(logSessionId, profile, readSelection(agent), presetId)
     const result = { toolChanged: false, skillChanged: false, contextChanged: false, completeChanged: false }
 
-    const wantsCompleteShadow = (isObject(profile.sections) && ((profile.sections.mode === 'except' && Array.isArray(profile.sections.names) && profile.sections.names.length > 0)
-      || (isObject(profile.sections.replace) && Object.keys(profile.sections.replace).length > 0)))
-      || (isObject(profile.prompt) && typeof profile.prompt.prefix === 'string' && profile.prompt.prefix.trim().length > 0)
-    const completePlan = wantsCompleteShadow ? completeShadowPlan(ctx, agent, profile) : []
+    const completePlan = wantsCompleteShadow(profile) ? completeShadowPlan(ctx, agent, profile) : []
     const completeSignature = JSON.stringify({ preset: presetId, plan: completePlan })
     if (entry.completeSignature !== completeSignature) {
-      entry.completeSignature = completeSignature
-      entry.sectionOriginals = new Map()
+      releaseComplete(entry)
+      const originals = new Map()
       for (const shadow of completePlan) {
         if (typeof shadow.name === 'string' && typeof shadow[SHADOW_SOURCE] === 'string') {
-          entry.sectionOriginals.set(shadow.name, shadow[SHADOW_SOURCE])
+          originals.set(shadow.name, shadow[SHADOW_SOURCE])
         }
       }
-      releaseComplete(entry)
+      let failed = false
       for (const shadow of completePlan) {
         try {
           const dispose = systemPrompt.section(shadow)
           if (typeof dispose === 'function') entry.completeHandles.push(dispose)
         } catch (error) {
-          console.warn('[context-presets] complete section shadow skipped:', error)
+          failed = true
+          logFailure('complete section shadow skipped', { ...logContext(), section: shadow.name }, error, { redact: true })
         }
       }
+      // Commit the signature only after every shadow registered; a failure is
+      // retried on the next apply instead of being hidden by the signature.
+      entry.sectionOriginals = failed ? new Map() : originals
+      entry.completeSignature = failed ? null : completeSignature
       result.completeChanged = true
     }
 
@@ -4306,58 +4370,17 @@ export function apply(ctx) {
       ? null
       : Object.fromEntries(Object.entries(contextReplacements).map(([name, text]) => [name, typeof text === 'string' ? interpolate(text, contextVariables) : text]))
     const contextSignature = JSON.stringify({ preset: presetId, id: profile.id, contexts: profile.contexts, resolved: contextResolved })
-    if (entry.contextSignature !== contextSignature) {
-      entry.contextSignature = contextSignature
-      entry.contextOriginals = new Map()
-      releaseContext(entry)
-      const contextChannel = profile.contexts
-      const wantsContextShadow = isObject(contextChannel) && (contextChannel.mode !== 'all' || Object.keys(contextChannel.replace || {}).length > 0)
-      if (wantsContextShadow) {
-        try {
-          const layers = systemPrompt.layers
-          if (isObject(layers) && typeof layers.merge === 'function') {
-            const providers = layers.merge(agent, (layer) => layer.contexts)
-            const variables = contextVariables || promptVariablesFor(ctx, agent)
-            for (const [name, provider] of providers) {
-              if (typeof name !== 'string' || !isObject(provider)) continue
-              const replacement = isObject(contextChannel.replace) ? contextChannel.replace[name] : undefined
-              const allowed = channelAllows(contextChannel, name)
-              if (allowed && typeof replacement !== 'string') continue
-              const shadow = {
-                name,
-                order: Number.isFinite(provider.order) ? provider.order : 0,
-                text: allowed ? interpolate(replacement, variables) : '',
-                required: provider.required === true,
-                interpolate: false,
-                [SHADOW_MARK]: true,
-              }
-              try {
-                const original = typeof provider.text === 'string'
-                  ? provider.text
-                  : typeof provider.text === 'function'
-                    ? String(provider.text({ agent, scope: agent }) || '')
-                    : ''
-                if (original.length > 0) entry.contextOriginals.set(name, clampText(original))
-              } catch (error) { /* dynamic provider unavailable */ }
-              try {
-                const dispose = systemPrompt.context(shadow)
-                if (typeof dispose === 'function') entry.contextHandles.push(dispose)
-              } catch (error) { /* already provided in this exact layer */ }
-            }
-          }
-        } catch (error) {
-          console.warn('[context-presets] context shadow failed', error)
-        }
-      }
+    if (needsContext(entry, contextSignature)) {
+      applyContexts(agent, entry, profile, contextSignature, contextResolved, systemPrompt)
       result.contextChanged = true
     }
 
     const toolSignature = JSON.stringify({ preset: presetId, id: profile.id, tools: profile.tools })
     if (entry.toolSignature !== toolSignature) {
       releaseHandles(entry.toolHandles)
-      entry.toolSignature = toolSignature
       entry.denied = new Set()
       entry.toolDefinitions = null
+      let failed = false
       try {
         const definitions = listToolSchemas(toolsService, agent)
         entry.toolDefinitions = definitions.map((definition) => ({
@@ -4365,86 +4388,154 @@ export function apply(ctx) {
           description: String(definition.description || ''),
           parameters: definition.parameters,
         }))
-        const deny = isObject(profile.tools) && profile.tools.mode === 'except' && Array.isArray(profile.tools.names)
-          ? [...new Set(profile.tools.names.filter((name) => typeof name === 'string' && name.length > 0 && name !== 'run_code'))]
-          : []
-        if (deny.length > 0) {
-          entry.denied = new Set(deny)
+      } catch (error) {
+        failed = true
+        logFailure('tool restriction failed', logContext(), error, { redact: true })
+      }
+      const deny = isObject(profile.tools) && profile.tools.mode === 'except' && Array.isArray(profile.tools.names)
+        ? [...new Set(profile.tools.names.filter((name) => typeof name === 'string' && name.length > 0 && name !== 'run_code'))]
+        : []
+      if (deny.length > 0) {
+        entry.denied = new Set(deny)
+        try {
+          const dispose = toolsService.restrict({ deny })
+          if (typeof dispose === 'function') entry.toolHandles.push(dispose)
+        } catch (error) {
+          failed = true
+          logFailure('tool restriction skipped', logContext(), error, { redact: true })
+        }
+        // A scope's own registrations and inclusions bypass restrict(). A
+        // scoped guard still blocks their execution; capture separately
+        // verifies whether the schema was really removed from the request.
+        if (typeof toolsService.guard === 'function') {
           try {
-            const dispose = toolsService.restrict({ deny })
+            const dispose = toolsService.guard((exec) => {
+              if (entry.disposed === true || !isObject(exec) || typeof exec.name !== 'string') return undefined
+              if (exec.agent !== undefined && exec.agent !== agent) return undefined
+              if (!(entry.denied instanceof Set) || !entry.denied.has(exec.name)) return undefined
+              return {
+                reason: `tool "${exec.name}" is disabled by context presets`,
+                info: { name: 'ContextPresetToolDisabled', code: 'CONTEXT_PRESET_TOOL_DISABLED' },
+              }
+            })
             if (typeof dispose === 'function') entry.toolHandles.push(dispose)
           } catch (error) {
-            console.warn('[context-presets] tool restriction skipped:', String(error && error.message ? error.message : error).slice(0, 240))
-          }
-          // A scope's own registrations and inclusions bypass restrict(). A
-          // scoped guard still blocks their execution; capture separately
-          // verifies whether the schema was really removed from the request.
-          if (typeof toolsService.guard === 'function') {
-            try {
-              const dispose = toolsService.guard((exec) => {
-                if (entry.disposed === true || !isObject(exec) || typeof exec.name !== 'string') return undefined
-                if (exec.agent !== undefined && exec.agent !== agent) return undefined
-                if (!(entry.denied instanceof Set) || !entry.denied.has(exec.name)) return undefined
-                return {
-                  reason: `tool "${exec.name}" is disabled by context presets`,
-                  info: { name: 'ContextPresetToolDisabled', code: 'CONTEXT_PRESET_TOOL_DISABLED' },
-                }
-              })
-              if (typeof dispose === 'function') entry.toolHandles.push(dispose)
-            } catch (error) {
-              console.warn('[context-presets] tool guard skipped:', String(error && error.message ? error.message : error).slice(0, 240))
-            }
+            failed = true
+            logFailure('tool guard skipped', logContext(), error, { redact: true })
           }
         }
-      } catch (error) {
-        console.warn('[context-presets] tool restriction failed', error)
       }
+      entry.toolSignature = failed ? null : toolSignature
       result.toolChanged = true
     }
 
     const skillSignature = JSON.stringify({ preset: presetId, id: profile.id, skills: profile.skills })
     if (entry.skillSignature !== skillSignature) {
-      releaseHandles(entry.skillHandles)
+      releaseSkills(entry)
       entry.skillShadowNames = new Set()
-      entry.skillSignature = skillSignature
+      entry.skillSignature = null
+      entry.pendingSkillSignature = skillSignature
       entry.skillNames = null
-      if (skillsService !== null && typeof skillsService.register === 'function' && isObject(profile.skills) && profile.skills.mode === 'except') {
+      entry.pendingSkillDiscovery = false
+      if (!wantsSkillExclusion(profile)) {
+        entry.skillSignature = skillSignature
+        entry.pendingSkillSignature = null
+      } else if (skillsService !== null && typeof skillsService.register === 'function') {
         const known = new Set()
         try {
           if (typeof captureStore.knownSkillNames === 'function') {
             for (const name of captureStore.knownSkillNames()) known.add(name)
           }
         } catch (error) { /* inventory is optional */ }
-        for (const name of selectDeny(profile.skills, [...known])) shadowSkill(entry, skillsService, name)
+        let failed = false
+        for (const name of selectDeny(profile.skills, [...known])) {
+          if (!shadowSkill(entry, skillsService, name)) failed = true
+        }
+        if (typeof skillsService.list === 'function') {
+          entry.pendingSkillDiscovery = true
+        } else {
+          entry.skillSignature = failed ? null : skillSignature
+          entry.pendingSkillSignature = null
+        }
+      } else {
+        // The skill service may only be available through ctx.inject(); leave
+        // discovery pending for the scoped pass to resolve through a fiber.
+        entry.pendingSkillDiscovery = true
       }
       result.skillChanged = true
-      entry.pendingSkillDiscovery = true
     }
     return result
+  }
+
+  const applySkillsByFiber = async (agent, entry, profile, desired) => {
+    const logContext = () => sessionLogContext(entry.sessionId, profile, readSelection(agent), hostPresetIdOf(agent))
+    let scopedSkills = null
+    let listPromise = null
+    let fiber = null
+    try {
+      fiber = agent.ctx.inject(['skills'], (scoped) => {
+        const service = scoped && scoped.skills
+        if (!isObject(service) || typeof service.register !== 'function') return
+        scopedSkills = service
+        if (typeof service.list === 'function') {
+          try { listPromise = Promise.resolve(service.list(skillListOptions(agent))) } catch (error) {
+            logFailure('skill discovery failed', logContext(), error, { redact: true })
+          }
+        }
+      })
+      entry.skillFiber = fiber
+      await fiber
+    } catch (error) {
+      logFailure('skill restriction injection failed', logContext(), error, { redact: true })
+      return false
+    }
+    if (entry.disposed === true || scopedSkills === null || listPromise === null) return false
+    let list = null
+    try { list = await listPromise } catch (error) {
+      logFailure('skill discovery failed', logContext(), error, { redact: true })
+      return false
+    }
+    if (entry.disposed === true || entry.pendingSkillSignature !== desired) return false
+    const names = skillNamesOf(list)
+    entry.skillNames = new Set(names)
+    let failed = false
+    for (const name of selectDeny(profile.skills, names)) {
+      if (!shadowSkill(entry, scopedSkills, name, false)) failed = true
+    }
+    return !failed
   }
 
   const applyDirectScoped = async (agent, entry, profile, presetOverride) => {
     const result = applyDirectCritical(agent, entry, profile, presetOverride)
     if (result === null) return false
-    const skillsService = directService(agent, 'skills')
-    if (entry.pendingSkillDiscovery === true && skillsService !== null && typeof skillsService.list === 'function'
-      && isObject(profile.skills) && profile.skills.mode === 'except' && Array.isArray(profile.skills.names) && profile.skills.names.length > 0) {
-      entry.pendingSkillDiscovery = false
+    if (entry.pendingSkillDiscovery === true && wantsSkillExclusion(profile)) {
+      const desired = JSON.stringify({ preset: hostPresetIdOf(agent, presetOverride), id: profile.id, skills: profile.skills })
+      if (entry.pendingSkillSignature !== desired) return true
+      const skillsService = directService(agent, 'skills')
+      let succeeded = false
       try {
-        const header = agent.session && agent.session.header ? agent.session.header : null
-        const options = { scope: agent }
-        if (header && typeof header.cwd === 'string' && header.cwd.length > 0) options.cwd = header.cwd
-        const list = await skillsService.list(options)
-        if (entry.disposed === true) return true
-        const names = (list || []).map((skill) => String(skill && skill.name ? skill.name : '')).filter((name) => name.length > 0)
-        entry.skillNames = new Set(names)
-        const presetId = hostPresetIdOf(agent, presetOverride)
-        const skillSignature = JSON.stringify({ preset: presetId, id: profile.id, skills: profile.skills })
-        if (entry.skillSignature === skillSignature) {
-          for (const name of selectDeny(profile.skills, names)) shadowSkill(entry, skillsService, name)
+        if (skillsService !== null && typeof skillsService.list === 'function') {
+          const list = await skillsService.list(skillListOptions(agent))
+          if (entry.disposed === true) return true
+          if (entry.pendingSkillSignature !== desired) return true
+          const names = skillNamesOf(list)
+          entry.skillNames = new Set(names)
+          let failed = false
+          for (const name of selectDeny(profile.skills, names)) {
+            if (!shadowSkill(entry, skillsService, name)) failed = true
+          }
+          succeeded = !failed
+        } else if (skillsService === null) {
+          succeeded = await applySkillsByFiber(agent, entry, profile, desired)
+          if (entry.disposed === true) return true
         }
       } catch (error) {
-        console.warn('[context-presets] skill discovery failed', error)
+        logFailure('skill discovery failed', sessionLogContext(entry.sessionId, profile, readSelection(agent), hostPresetIdOf(agent, presetOverride)), error, { redact: true })
+      }
+      if (succeeded && entry.pendingSkillSignature === desired) {
+        entry.skillSignature = desired
+        entry.pendingSkillSignature = null
+        entry.pendingSkillDiscovery = false
       }
     }
     return true
@@ -4477,6 +4568,12 @@ export function apply(ctx) {
   }
 
   const applyScopedBody = async (agent, entry, profile, presetOverride) => {
+    const scopeLogContext = () => sessionLogContext(
+      (entry && (entry.sessionId || (agent && agent.session && agent.session.id ? String(agent.session.id) : ''))) || '',
+      profile,
+      readSelection(agent),
+      hostPresetIdOf(agent, presetOverride),
+    )
     try {
       if (entry.disposed === true) return
       entry.sessionId = String(agent.session && agent.session.id ? agent.session.id : '')
@@ -4493,25 +4590,22 @@ export function apply(ctx) {
         ? null
         : Object.fromEntries(Object.entries(contextReplacements).map(([name, text]) => [name, typeof text === 'string' ? interpolate(text, contextVariables) : text]))
       const contextSignature = JSON.stringify({ id: profile.id, contexts: profile.contexts, resolved: contextResolved })
-      const wantsCompleteShadow = (isObject(profile.sections) && ((profile.sections.mode === 'except' && Array.isArray(profile.sections.names) && profile.sections.names.length > 0)
-        || (isObject(profile.sections.replace) && Object.keys(profile.sections.replace).length > 0)))
-        || (isObject(profile.prompt) && typeof profile.prompt.prefix === 'string' && profile.prompt.prefix.trim().length > 0)
-      const completePlan = wantsCompleteShadow ? completeShadowPlan(ctx, agent, profile) : []
+      const completePlan = wantsCompleteShadow(profile) ? completeShadowPlan(ctx, agent, profile) : []
       const completeSignature = JSON.stringify(completePlan)
       const refreshTools = entry.signature !== toolSignature
-      const refreshContext = entry.contextSignature !== contextSignature
+      const refreshContext = needsContext(entry, contextSignature)
       const refreshComplete = entry.completeSignature !== completeSignature
       if (!refreshTools && !refreshContext && !refreshComplete) return
 
       if (refreshComplete) {
-        entry.completeSignature = completeSignature
-        entry.sectionOriginals = new Map()
+        const originals = new Map()
         for (const shadow of completePlan) {
           if (typeof shadow.name === 'string' && typeof shadow[SHADOW_SOURCE] === 'string') {
-            entry.sectionOriginals.set(shadow.name, shadow[SHADOW_SOURCE])
+            originals.set(shadow.name, shadow[SHADOW_SOURCE])
           }
         }
         await releaseComplete(entry)
+        let completeFailed = false
         if (completePlan.length > 0) {
           try {
             const completeFiber = agent.ctx.inject(['systemPrompt'], (scoped) => {
@@ -4520,42 +4614,46 @@ export function apply(ctx) {
                   try {
                     scoped.systemPrompt.section(shadow)
                   } catch (error) {
-                    console.warn('[context-presets] complete section shadow skipped:', error)
+                    completeFailed = true
+                    logFailure('complete section shadow skipped', { ...scopeLogContext(), section: shadow.name }, error, { redact: true })
                   }
                 }
               } catch (error) {
-                console.warn('[context-presets] complete section shadow failed', error)
+                completeFailed = true
+                logFailure('complete section shadow failed', scopeLogContext(), error, { redact: true })
               }
             })
             entry.completeFiber = completeFiber
             await completeFiber
           } catch (error) {
-            console.warn('[context-presets] complete section shadow injection failed', error)
+            completeFailed = true
+            logFailure('complete section shadow injection failed', scopeLogContext(), error, { redact: true })
           }
         }
+        entry.sectionOriginals = completeFailed ? new Map() : originals
+        entry.completeSignature = completeFailed ? null : completeSignature
       }
 
       let skillDiscoveryFailed = false
       if (refreshTools) {
         releaseEntry(entry)
-        entry.signature = toolSignature
+        entry.signature = null
         entry.denied = new Set()
         entry.toolDefinitions = null
+        let toolFailed = false
+        let skillFailed = false
 
         let skillNames = []
         if (profile.skills && profile.skills.mode === 'except') {
           try {
             const service = ctx.get('skills')
-            const header = agent.session && agent.session.header ? agent.session.header : null
-            const options = { scope: agent }
-            if (header && typeof header.cwd === 'string' && header.cwd.length > 0) options.cwd = header.cwd
             if (service && typeof service.list === 'function') {
-              const skillList = await service.list(options)
-              skillNames = skillList.map((skill) => String(skill.name || '')).filter((name) => name.length > 0)
+              const skillList = await service.list(skillListOptions(agent))
+              skillNames = skillNamesOf(skillList)
             }
           } catch (error) {
             skillDiscoveryFailed = true
-            console.warn('[context-presets] skill discovery failed', error)
+            logFailure('skill discovery failed', scopeLogContext(), error, { redact: true })
           }
         }
         const denySkills = selectDeny(profile.skills, skillNames)
@@ -4585,17 +4683,20 @@ export function apply(ctx) {
                 scoped.tools.restrict({ deny })
                 for (const name of deny) entry.denied.add(name)
               } catch (error) {
-                console.warn('[context-presets] tool restriction skipped:', String(error && error.message ? error.message : error).slice(0, 240))
+                toolFailed = true
+                logFailure('tool restriction skipped', scopeLogContext(), error, { redact: true })
               }
             } catch (error) {
-              console.warn('[context-presets] tool restriction failed', error)
+              toolFailed = true
+              logFailure('tool restriction failed', scopeLogContext(), error, { redact: true })
             }
           })
           // The injection fiber owns every restrict() effect: disposing it lifts them.
           entry.disposers.push(() => { void toolFiber.dispose() })
           await toolFiber
         } catch (error) {
-          console.warn('[context-presets] tool restriction injection failed', error)
+          toolFailed = true
+          logFailure('tool restriction injection failed', scopeLogContext(), error, { redact: true })
         }
 
         if (denySkills.length > 0) {
@@ -4613,7 +4714,8 @@ export function apply(ctx) {
                   })
                 }
               } catch (error) {
-                console.warn('[context-presets] skill restriction failed', error)
+                skillFailed = true
+                logFailure('skill restriction failed', scopeLogContext(), error, { redact: true })
               }
             })
             // The injection fiber owns the shadow registrations: disposing it lifts them.
@@ -4622,64 +4724,24 @@ export function apply(ctx) {
             // fiber registers the shadows whenever the service appears.
             if (ctx.get('skills') !== undefined) await skillFiber
           } catch (error) {
-            console.warn('[context-presets] skill restriction injection failed', error)
+            skillFailed = true
+            logFailure('skill restriction injection failed', scopeLogContext(), error, { redact: true })
           }
         }
-        if (skillDiscoveryFailed) entry.signature = null
+        if (skillDiscoveryFailed || toolFailed || skillFailed) {
+          entry.signature = null
+        } else {
+          entry.signature = toolSignature
+          entry.pendingSkillDiscovery = false
+          entry.pendingSkillSignature = null
+        }
       }
 
       if (refreshContext) {
-        entry.contextSignature = contextSignature
-        entry.contextOriginals = new Map()
-        await releaseContext(entry)
-        const contextChannel = profile.contexts
-        const wantsContextShadow = isObject(contextChannel) && (contextChannel.mode !== 'all' || Object.keys(contextChannel.replace || {}).length > 0)
-        if (wantsContextShadow) {
-          try {
-            const contextFiber = agent.ctx.inject(['systemPrompt'], (scoped) => {
-              try {
-                const layers = scoped.systemPrompt ? scoped.systemPrompt.layers : null
-                if (!layers || typeof layers.merge !== 'function') return
-                // A scoped registration shadows the original provider, so refreshContext keeps the
-                // effective text (empty renders nothing) instead of restoring the host text.
-                const providers = layers.merge(agent, (layer) => layer.contexts)
-                const variables = contextVariables || promptVariablesFor(ctx, agent)
-                for (const [name, provider] of providers) {
-                  if (typeof name !== 'string' || !isObject(provider)) continue
-                  const replacement = isObject(contextChannel.replace) ? contextChannel.replace[name] : undefined
-                  const allowed = channelAllows(contextChannel, name)
-                  if (allowed && typeof replacement !== 'string') continue
-                  const shadow = {
-                    name,
-                    order: Number.isFinite(provider.order) ? provider.order : 0,
-                    text: allowed ? interpolate(replacement, variables) : '',
-                    required: provider.required === true,
-                    interpolate: false,
-                    [SHADOW_MARK]: true,
-                  }
-                  try {
-                    const original = typeof provider.text === 'string' ? provider.text : typeof provider.text === 'function' ? String(provider.text({ agent, scope: agent }) || '') : ''
-                    if (original.length > 0) entry.contextOriginals.set(name, clampText(original))
-                  } catch (error) { /* dynamic provider unavailable */ }
-                  try {
-                    scoped.systemPrompt.context(shadow)
-                  } catch (error) {
-                    // The provider may already live in this exact layer; leave it untouched.
-                  }
-                }
-              } catch (error) {
-                console.warn('[context-presets] context shadow failed', error)
-              }
-            })
-            entry.contextFiber = contextFiber
-            await contextFiber
-          } catch (error) {
-            console.warn('[context-presets] context shadow injection failed', error)
-          }
-        }
+        await applyContexts(agent, entry, profile, contextSignature, contextResolved)
       }
     } catch (error) {
-      console.warn('[context-presets] scoped apply failed', error)
+      logFailure('scoped apply failed', scopeLogContext(), error, { redact: true })
     }
   }
 
@@ -4706,16 +4768,17 @@ export function apply(ctx) {
       ? Array.from(live.values())
       : [live.get(onlySessionId)].filter(isObject)
     for (const entry of entries) {
+      let selection = null
       try {
         await store.ready()
         // An explicit client selection is newer than the live agent's model
         // (the host applies it asynchronously); using the agent's stale model
         // here would immediately undo the pin the RPC just wrote.
-        const selection = usableSelection(selectionOverride) || readSelection(entry.agent)
+        selection = usableSelection(selectionOverride) || readSelection(entry.agent)
         const profile = await resolveStepProfile(entry, entry.sessionId, selection, entry.agent.session)
         if (isObject(profile)) await applyScoped(entry.agent, entry, profile)
       } catch (error) {
-        console.warn('[context-presets] live refresh failed', error)
+        logFailure('live refresh failed', sessionLogContext(entry.sessionId, null, selection, ''), error)
       }
     }
   }
@@ -4741,7 +4804,11 @@ export function apply(ctx) {
       }
       return false
     } catch (error) {
-      console.warn('[context-presets] session inheritance persistence failed; continuing read-only', error)
+      logFailure('session inheritance persistence failed; continuing read-only', {
+        session: sessionId,
+        parent: entry.pendingInherit,
+        ...sessionLogContext('', null, readSelection(entry.agent), ''),
+      }, error)
       return false
     }
   }
@@ -4764,7 +4831,7 @@ export function apply(ctx) {
       const profile = await store.profileForStep(sessionId, selection, session)
       if (isObject(profile)) return profile
     } catch (error) {
-      console.warn('[context-presets] profile resolution failed; using read-only fallback', error)
+      logFailure('profile resolution failed; using read-only fallback', sessionLogContext(sessionId, null, selection, ''), error)
     }
     const fallback = inheritedFallbackProfile(entry, selection) || store.profileForSync(sessionId, selection, session)
     return isObject(fallback) ? fallback : null
@@ -4788,16 +4855,17 @@ export function apply(ctx) {
       await store.pin(sessionId, selection, session)
       if (isObject(entry)) entry.pinned = true
     } catch (error) {
-      console.warn('[context-presets] session pin persistence failed; continuing read-only', error)
+      logFailure('session pin persistence failed; continuing read-only', sessionLogContext(sessionId, null, selection, ''), error)
     }
   }
 
   const attachAgent = async (agent, source = 'resume') => {
     let entry = null
+    let sessionId = ''
     try {
       if (shuttingDown) return
       if (!agent || !agent.ctx || !agent.session) return
-      const sessionId = String(agent.session.id || '')
+      sessionId = String(agent.session.id || '')
       if (sessionId.length === 0) return
       if (live.has(sessionId)) return
       // Every subagent follows the session that delegated it: a fresh spawn and a
@@ -4807,9 +4875,10 @@ export function apply(ctx) {
       const subagentParent = subagentParentOf(agent.session)
       if (isObject(header) && header.origin === 'subagent' && subagentParent === null) return
       entry = {
-        agent, sessionId, disposers: [], signature: null, contextSignature: null, completeSignature: null,
+        agent, sessionId, disposers: [], signature: null, contextPlan: null, completeSignature: null,
         toolSignature: null, skillSignature: null, toolHandles: [], skillHandles: [], completeHandles: [], contextHandles: [],
-        skillShadowNames: new Set(), skillNames: null, pendingSkillDiscovery: false,
+        skillShadowNames: new Set(), skillNames: null, pendingSkillDiscovery: false, pendingSkillSignature: null,
+        skillFiber: null,
         denied: new Set(), toolDefinitions: null, contextFiber: null, completeFiber: null,
         contextOriginals: null, sectionOriginals: null, chain: Promise.resolve(),
         pinned: false, off: null, sessionOff: null, presetOwner: null, disposed: false, pendingInherit: null,
@@ -4856,10 +4925,13 @@ export function apply(ctx) {
           return decision
         }
         let returned = decision
+        let stepSelection = null
+        let stepProfile = null
         try {
           await store.ready()
           syncPinnedFlag(entry, sessionId)
           const selection = isObject(step) && isObject(step.modelSelection) ? step.modelSelection : readSelection(agent)
+          stepSelection = selection
           const human = hasHumanMessages(isObject(step) ? step.messages : null) || (entry.pinned !== true && hasHumanHistory(agent.session))
           const rejected = isObject(decision) && decision.kind === 'reject'
           const entered = isObject(decision) && decision.kind !== 'reject' && Array.isArray(decision.messages) && decision.messages.length > 0
@@ -4868,6 +4940,7 @@ export function apply(ctx) {
             await tryPinHumanSession(entry, sessionId, selection, agent.session, true)
           }
           const profile = await resolveStepProfile(entry, sessionId, selection, agent.session, false)
+          if (isObject(profile)) stepProfile = profile
           if (rejected) {
             captureStore.discardStep(sessionId)
             return decision
@@ -4886,7 +4959,7 @@ export function apply(ctx) {
           }
         } catch (error) {
           captureStore.discardStep(sessionId)
-          console.warn('[context-presets] pre-step apply failed', error)
+          logFailure('pre-step apply failed', sessionLogContext(sessionId, stepProfile, stepSelection, ''), error)
         }
         return returned
       }, { prepend: true })
@@ -4931,10 +5004,10 @@ export function apply(ctx) {
               // synchronously for the very next request.
               const manualProfile = resolveSyncProfile(entry, sessionId, selection, agent.session)
               if (isObject(manualProfile)) {
-                const direct = applyDirectCritical(agent, entry, manualProfile)
-                if (direct !== null) {
-                  void applyScoped(agent, entry, manualProfile).catch((error) => console.warn('[context-presets] model switch apply failed', error))
-                }
+                // Direct services only speed this up; the injected fallback
+                // must still run so the next request sees the new variables.
+                applyDirectCritical(agent, entry, manualProfile)
+                void applyScoped(agent, entry, manualProfile).catch((error) => logFailure('model switch apply failed', sessionLogContext(sessionId, manualProfile, selection, ''), error, { redact: true }))
               }
               return
             }
@@ -4943,12 +5016,11 @@ export function apply(ctx) {
             // so the async persistence/repin below cannot change this step.
             const syncProfile = resolveSyncProfile(entry, sessionId, selection, agent.session)
             if (isObject(syncProfile)) {
-              const direct = applyDirectCritical(agent, entry, syncProfile)
-              if (direct !== null) {
-                void applyScoped(agent, entry, syncProfile).catch((error) => console.warn('[context-presets] model switch apply failed', error))
-              }
+              applyDirectCritical(agent, entry, syncProfile)
+              void applyScoped(agent, entry, syncProfile).catch((error) => logFailure('model switch apply failed', sessionLogContext(sessionId, syncProfile, selection, ''), error, { redact: true }))
             }
             void (async () => {
+              let targetProfile = null
               try {
                 await store.ready()
                 if (entry.disposed === true) return
@@ -4960,15 +5032,16 @@ export function apply(ctx) {
                 const profile = typeof entry.pendingInherit === 'string'
                   ? await resolveStepProfile(entry, sessionId, selection, agent.session)
                   : await store.repin(sessionId, selection)
+                targetProfile = profile
                 if (entry.disposed === true) return
                 await applyScoped(agent, entry, profile)
               } catch (error) {
-                console.warn('[context-presets] model switch apply failed', error)
+                logFailure('model switch apply failed', sessionLogContext(sessionId, targetProfile, selection, ''), error, { redact: true })
                 if (entry.disposed !== true) {
                   const fallback = resolveSyncProfile(entry, sessionId, selection, agent.session)
                   if (isObject(fallback)) {
                     applyDirectCritical(agent, entry, fallback)
-                    await applyScoped(agent, entry, fallback).catch((applyError) => console.warn('[context-presets] model switch fallback apply failed', applyError))
+                    await applyScoped(agent, entry, fallback).catch((applyError) => logFailure('model switch fallback apply failed', sessionLogContext(sessionId, fallback, selection, ''), applyError, { redact: true }))
                   }
                 }
               }
@@ -4982,15 +5055,26 @@ export function apply(ctx) {
             // Force every scoped artifact to rebuild against the new host preset
             // so complete shadows, contexts, tool snapshots and skill shadows do
             // not leak from the preset the session just left.
+            captureStore.forgetSkills(sessionId)
             entry.completeSignature = null
-            entry.contextSignature = null
+            entry.contextPlan = null
             entry.toolSignature = null
             entry.skillSignature = null
             entry.signature = null
-            entry.pendingSkillDiscovery = true
+            entry.pendingSkillDiscovery = false
+            entry.pendingSkillSignature = null
+            entry.sectionOriginals = new Map()
+            entry.contextOriginals = new Map()
+            entry.denied = new Set()
+            entry.toolDefinitions = null
+            entry.skillShadowNames = new Set()
+            entry.skillNames = null
+            releaseEntry(entry)
+            void releaseContext(entry)
+            void releaseComplete(entry)
             if (isObject(profile)) {
               applyDirectCritical(agent, entry, profile, presetId)
-              void applyScoped(agent, entry, profile, presetId).catch((error) => console.warn('[context-presets] host preset switch apply failed', error))
+              void applyScoped(agent, entry, profile, presetId).catch((error) => logFailure('host preset switch apply failed', sessionLogContext(sessionId, profile, readSelection(agent), presetId), error, { redact: true }))
             }
             return
           }
@@ -5005,10 +5089,10 @@ export function apply(ctx) {
         : () => {}
       agent.ctx.effect(() => () => { disposeEntry(entry) })
       if (isObject(initialProfile)) {
-        try { await applyScoped(agent, entry, initialProfile) } catch (error) { console.warn('[context-presets] initial apply failed', error) }
+        try { await applyScoped(agent, entry, initialProfile) } catch (error) { logFailure('initial apply failed', sessionLogContext(sessionId, initialProfile, initialSelection, ''), error) }
       }
     } catch (error) {
-      console.warn('[context-presets] agent hook failed', error)
+      logFailure('agent hook failed', { session: sessionId, source }, error)
       if (entry !== null && entry.disposed !== true) disposeEntry(entry)
     }
   }
@@ -5024,7 +5108,7 @@ export function apply(ctx) {
       try {
         for (const agent of registry.list() || []) await attachAgent(agent, 'resume')
       } catch (error) {
-        console.warn('[context-presets] existing agent attach failed', error)
+        logFailure('existing agent attach failed', {}, error)
       }
     })()
   })
@@ -5044,7 +5128,7 @@ export function apply(ctx) {
     const connection = scope.connection
     const rpc = connection && isObject(connection.rpc) ? connection.rpc : null
     if (!rpc || typeof rpc.handle !== 'function') {
-      console.warn('[context-presets] connection.rpc unavailable; panel disabled')
+      logFailure('connection.rpc unavailable; panel disabled', {})
       return
     }
     const rpcHandler = async (endpoint, payload, signal, peer) => {
@@ -5055,13 +5139,13 @@ export function apply(ctx) {
       try {
         return { ok: true, value: await handle(endpoint, payload) }
       } catch (error) {
-        return foldError(error)
+        return foldError(error, endpoint, payload)
       }
     }
     try {
       scope.effect(() => rpc.handle(RPC_PATH, rpcHandler), 'context-presets rpc')
     } catch (error) {
-      console.warn('[context-presets] RPC registration failed', error)
+      logFailure('RPC registration failed', {}, error)
     }
   })
 }
