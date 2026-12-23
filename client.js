@@ -1,4 +1,4 @@
-// dsh-context-presets client half (v0.8.0).
+// dsh-context-presets client half (v0.7.1).
 //
 // The main panel is the global catalog. Every edit is staged; "应用" writes.
 // Tabs: entries / merged workspace-and-model bindings / overview. Profile

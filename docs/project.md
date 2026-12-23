@@ -6,7 +6,7 @@
 
 ## 当前状态与宿主基线
 
-- 插件 `0.8.0`，标准 DSH bundle。宿主 optional peer `@deepseek-ai/dsh >=0.3.0-rc.3 <0.4.0-0`，不兼容 0.2.x；`react` / `react-dom` optional peer `^19.3.1`。
+- 插件 `0.7.1`，标准 DSH bundle。宿主 optional peer `@deepseek-ai/dsh >=0.3.0-rc.3 <0.4.0-0`，不兼容 0.2.x；`react` / `react-dom` optional peer `^19.3.1`。
 - 存储格式与兼容性见 [state 与 catalog](modules/capture-and-state.md#state-与-catalog)，分享格式见 [预设与草稿](modules/presets-and-bindings.md#预设与草稿)。
 
 ## 范围与约束

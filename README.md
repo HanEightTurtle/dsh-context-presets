@@ -64,7 +64,7 @@
 | $DSH_HOME/storages/context-presets/state.json | 6 | STATE_VERSION |
 | $DSH_HOME/storages/context-presets/catalog.json | 1 | CATALOG_VERSION |
 | 预设导出 JSON（`kind: dsh-context-presets/profile`） | 1（单预设）/ 2（预设树 `profiles`） | client.js |
-| 插件包版本 | 0.8.0 | package.json / `export const version` |
+| 插件包版本 | 0.7.1 | package.json / `export const version` |
 
 版本对不上的 catalog.json 不读，插件启动后按「没有缓存」的路径重新扫描一次；state.json v1 / v2 / v3 / v4 / v5 会在加载时迁移为 v6（v1 丢弃会话里的整份快照，v2/v3 把旧绑定数据合并成一张表并按“两项都填的行在前、只填一项的行在后”排序，v4 由 id 约定补缺失的 `parentId`，v5 补上 profile 的 `messages` 通道；v1-v3 没有分支概念，所有旧 profile 都保留为根，不会被 id 前缀重新挂到父级），state.json 的版本高于当前插件时拒绝加载、也拒绝写回（避免旧插件把新格式降级覆盖），只保持只读的默认状态。
 
@@ -83,7 +83,7 @@
 
 ## 安装 / 更新
 
-当前版本：0.8.0（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH `>=0.3.0-rc.3 <0.4.0-0`（在 peerDependencies 中声明，optional；不含 0.4.0 及其任何预发布版本，0.3.0-rc.3 及之后的 0.3 预发布匹配）；客户端运行在 React 19（`react` / `react-dom` 为 optional peer，`^19.3.1`）。许可：MIT，见 [LICENSE](LICENSE)。
+当前版本：0.7.1（改动见 [CHANGELOG.md](CHANGELOG.md)）。运行环境：DSH `>=0.3.0-rc.3 <0.4.0-0`（在 peerDependencies 中声明，optional；不含 0.4.0 及其任何预发布版本，0.3.0-rc.3 及之后的 0.3 预发布匹配）；客户端运行在 React 19（`react` / `react-dom` 为 optional peer，`^19.3.1`）。许可：MIT，见 [LICENSE](LICENSE)。
 
 `package.json` 声明了 `dsh.bundle`（指向 `cordis.patch.yml`）与 `dsh.client`，所以这个仓库可以直接用 `dsh plugin add` 安装，前端面板由宿主挂载；`@deepseek-ai/*` 只作为 peer，不作为硬依赖。
 
@@ -93,7 +93,7 @@
 
 发布到 npm 后，也可以按版本号安装（明确写版本，避免 pnpm 跳过 24 小时内发布的新版本）：
 
-    dsh plugin --profile web add dsh-context-presets@0.8.0
+    dsh plugin --profile web add dsh-context-presets@0.7.1
 
 也可以在 Web 的 **Plugins → Add plugin** 里选择本地目录；插件包已包含 `locale/*.json`、`icon.svg`、`icon-180.png` 和 bundle 展示字段。或者覆盖 profile 的 node_modules/dsh-context-presets 下的 index.js / client.js / package.json / README.md / locale / icon.svg / icon-180.png 再重启。
 
